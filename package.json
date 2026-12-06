@@ -88,7 +88,8 @@
     "cross-spawn": "^7.1.2",
     "ws@>=8.0.0 <8.23.1": "^8.23.1",
     "minimatch@>=7.0.0 <11.0.10": "^11.0.10",
-    "glob@<=14.0.5": "^14.0.8"
+    "glob@<=14.0.5": "^14.0.8",
+    "@electron/asar": "^4.3.4"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.83",
