@@ -78,15 +78,17 @@
     "vitest": "^4.1.12"
   },
   "overrides": {
-    "tar": "^7.5.22",
+    "tar": "^8.1.4",
     "tmp": "^0.2.7",
     "vitest": "^4.1.12",
     "@vitest/mocker": "^4.1.12",
     "tinypool": "^2.2.0",
     "postcss-selector-parser": "^7.1.7",
     "postcss-nested": "^9.0.1",
-    "minimatch@>=7.0.0 <11.0.1": "^11.0.1",
-    "glob@>=9.0.0 <14.0.2": "^14.0.2"
+    "cross-spawn": "^7.1.2",
+    "ws@>=8.0.0 <8.23.1": "^8.23.1",
+    "minimatch@>=7.0.0 <11.0.10": "^11.0.10",
+    "glob@<=14.0.5": "^14.0.8"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.83",
