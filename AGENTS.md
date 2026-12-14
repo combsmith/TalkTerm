@@ -3,6 +3,32 @@
 This file is the single source of truth for all implementation agents working on TalkTerm. It enforces SDLC best practices, coding standards, and architectural rules. Every story implementation, code review, and PR must comply with these rules.
 
 > **Organization standards:** This repo inherits shared standards from [combsmith/.github/AGENTS.md](https://github.com/combsmith/.github/blob/main/AGENTS.md). The sections below are project-specific.
+>
+> **Read the org-level AGENTS.md first** — it defines TDD, SOLID, CLEAN, DRY, DDD, KISS, YAGNI, pre-commit checks, CI gates, BMAD workflow, and multi-agent isolation rules that apply to all repositories. If a rule here conflicts with the org-level AGENTS.md, the rule here takes precedence.
+
+### Topic docs — read X before Y
+
+- Read [`docs/architecture-rules.md`](docs/architecture-rules.md) before adding, moving or importing between files under `src/`.
+- Read [`docs/code-quality.md`](docs/code-quality.md) before changing lint/format/type-check/pre-commit config or naming new files, types, IPC channels, tables or events.
+- Read [`docs/story-implementation.md`](docs/story-implementation.md) before implementing a story or marking one done.
+
+## Quick Reference
+
+- **Install:** `npm install`
+- **Test:** `npm test`
+- **Lint:** `npm run lint`
+- **Format:** `npm run format`
+- **Type check:** `npm run typecheck`
+- **Dev:** `npm run dev`
+
+## Key Rules
+
+1. **TDD is mandatory** — write tests before implementation (see AGENTS.md Section 1)
+2. **Coverage thresholds** — 90% branch/function/line/statement
+3. **Mutation testing** — 80% minimum Stryker score
+4. **Clean Architecture** — dependencies point inward, never import outer from inner layers
+5. **DDD bounded contexts** — Agent, Storage, Security, Voice, Avatar, Overlay
+6. **Pre-commit checks run manually** — `npm run lint && npm run format && npm run typecheck && npm test`
 
 ---
 
@@ -19,7 +45,7 @@ TalkTerm is a desktop AI agent interface (Electron + React + TypeScript) that ma
 ## 1. Test-Driven Development (TDD)
 
 > **Extends org-wide TDD standards.** See [shared AGENTS.md](https://github.com/combsmith/.github/blob/main/AGENTS.md) for mandatory TDD workflow, coverage rules, and prohibited patterns (`.skip()`, coverage-ignore).
-> **Workflow and checklist (planned):** `.claude/rules/tdd-sequence.md` *(not yet created)*
+> **Workflow and checklist:** read [`docs/story-implementation.md`](docs/story-implementation.md) before implementing a story.
 
 ### Testing Framework & Configuration
 
@@ -31,6 +57,8 @@ TalkTerm is a desktop AI agent interface (Electron + React + TypeScript) that ma
 - **E2E tests:** `test/e2e/` directory
 
 ### Vitest Workspace Configuration
+
+Tests run in environment-appropriate contexts:
 
 | Workspace | Files | Environment | Purpose |
 |-----------|-------|-------------|---------|
@@ -61,9 +89,9 @@ TalkTerm is a desktop AI agent interface (Electron + React + TypeScript) that ma
 
 ### Coverage & Mutation Testing
 
-- **Coverage:** 90% branch/function/line/statement (enforced in CI)
-- **Mutation testing:** Stryker Mutator — 80% minimum score (CI gate), 90%+ target for domain/repos/use cases
-- Stryker config in `stryker.config.mjs` — excludes composition roots, preload scripts, type-only files
+- **Coverage thresholds:** 90% branch, function, line, and statement (enforced in CI)
+- **Mutation testing:** Stryker Mutator with Vitest runner — 80% minimum score (CI gate), 90%+ target for domain/repository/use-case layers
+- **Mutation exclusions:** composition roots, preload scripts, type-only files (Stryker config in `stryker.config.mjs`)
 
 ---
 
@@ -105,7 +133,7 @@ src/
     └── preload.ts           Exposes main process ports to renderer
 ```
 
-> **Import rules (planned):** `.claude/rules/architectural-boundaries.md` *(not yet created)*
+> **Import rules:** read [`docs/architecture-rules.md`](docs/architecture-rules.md) (detailed layer tree + enforced import rules) before adding imports across layers.
 
 ---
 
@@ -144,6 +172,8 @@ Husky v9 + lint-staged v15 run on every commit (~15-40s total):
 | Format | Prettier | Consistent formatting |
 | Type check | `tsc --noEmit` | Full project type safety |
 | Related tests | `vitest related --run` | Tests affected by staged files |
+
+Read [`docs/code-quality.md`](docs/code-quality.md) before editing `.husky/pre-commit` or the `lint-staged` config — it holds the exact hook and configuration.
 
 ---
 
@@ -197,20 +227,21 @@ Plus: `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noImplicitOverr
 | Domain events | `context:past-tense` | `session:created` |
 | Branded types | PascalCase | `SessionId`, `WorkspacePath` |
 
+Read [`docs/code-quality.md`](docs/code-quality.md) before naming anything new — its table adds examples and the Rive state input convention (camelCase, e.g. `isListening`).
+
 > **IPC naming (planned):** `.claude/rules/ipc-naming.md` *(not yet created)*
 
 ---
 
 ## 9. Architectural Boundaries
 
-> **Full rules (planned):** `.claude/rules/architectural-boundaries.md` *(not yet created)*
-> **Error pipeline (planned):** `.claude/rules/error-pipeline.md` *(not yet created)*
+> **Full rules (incl. error pipeline, audit trail, state management, no barrel files):** read [`docs/architecture-rules.md`](docs/architecture-rules.md) before merging any change under `src/` — the hard rules there are non-negotiable.
 
 ---
 
 ## 10. Story Implementation Protocol
 
-> **Full workflow and checklist (planned):** `.claude/rules/tdd-sequence.md` *(not yet created)*
+> **Full workflow and checklist:** read [`docs/story-implementation.md`](docs/story-implementation.md) before implementing a story or marking one done.
 
 ---
 
@@ -236,6 +267,10 @@ npm run dev        → electron-forge start
 npm run build      → electron-forge make
 ```
 
+### Required Environment Variables
+
+- None at build/dev time. The Claude API key is supplied by the user at runtime through the in-app setup flow and stored via Electron `safeStorage` (Security context) — never hardcode it or read it from `process.env` in committed code.
+
 ---
 
 ## 12. File Organization
@@ -252,6 +287,7 @@ npm run build      → electron-forge make
 
 ## References
 
+- **Org Standards:** [combsmith AGENTS.md](https://github.com/combsmith/.github/blob/main/AGENTS.md)
 - **PRD:** `_bmad-output/planning-artifacts/prd.md` (v2.2)
 - **Architecture:** `_bmad-output/planning-artifacts/architecture.md`
 - **UX Design:** `_bmad-output/planning-artifacts/ux-design-specification.md` (v1.5)
