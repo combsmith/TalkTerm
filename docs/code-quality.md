@@ -12,11 +12,11 @@ The org-level AGENTS.md defines general pre-commit requirements. TalkTerm uses *
 npx lint-staged && npx tsc --noEmit && npx vitest related --run
 ```
 
-**lint-staged configuration** (in `package.json`):
+**lint-staged configuration** (in `package.json`; the current command includes `--no-warn-ignored` so staged ESLint-ignored files do not trip `--max-warnings 0`):
 ```json
 {
   "lint-staged": {
-    "*.{ts,tsx}": ["eslint --fix --max-warnings 0", "prettier --write"],
+    "*.{ts,tsx}": ["eslint --fix --max-warnings 0 --no-warn-ignored", "prettier --write"],
     "*.{css,json,md}": ["prettier --write"]
   }
 }

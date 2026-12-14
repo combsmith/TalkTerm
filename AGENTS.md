@@ -28,7 +28,7 @@ This file is the single source of truth for all implementation agents working on
 3. **Mutation testing** — 80% minimum Stryker score
 4. **Clean Architecture** — dependencies point inward, never import outer from inner layers
 5. **DDD bounded contexts** — Agent, Storage, Security, Voice, Avatar, Overlay
-6. **Pre-commit checks** — run automatically on commit via Husky, or manually via `npm run lint && npm run format && npm run typecheck && npm test`
+6. **Pre-commit checks run manually** — `npm run lint && npm run format && npm run typecheck && npm test`. Separately, a Husky hook runs lint-staged, `tsc --noEmit` and related tests automatically on commit; it does not replace the full manual run
 
 ---
 
