@@ -23,12 +23,12 @@ This file is the single source of truth for all implementation agents working on
 
 ## Key Rules
 
-1. **TDD is mandatory** — write tests before implementation (see AGENTS.md Section 1)
+1. **TDD is mandatory** — write tests before implementation (see Section 1 below)
 2. **Coverage thresholds** — 90% branch/function/line/statement
 3. **Mutation testing** — 80% minimum Stryker score
 4. **Clean Architecture** — dependencies point inward, never import outer from inner layers
 5. **DDD bounded contexts** — Agent, Storage, Security, Voice, Avatar, Overlay
-6. **Pre-commit checks run manually** — `npm run lint && npm run format && npm run typecheck && npm test`
+6. **Pre-commit checks** — run automatically on commit via Husky, or manually via `npm run lint && npm run format && npm run typecheck && npm test`
 
 ---
 
