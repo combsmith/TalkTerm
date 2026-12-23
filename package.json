@@ -85,7 +85,7 @@
     "vitest": "^4.1.12",
     "@vitest/mocker": "^4.1.12",
     "tinypool": "^2.2.0",
-    "postcss-selector-parser": "^7.1.7",
+    "postcss-selector-parser": "^7.2.1",
     "postcss-nested": "^9.0.1",
     "cross-spawn": "^7.1.2",
     "ws@>=8.0.0 <8.23.1": "^8.23.1",
