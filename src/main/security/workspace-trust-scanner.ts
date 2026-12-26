@@ -258,7 +258,7 @@ function buildSentinelFinding(
 ): UntrustedConfigFinding {
   return {
     filePath,
-    relativePath: path.relative(resolvedWorkspace, filePath),
+    relativePath: path.relative(resolvedWorkspace, filePath).replaceAll('\\', '/'),
     kind,
     sha256: computeSha256(Buffer.from(sentinel, 'utf-8')),
     plainSummary,
@@ -316,7 +316,7 @@ function recordCandidateFile(
         : false;
   findings.push({
     filePath,
-    relativePath: path.relative(resolvedWorkspace, filePath),
+    relativePath: path.relative(resolvedWorkspace, filePath).replaceAll('\\', '/'),
     kind,
     sha256: computeSha256(result.content),
     plainSummary: describeFinding(kind, executesCommands),

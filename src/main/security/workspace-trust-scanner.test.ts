@@ -672,8 +672,8 @@ describe('WorkspaceTrustScanner', () => {
     fs.chmodSync(filePath, 0o000);
     try {
       const result = scanner.assess(workspaceDir);
-      // Skip assertion when running as root (chmod 0o000 remains readable).
-      if (process.getuid?.() !== 0) {
+      // Skip assertion when running as root or on Windows (where chmod 0o000 may not block reads).
+      if (typeof process.getuid === 'function' && process.getuid() !== 0) {
         expect(result.findings).toEqual([]);
       }
     } finally {
