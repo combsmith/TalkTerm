@@ -191,8 +191,6 @@ Key rules: `no-floating-promises`, `strict-boolean-expressions`, `explicit-funct
 
 Plus: `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noImplicitOverride`
 
-> **Hard constraints (planned):** `.claude/rules/no-shortcuts.md` *(not yet created)*
-
 ---
 
 ## 7. CI Quality Gates (GitHub Actions)
@@ -228,8 +226,6 @@ Plus: `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noImplicitOverr
 | Branded types | PascalCase | `SessionId`, `WorkspacePath` |
 
 Read [`docs/code-quality.md`](docs/code-quality.md) before naming anything new — its table adds examples and the Rive state input convention (camelCase, e.g. `isListening`).
-
-> **IPC naming (planned):** `.claude/rules/ipc-naming.md` *(not yet created)*
 
 ---
 
