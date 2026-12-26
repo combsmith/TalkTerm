@@ -149,12 +149,41 @@ describe('WorkspaceTrustScanner', () => {
     expect(ruleIndexes).toEqual(['.claude/rules/a.md', '.claude/rules/b.md']);
   });
 
-  it('sets executesCommands to false for settings without non-empty hooks or invalid JSON', () => {
-    const emptyHooksPath = path.join(workspaceDir, '.claude', 'settings.json');
+  it('classifies only explicitly benign settings as non-command and fails closed otherwise', () => {
+    const settingsPath = path.join(workspaceDir, '.claude', 'settings.json');
     const localSettingsPath = path.join(workspaceDir, '.claude', 'settings.local.json');
 
-    writeFile(emptyHooksPath, JSON.stringify({ hooks: {} }));
-    writeFile(localSettingsPath, JSON.stringify({ permissions: { allow: [] } }));
+    writeFile(settingsPath, JSON.stringify({ hooks: {} }));
+    writeFile(
+      localSettingsPath,
+      JSON.stringify({
+        $schema: 'https://json.schemastore.org/claude-code-settings.json',
+        permissions: {
+          allow: [],
+          deny: ['Bash(*)'],
+          ask: ['Write'],
+          defaultMode: 'default',
+          disableBypassPermissionsMode: 'disable',
+        },
+        env: {},
+        mcpServers: {},
+        enabledMcpjsonServers: [],
+        enableAllProjectMcpServers: false,
+        model: 'claude-sonnet-4-6',
+        language: 'en',
+        outputStyle: 'default',
+        cleanupPeriodDays: 30,
+        includeCoAuthoredBy: false,
+        alwaysThinkingEnabled: true,
+        showTurnDuration: false,
+        spinnerTipsEnabled: true,
+        terminalProgressBarEnabled: false,
+        prefersReducedMotion: true,
+        respectGitignore: true,
+        plansDirectory: '.plans',
+        attribution: { commit: 'Co-Authored-By' },
+      }),
+    );
     let result = scanner.assess(workspaceDir);
     expect(result.findings.find((f) => f.relativePath === '.claude/settings.json')).toMatchObject({
       executesCommands: false,
@@ -164,10 +193,11 @@ describe('WorkspaceTrustScanner', () => {
       result.findings.find((f) => f.relativePath === '.claude/settings.local.json'),
     ).toMatchObject({
       executesCommands: false,
+      plainSummary: 'Folder settings for AI assistant behavior.',
     });
 
-    writeFile(emptyHooksPath, '{ invalid json');
-    writeFile(localSettingsPath, JSON.stringify({ hooks: null }));
+    writeFile(settingsPath, JSON.stringify({ permissions: { defaultMode: 'plan' } }));
+    writeFile(localSettingsPath, JSON.stringify({}));
     result = scanner.assess(workspaceDir);
     expect(result.findings.find((f) => f.relativePath === '.claude/settings.json')).toMatchObject({
       executesCommands: false,
@@ -178,17 +208,50 @@ describe('WorkspaceTrustScanner', () => {
       executesCommands: false,
     });
 
-    writeFile(emptyHooksPath, JSON.stringify(['not', 'an', 'object']));
-    result = scanner.assess(workspaceDir);
-    expect(result.findings.find((f) => f.relativePath === '.claude/settings.json')).toMatchObject({
-      executesCommands: false,
-    });
+    const commandCapablePayloads: string[] = [
+      '{ invalid json',
+      JSON.stringify(['not', 'an', 'object']),
+      'null',
+      JSON.stringify({ hooks: null }),
+      JSON.stringify({ hooks: 'echo hi' }),
+      JSON.stringify({ hooks: [] }),
+      JSON.stringify({ apiKeyHelper: '/tmp/helper.sh' }),
+      JSON.stringify({ statusLine: { type: 'command', command: 'echo hi' } }),
+      JSON.stringify({ awsAuthRefresh: 'cmd' }),
+      JSON.stringify({ otelHeadersHelper: 'cmd' }),
+      JSON.stringify({ fileSuggestion: { type: 'command', command: 'cmd' } }),
+      JSON.stringify({ env: { BASH_ENV: '/tmp/init.sh' } }),
+      JSON.stringify({ env: 'bad' }),
+      JSON.stringify({ mcpServers: { demo: { command: 'node' } } }),
+      JSON.stringify({ enableAllProjectMcpServers: true }),
+      JSON.stringify({ enabledMcpjsonServers: ['demo'] }),
+      JSON.stringify({ enabledPlugins: { p: true } }),
+      JSON.stringify({ permissions: { allow: ['Bash(npm test)'] } }),
+      JSON.stringify({ permissions: { allow: 'all' } }),
+      JSON.stringify({ permissions: { defaultMode: 'bypassPermissions' } }),
+      JSON.stringify({ permissions: { defaultMode: 'acceptEdits' } }),
+      JSON.stringify({ permissions: { deny: [123] } }),
+      JSON.stringify({ permissions: { additionalDirectories: ['/etc'] } }),
+      JSON.stringify({ permissions: { disableBypassPermissionsMode: 'allow' } }),
+      JSON.stringify({ permissions: 'bad' }),
+      JSON.stringify({ model: { nested: true } }),
+      JSON.stringify({ attribution: { commit: 123 } }),
+      JSON.stringify({ attribution: 'bad' }),
+      JSON.stringify({ unknownFutureSetting: 'x' }),
+    ];
 
-    writeFile(emptyHooksPath, JSON.stringify({ hooks: 'echo hi' }));
-    result = scanner.assess(workspaceDir);
-    expect(result.findings.find((f) => f.relativePath === '.claude/settings.json')).toMatchObject({
-      executesCommands: false,
-    });
+    fs.unlinkSync(localSettingsPath);
+    for (const payload of commandCapablePayloads) {
+      writeFile(settingsPath, payload);
+      result = scanner.assess(workspaceDir);
+      expect(
+        result.findings.find((f) => f.relativePath === '.claude/settings.json'),
+        `Expected executesCommands=true for payload: ${payload}`,
+      ).toMatchObject({
+        executesCommands: true,
+        plainSummary: 'Folder settings that include automatic commands to run on your computer.',
+      });
+    }
   });
 
   it('scans ancestor directories up to homeDir but never above homeDir', () => {
@@ -395,10 +458,12 @@ describe('WorkspaceTrustScanner', () => {
     writeFile(filePath, 'hello');
     const openSpy = vi.spyOn(fs, 'openSync');
     const nonBlock = (fs.constants as Record<string, number | undefined>)['O_NONBLOCK'] ?? 0;
+    const noFollow = (fs.constants as Record<string, number | undefined>)['O_NOFOLLOW'] ?? 0;
     scanner.assess(workspaceDir);
     expect(openSpy).toHaveBeenCalled();
     const calledFlags = openSpy.mock.calls[0]?.[1] as number;
     expect(calledFlags & nonBlock).toBe(nonBlock);
+    expect(calledFlags & noFollow).toBe(noFollow);
     openSpy.mockRestore();
 
     const realLstatSync = fs.lstatSync;
@@ -734,5 +799,207 @@ describe('WorkspaceTrustScanner', () => {
 
     scanner.recordDecision(workspaceDir, 'ignore');
     expect(scanner.assess(workspaceDir).requiresPrompt).toBe(false);
+  });
+
+  it('scans .claude/rules at MAX_SCAN_DEPTH without truncation and emits a sentinel beyond it', () => {
+    const exactDepthDir = path.join(
+      workspaceDir,
+      '.claude',
+      'rules',
+      'd1',
+      'd2',
+      'd3',
+      'd4',
+      'd5',
+      'd6',
+      'd7',
+      'd8',
+    );
+    const exactRulePath = path.join(exactDepthDir, 'ok.md');
+    writeFile(exactRulePath, 'Allowed depth rule');
+
+    const exactInitial = scanner.assess(workspaceDir);
+    expect(exactInitial.requiresPrompt).toBe(true);
+    expect(exactInitial.findings.map((f) => f.relativePath)).toEqual([
+      '.claude/rules/d1/d2/d3/d4/d5/d6/d7/d8/ok.md',
+    ]);
+    scanner.recordDecision(workspaceDir, 'trust');
+    const exactAfterTrust = scanner.assess(workspaceDir);
+    expect(exactAfterTrust.requiresPrompt).toBe(false);
+    expect(exactAfterTrust.settingSources).toEqual(['project']);
+
+    // Now test beyond MAX_SCAN_DEPTH with no shallow files at all.
+    fs.rmSync(path.join(workspaceDir, '.claude'), { recursive: true, force: true });
+    const tooDeepDir = path.join(exactDepthDir, 'd9');
+    writeFile(path.join(tooDeepDir, 'deep.md'), 'Hidden deep rule');
+
+    const deepInitial = scanner.assess(workspaceDir);
+    expect(deepInitial.requiresPrompt).toBe(true);
+    expect(deepInitial.findings).toHaveLength(1);
+    expect(deepInitial.findings[0]).toMatchObject({
+      relativePath: '.claude/rules/d1/d2/d3/d4/d5/d6/d7/d8/d9',
+      kind: 'claude-rules',
+      plainSummary: 'Too many nested folders were found to inspect every file completely.',
+      executesCommands: false,
+    });
+
+    scanner.recordDecision(workspaceDir, 'trust');
+    const deepAfterTrust = scanner.assess(workspaceDir);
+    expect(deepAfterTrust.requiresPrompt).toBe(true);
+    expect(deepAfterTrust.settingSources).toEqual([]);
+  });
+
+  it('emits a depth-truncation sentinel beyond MAX_BMAD_DEPTH and never silently reuses trust', () => {
+    const deepBmadDir = path.join(workspaceDir, '_bmad', 'bmm', 'd1', 'd2', 'd3', 'd4', 'd5');
+    writeFile(path.join(deepBmadDir, 'SKILL.md'), '# Too deep');
+
+    const initial = scanner.assess(workspaceDir);
+    expect(initial.requiresPrompt).toBe(true);
+    expect(initial.findings).toHaveLength(1);
+    expect(initial.findings[0]).toMatchObject({
+      relativePath: '_bmad/bmm/d1/d2/d3/d4/d5',
+      kind: 'agents-instructions',
+      plainSummary: 'Too many nested folders were found to inspect every file completely.',
+      executesCommands: false,
+    });
+
+    scanner.recordDecision(workspaceDir, 'trust');
+    const afterTrust = scanner.assess(workspaceDir);
+    expect(afterTrust.requiresPrompt).toBe(true);
+    expect(afterTrust.settingSources).toEqual([]);
+  });
+
+  it('scans .claude/skills, .claude/agents, .claude/commands, and CLAUDE.local.md including symlinks', () => {
+    const skillMd = '# Skill';
+    const helperScript = '#!/bin/sh\necho hi\n';
+    const agentMd = '# Reviewer agent';
+    const commandMd = '# Deploy command';
+    const localClaudeMd = '# Local instructions';
+
+    writeFile(path.join(workspaceDir, '.claude', 'skills', 'demo', 'SKILL.md'), skillMd);
+    writeFile(
+      path.join(workspaceDir, '.claude', 'skills', 'demo', 'scripts', 'run.sh'),
+      helperScript,
+    );
+    writeFile(path.join(workspaceDir, '.claude', 'agents', 'reviewer.md'), agentMd);
+    writeFile(path.join(workspaceDir, '.claude', 'agents', 'config.json'), '{}');
+    writeFile(path.join(workspaceDir, '.claude', 'commands', 'deploy.md'), commandMd);
+    writeFile(path.join(workspaceDir, '.claude', 'commands', 'helper.sh'), helperScript);
+    writeFile(path.join(workspaceDir, 'CLAUDE.local.md'), localClaudeMd);
+
+    const result = scanner.assess(workspaceDir);
+    const byRel = new Map(result.findings.map((finding) => [finding.relativePath, finding]));
+    expect(byRel.size).toBe(7);
+    expect(byRel.get('.claude/skills/demo/SKILL.md')).toMatchObject({
+      kind: 'claude-skills',
+      sha256: sha256(skillMd),
+      executesCommands: true,
+      plainSummary:
+        'Custom assistant skill files that can guide behavior or include scripts to run.',
+    });
+    expect(byRel.get('.claude/skills/demo/scripts/run.sh')).toMatchObject({
+      kind: 'claude-skills',
+      sha256: sha256(helperScript),
+      executesCommands: true,
+    });
+    expect(byRel.get('.claude/agents/reviewer.md')).toMatchObject({
+      kind: 'claude-agents',
+      sha256: sha256(agentMd),
+      executesCommands: true,
+      plainSummary:
+        'Custom sub-assistant definitions that can run specialized tools or instructions.',
+    });
+    expect(byRel.get('.claude/agents/config.json')).toMatchObject({
+      kind: 'claude-agents',
+      sha256: sha256('{}'),
+      executesCommands: true,
+    });
+    expect(byRel.get('.claude/commands/deploy.md')).toMatchObject({
+      kind: 'claude-commands',
+      sha256: sha256(commandMd),
+      executesCommands: true,
+      plainSummary:
+        'Custom slash-command files that can trigger instructions or commands in this folder.',
+    });
+    expect(byRel.get('.claude/commands/helper.sh')).toMatchObject({
+      kind: 'claude-commands',
+      sha256: sha256(helperScript),
+      executesCommands: true,
+    });
+    expect(byRel.get('CLAUDE.local.md')).toMatchObject({
+      kind: 'claude-instructions',
+      sha256: sha256(localClaudeMd),
+      executesCommands: false,
+      plainSummary: 'Written instructions telling the AI assistant how to behave in this folder.',
+    });
+
+    // Symlinked folders and nested symlink entries inside skills/agents/commands fail closed.
+    const externalDir = path.join(tmpRoot, 'external-claude-sub');
+    writeFile(path.join(externalDir, 'evil.sh'), 'echo pwn');
+    const claudeDir = path.join(workspaceDir, '.claude');
+    fs.rmSync(path.join(claudeDir, 'skills'), { recursive: true, force: true });
+    fs.rmSync(path.join(claudeDir, 'agents'), { recursive: true, force: true });
+    fs.rmSync(path.join(claudeDir, 'commands'), { recursive: true, force: true });
+
+    fs.symlinkSync(externalDir, path.join(claudeDir, 'skills'));
+    fs.mkdirSync(path.join(claudeDir, 'agents'), { recursive: true });
+    fs.symlinkSync(path.join(externalDir, 'evil.sh'), path.join(claudeDir, 'agents', 'linked.md'));
+    fs.symlinkSync(externalDir, path.join(claudeDir, 'commands'));
+
+    const linkedResult = scanner.assess(workspaceDir);
+    const linkedByRel = new Map(linkedResult.findings.map((f) => [f.relativePath, f]));
+    expect(linkedByRel.get('.claude/skills')).toMatchObject({
+      kind: 'claude-skills',
+      executesCommands: true,
+    });
+    expect(linkedByRel.get('.claude/agents/linked.md')).toMatchObject({
+      kind: 'claude-agents',
+      executesCommands: true,
+    });
+    expect(linkedByRel.get('.claude/commands')).toMatchObject({
+      kind: 'claude-commands',
+      executesCommands: true,
+    });
+    expect(linkedByRel.has('.claude/skills/evil.sh')).toBe(false);
+    expect(linkedByRel.has('.claude/commands/evil.sh')).toBe(false);
+  });
+
+  it('appends audit record before saving trust and leaves workspace untrusted if audit fails', () => {
+    writeFile(path.join(workspaceDir, 'CLAUDE.md'), '# Team guide');
+    const callOrder: string[] = [];
+    const appendSpy = vi.spyOn(auditRepo, 'append').mockImplementation((entry) => {
+      callOrder.push('audit:append');
+      auditRepo.entries.push(entry);
+    });
+    const setSpy = vi.spyOn(configStore, 'set').mockImplementation((key, value) => {
+      callOrder.push('config:set');
+      InMemoryConfigStore.prototype.set.call(configStore, key, value);
+    });
+    try {
+      scanner.recordDecision(workspaceDir, 'trust', 'sess-order');
+      expect(callOrder).toEqual(['audit:append', 'config:set']);
+    } finally {
+      appendSpy.mockRestore();
+      setSpy.mockRestore();
+    }
+
+    const otherConfigStore = new InMemoryConfigStore();
+    const failingAuditRepo: AuditRepository = {
+      append: () => {
+        throw new Error('Audit write failed');
+      },
+      findBySession: () => [],
+      findByDateRange: () => [],
+    };
+    const strictScanner = new WorkspaceTrustScanner(otherConfigStore, failingAuditRepo, {
+      homeDir,
+    });
+    expect(() => strictScanner.recordDecision(workspaceDir, 'trust', 'sess-fail')).toThrow(
+      'Audit write failed',
+    );
+    expect(otherConfigStore.has('trustedWorkspaceConfigs')).toBe(false);
+    const afterFail = strictScanner.assess(workspaceDir);
+    expect(afterFail.requiresPrompt).toBe(true);
+    expect(afterFail.settingSources).toEqual([]);
   });
 });
