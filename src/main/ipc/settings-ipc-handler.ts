@@ -158,10 +158,14 @@ export class SettingsIPCHandler implements IPCRegistrar {
 
       ipcMain.handle(
         IPC_CHANNELS.WORKSPACE_SET_TRUST,
-        (_event: unknown, workspacePath: unknown, decision: unknown) => {
+        (_event: unknown, workspacePath: unknown, decision: unknown, sessionId?: unknown) => {
           const validPath = validateString(workspacePath, 'Workspace path');
           if (decision !== 'ignore' && decision !== 'trust') {
             throw new Error('Trust decision must be either "ignore" or "trust"');
+          }
+          if (sessionId !== undefined) {
+            const validSessionId = validateString(sessionId, 'Session ID');
+            return trustScanner.recordDecision(validPath, decision, validSessionId);
           }
           return trustScanner.recordDecision(validPath, decision);
         },

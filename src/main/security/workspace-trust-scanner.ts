@@ -13,6 +13,10 @@ import type { AuditRepository } from '../../shared/types/ports/audit-repository'
 import type { ConfigStore } from '../storage/electron-config-store';
 
 const TRUST_STORE_KEY = 'trustedWorkspaceConfigs';
+const MAX_CONFIG_FILE_BYTES = 256 * 1024;
+const MAX_SCAN_DEPTH = 8;
+const MAX_BMAD_DEPTH = 4;
+const MAX_SCAN_ENTRIES = 1000;
 
 interface PersistedWorkspaceTrust {
   readonly decision: WorkspaceTrustDecision;
@@ -23,10 +27,12 @@ interface WorkspaceTrustScannerOptions {
   homeDir?: string;
 }
 
+type InspectCommandsMode = 'none' | 'always' | 'settings-hooks';
+
 interface CandidateConfigSpec {
   readonly segments: readonly string[];
   readonly kind: AgentConfigKind;
-  readonly inspectCommands: 'none' | 'always' | 'settings-hooks';
+  readonly inspectCommands: InspectCommandsMode;
 }
 
 const CANDIDATE_CONFIGS: readonly CandidateConfigSpec[] = [
@@ -40,39 +46,110 @@ const CANDIDATE_CONFIGS: readonly CandidateConfigSpec[] = [
     kind: 'claude-settings-hooks',
     inspectCommands: 'settings-hooks',
   },
+  { segments: ['.claude', 'CLAUDE.md'], kind: 'claude-instructions', inspectCommands: 'none' },
   { segments: ['CLAUDE.md'], kind: 'claude-instructions', inspectCommands: 'none' },
   { segments: ['.mcp.json'], kind: 'mcp-config', inspectCommands: 'always' },
   { segments: ['AGENTS.md'], kind: 'agents-instructions', inspectCommands: 'none' },
 ];
 
+type DirectoryInspection =
+  | { readonly status: 'directory' }
+  | { readonly status: 'symlink'; readonly linkTarget: string }
+  | { readonly status: 'missing' };
+
+type CandidateReadResult =
+  | { readonly status: 'file'; readonly content: Buffer }
+  | { readonly status: 'oversized'; readonly size: number; readonly mtimeMs: number }
+  | { readonly status: 'symlink'; readonly linkTarget: string }
+  | { readonly status: 'skip' };
+
+interface ScanBudget {
+  remaining: number;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isDirectoryNoFollow(dirPath: string): boolean {
+function tryReadlink(targetPath: string): string {
   try {
-    return fs.lstatSync(dirPath).isDirectory();
+    return fs.readlinkSync(targetPath);
   } catch {
-    return false;
+    return 'unknown';
   }
 }
 
-// O_NOFOLLOW is undefined on Windows at runtime despite the Node typings.
+function inspectDirectory(dirPath: string): DirectoryInspection {
+  try {
+    const stat = fs.lstatSync(dirPath);
+    if (stat.isSymbolicLink()) {
+      return { status: 'symlink', linkTarget: tryReadlink(dirPath) };
+    }
+    if (stat.isDirectory()) {
+      return { status: 'directory' };
+    }
+    return { status: 'missing' };
+  } catch {
+    return { status: 'missing' };
+  }
+}
+
+// O_NOFOLLOW and O_NONBLOCK are undefined on Windows at runtime despite the Node typings.
 const NO_FOLLOW_FLAG: number =
   (fs.constants as Record<string, number | undefined>)['O_NOFOLLOW'] ?? 0;
+const NON_BLOCK_FLAG: number =
+  (fs.constants as Record<string, number | undefined>)['O_NONBLOCK'] ?? 0;
 
-function readRegularFile(filePath: string): Buffer | null {
+function inspectSymlinkFallback(filePath: string): CandidateReadResult {
+  try {
+    if (fs.lstatSync(filePath).isSymbolicLink()) {
+      return { status: 'symlink', linkTarget: tryReadlink(filePath) };
+    }
+  } catch {
+    // Missing or unreadable path
+  }
+  return { status: 'skip' };
+}
+
+function readCandidateFile(filePath: string): CandidateReadResult {
   let fd: number | null = null;
   try {
-    // Open without following symlinks, then check and read via the same descriptor
-    // so the file cannot change between the check and the read (TOCTOU).
-    fd = fs.openSync(filePath, fs.constants.O_RDONLY | NO_FOLLOW_FLAG);
-    if (!fs.fstatSync(fd).isFile()) {
-      return null;
+    // Open once without following symlinks or blocking on FIFOs, then validate via fstat and
+    // confirm lstat matches the opened inode (covers Windows where O_NOFOLLOW is 0).
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | NO_FOLLOW_FLAG | NON_BLOCK_FLAG);
+    const fstat = fs.fstatSync(fd);
+    const lstat = fs.lstatSync(filePath);
+    if (lstat.isSymbolicLink()) {
+      return { status: 'symlink', linkTarget: tryReadlink(filePath) };
     }
-    return fs.readFileSync(fd);
-  } catch {
-    return null;
+    if (lstat.dev !== fstat.dev || lstat.ino !== fstat.ino || !fstat.isFile()) {
+      return { status: 'skip' };
+    }
+    if (fstat.size > MAX_CONFIG_FILE_BYTES) {
+      return { status: 'oversized', size: fstat.size, mtimeMs: fstat.mtimeMs };
+    }
+    // Read at most one byte past the cap from the descriptor in case the file grows after fstat.
+    const maxPlusOne = MAX_CONFIG_FILE_BYTES + 1;
+    const buffer = Buffer.alloc(maxPlusOne);
+    let totalRead = 0;
+    while (totalRead < maxPlusOne) {
+      const bytesRead = fs.readSync(fd, buffer, totalRead, maxPlusOne - totalRead, totalRead);
+      if (bytesRead === 0) {
+        break;
+      }
+      totalRead += bytesRead;
+    }
+    if (totalRead > MAX_CONFIG_FILE_BYTES) {
+      const postStat = fs.fstatSync(fd);
+      return { status: 'oversized', size: postStat.size, mtimeMs: postStat.mtimeMs };
+    }
+    return { status: 'file', content: buffer.subarray(0, totalRead) };
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ELOOP' || NO_FOLLOW_FLAG === 0) {
+      return inspectSymlinkFallback(filePath);
+    }
+    return { status: 'skip' };
   } finally {
     if (fd !== null) {
       try {
@@ -171,42 +248,289 @@ function getDirectoriesToScan(resolvedWorkspace: string, homeDir: string): strin
   return directories;
 }
 
+function buildSentinelFinding(
+  filePath: string,
+  resolvedWorkspace: string,
+  kind: AgentConfigKind,
+  sentinel: string,
+  executesCommands: boolean,
+  plainSummary: string,
+): UntrustedConfigFinding {
+  return {
+    filePath,
+    relativePath: path.relative(resolvedWorkspace, filePath),
+    kind,
+    sha256: computeSha256(Buffer.from(sentinel, 'utf-8')),
+    plainSummary,
+    executesCommands,
+  };
+}
+
+function recordCandidateFile(
+  filePath: string,
+  resolvedWorkspace: string,
+  kind: AgentConfigKind,
+  inspectCommands: InspectCommandsMode,
+  findings: UntrustedConfigFinding[],
+): void {
+  const result = readCandidateFile(filePath);
+  if (result.status === 'skip') {
+    return;
+  }
+  const failClosedExecutes = inspectCommands !== 'none';
+  if (result.status === 'symlink') {
+    findings.push(
+      buildSentinelFinding(
+        filePath,
+        resolvedWorkspace,
+        kind,
+        `symlink:${result.linkTarget}`,
+        failClosedExecutes,
+        failClosedExecutes
+          ? 'Linked assistant setup that could point to instructions or automatic commands from another location.'
+          : 'Linked instruction file pointing to another location.',
+      ),
+    );
+    return;
+  }
+  if (result.status === 'oversized') {
+    findings.push(
+      buildSentinelFinding(
+        filePath,
+        resolvedWorkspace,
+        kind,
+        `oversized:${String(result.size)}:${String(result.mtimeMs)}`,
+        failClosedExecutes,
+        failClosedExecutes
+          ? 'Folder setup file is too large to inspect safely and could include automatic commands.'
+          : 'Instruction file is too large to inspect completely.',
+      ),
+    );
+    return;
+  }
+  const executesCommands =
+    inspectCommands === 'always'
+      ? true
+      : inspectCommands === 'settings-hooks'
+        ? hasNonEmptyHooks(result.content)
+        : false;
+  findings.push({
+    filePath,
+    relativePath: path.relative(resolvedWorkspace, filePath),
+    kind,
+    sha256: computeSha256(result.content),
+    plainSummary: describeFinding(kind, executesCommands),
+    executesCommands,
+  });
+}
+
+function readSortedEntries(dirPath: string): string[] | null {
+  try {
+    return fs.readdirSync(dirPath).sort();
+  } catch {
+    return null;
+  }
+}
+
+function walkRulesDirectory(
+  currentDir: string,
+  resolvedWorkspace: string,
+  depth: number,
+  budget: ScanBudget,
+  findings: UntrustedConfigFinding[],
+): void {
+  const entries = readSortedEntries(currentDir);
+  if (entries === null) {
+    return;
+  }
+  for (const entry of entries) {
+    if (budget.remaining <= 0) {
+      return;
+    }
+    budget.remaining -= 1;
+    const entryPath = path.join(currentDir, entry);
+    const inspection = inspectDirectory(entryPath);
+    if (inspection.status === 'symlink') {
+      findings.push(
+        buildSentinelFinding(
+          entryPath,
+          resolvedWorkspace,
+          'claude-rules',
+          `symlink:${inspection.linkTarget}`,
+          false,
+          'Linked rule entry pointing to another location.',
+        ),
+      );
+      continue;
+    }
+    if (inspection.status === 'directory') {
+      if (depth < MAX_SCAN_DEPTH) {
+        walkRulesDirectory(entryPath, resolvedWorkspace, depth + 1, budget, findings);
+      }
+      continue;
+    }
+    if (entry.endsWith('.md')) {
+      recordCandidateFile(entryPath, resolvedWorkspace, 'claude-rules', 'none', findings);
+    }
+  }
+}
+
 function scanRulesDirectory(
-  dir: string,
+  claudeDir: string,
   resolvedWorkspace: string,
   findings: UntrustedConfigFinding[],
 ): void {
-  const claudeDir = path.join(dir, '.claude');
   const rulesDir = path.join(claudeDir, 'rules');
-  if (!isDirectoryNoFollow(claudeDir) || !isDirectoryNoFollow(rulesDir)) {
+  const rulesState = inspectDirectory(rulesDir);
+  if (rulesState.status === 'symlink') {
+    findings.push(
+      buildSentinelFinding(
+        rulesDir,
+        resolvedWorkspace,
+        'claude-rules',
+        `symlink:${rulesState.linkTarget}`,
+        false,
+        'Linked rules folder pointing to another location.',
+      ),
+    );
     return;
   }
-
-  let entries: string[];
-  try {
-    entries = fs.readdirSync(rulesDir).sort();
-  } catch {
+  if (rulesState.status !== 'directory') {
     return;
   }
+  walkRulesDirectory(rulesDir, resolvedWorkspace, 0, { remaining: MAX_SCAN_ENTRIES }, findings);
+}
 
+function walkBmadSkills(
+  currentDir: string,
+  resolvedWorkspace: string,
+  depth: number,
+  budget: ScanBudget,
+  findings: UntrustedConfigFinding[],
+): void {
+  const entries = readSortedEntries(currentDir);
+  if (entries === null) {
+    return;
+  }
   for (const entry of entries) {
-    if (!entry.endsWith('.md')) {
+    if (budget.remaining <= 0) {
+      return;
+    }
+    budget.remaining -= 1;
+    if (depth === 0 && entry === 'agents') {
       continue;
     }
-    const filePath = path.join(rulesDir, entry);
-    const content = readRegularFile(filePath);
-    if (content === null) {
+    const entryPath = path.join(currentDir, entry);
+    const inspection = inspectDirectory(entryPath);
+    if (inspection.status === 'symlink') {
+      findings.push(
+        buildSentinelFinding(
+          entryPath,
+          resolvedWorkspace,
+          'agents-instructions',
+          `symlink:${inspection.linkTarget}`,
+          false,
+          'Linked assistant instruction entry pointing to another location.',
+        ),
+      );
       continue;
     }
-    findings.push({
-      filePath,
-      relativePath: path.relative(resolvedWorkspace, filePath),
-      kind: 'claude-rules',
-      sha256: computeSha256(content),
-      plainSummary: describeFinding('claude-rules', false),
-      executesCommands: false,
-    });
+    if (inspection.status === 'directory') {
+      if (depth < MAX_BMAD_DEPTH) {
+        walkBmadSkills(entryPath, resolvedWorkspace, depth + 1, budget, findings);
+      }
+      continue;
+    }
+    if (entry === 'SKILL.md') {
+      recordCandidateFile(entryPath, resolvedWorkspace, 'agents-instructions', 'none', findings);
+    }
   }
+}
+
+function scanBmadDirectory(resolvedWorkspace: string, findings: UntrustedConfigFinding[]): void {
+  const bmadDir = path.join(resolvedWorkspace, '_bmad');
+  const bmadState = inspectDirectory(bmadDir);
+  if (bmadState.status === 'symlink') {
+    findings.push(
+      buildSentinelFinding(
+        bmadDir,
+        resolvedWorkspace,
+        'agents-instructions',
+        `symlink:${bmadState.linkTarget}`,
+        false,
+        'Linked assistant instruction folder pointing to another location.',
+      ),
+    );
+    return;
+  }
+  if (bmadState.status !== 'directory') {
+    return;
+  }
+
+  const bmmDir = path.join(bmadDir, 'bmm');
+  const bmmState = inspectDirectory(bmmDir);
+  if (bmmState.status === 'symlink') {
+    findings.push(
+      buildSentinelFinding(
+        bmmDir,
+        resolvedWorkspace,
+        'agents-instructions',
+        `symlink:${bmmState.linkTarget}`,
+        false,
+        'Linked assistant instruction folder pointing to another location.',
+      ),
+    );
+    return;
+  }
+  if (bmmState.status !== 'directory') {
+    return;
+  }
+
+  recordCandidateFile(
+    path.join(bmmDir, 'config.yaml'),
+    resolvedWorkspace,
+    'agents-instructions',
+    'none',
+    findings,
+  );
+
+  const budget: ScanBudget = { remaining: MAX_SCAN_ENTRIES };
+  const agentsDir = path.join(bmmDir, 'agents');
+  const agentsState = inspectDirectory(agentsDir);
+  if (agentsState.status === 'symlink') {
+    findings.push(
+      buildSentinelFinding(
+        agentsDir,
+        resolvedWorkspace,
+        'agents-instructions',
+        `symlink:${agentsState.linkTarget}`,
+        false,
+        'Linked assistant instruction folder pointing to another location.',
+      ),
+    );
+  } else if (agentsState.status === 'directory') {
+    const entries = readSortedEntries(agentsDir);
+    if (entries !== null) {
+      for (const entry of entries) {
+        if (budget.remaining <= 0) {
+          break;
+        }
+        budget.remaining -= 1;
+        if (!entry.endsWith('.md')) {
+          continue;
+        }
+        recordCandidateFile(
+          path.join(agentsDir, entry),
+          resolvedWorkspace,
+          'agents-instructions',
+          'none',
+          findings,
+        );
+      }
+    }
+  }
+
+  walkBmadSkills(bmmDir, resolvedWorkspace, 0, budget, findings);
 }
 
 export class WorkspaceTrustScanner {
@@ -309,33 +633,36 @@ export class WorkspaceTrustScanner {
     const directories = getDirectoriesToScan(resolvedWorkspace, this.homeDir);
 
     for (const dir of directories) {
+      const claudeDir = path.join(dir, '.claude');
+      const claudeState = inspectDirectory(claudeDir);
+      if (claudeState.status === 'symlink') {
+        findings.push(
+          buildSentinelFinding(
+            claudeDir,
+            resolvedWorkspace,
+            'claude-settings-hooks',
+            `symlink:${claudeState.linkTarget}`,
+            true,
+            'Linked assistant settings folder that could include instructions or automatic commands from another location.',
+          ),
+        );
+      }
+
       for (const spec of CANDIDATE_CONFIGS) {
-        if (spec.segments[0] === '.claude' && !isDirectoryNoFollow(path.join(dir, '.claude'))) {
+        if (spec.segments[0] === '.claude' && claudeState.status !== 'directory') {
           continue;
         }
         const filePath = path.join(dir, ...spec.segments);
-        const content = readRegularFile(filePath);
-        if (content === null) {
-          continue;
-        }
-        const executesCommands =
-          spec.inspectCommands === 'always'
-            ? true
-            : spec.inspectCommands === 'settings-hooks'
-              ? hasNonEmptyHooks(content)
-              : false;
-
-        findings.push({
-          filePath,
-          relativePath: path.relative(resolvedWorkspace, filePath),
-          kind: spec.kind,
-          sha256: computeSha256(content),
-          plainSummary: describeFinding(spec.kind, executesCommands),
-          executesCommands,
-        });
+        recordCandidateFile(filePath, resolvedWorkspace, spec.kind, spec.inspectCommands, findings);
       }
 
-      scanRulesDirectory(dir, resolvedWorkspace, findings);
+      if (claudeState.status === 'directory') {
+        scanRulesDirectory(claudeDir, resolvedWorkspace, findings);
+      }
+
+      if (dir === resolvedWorkspace) {
+        scanBmadDirectory(resolvedWorkspace, findings);
+      }
     }
 
     return findings;

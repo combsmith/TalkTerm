@@ -39,10 +39,12 @@ export interface ElectronAPI {
   setWorkspace: (path: string) => Promise<void>;
   getWorkspace?: () => Promise<string | null>;
   openFileUploadDialog: () => Promise<string[]>;
+  getPathForFile?: (file: File) => string;
   assessWorkspaceTrust: (workspacePath: string) => Promise<WorkspaceTrustAssessment>;
   setWorkspaceTrust: (
     workspacePath: string,
     decision: WorkspaceTrustDecision,
+    sessionId?: string,
   ) => Promise<WorkspaceTrustAssessment>;
 
   // Launch

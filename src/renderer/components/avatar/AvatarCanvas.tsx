@@ -1,4 +1,5 @@
-import { useRive, useStateMachineInput } from '@rive-app/react-canvas';
+import riveWasmUrl from '@rive-app/canvas/rive.wasm?url';
+import * as riveReactCanvas from '@rive-app/react-canvas';
 import {
   Component,
   useCallback,
@@ -17,6 +18,27 @@ const DEEP_THINKING_COLOR = '#6366F1';
 const DEEP_THINKING_HIGHLIGHT = '#818CF8';
 const ERROR_COLOR = '#E0301E';
 const ERROR_AMBER = '#F59E0B';
+
+let isRiveWasmConfigured = false;
+
+interface RuntimeLoaderLike {
+  setWasmUrl?: (url: string) => void;
+}
+
+function getRuntimeLoader(mod: Readonly<Record<string, unknown>>): RuntimeLoaderLike | undefined {
+  if (!('RuntimeLoader' in mod)) {
+    return undefined;
+  }
+  return mod['RuntimeLoader'] as RuntimeLoaderLike | undefined;
+}
+
+function configureLocalRiveWasm(): void {
+  if (isRiveWasmConfigured) {
+    return;
+  }
+  isRiveWasmConfigured = true;
+  getRuntimeLoader(riveReactCanvas)?.setWasmUrl?.(riveWasmUrl);
+}
 
 interface AvatarCanvasProps {
   state: AvatarAnimationState;
@@ -75,7 +97,9 @@ function RiveAvatarPlayer({
     [riveAssetPath, onLoadError],
   );
 
-  const { rive, RiveComponent } = useRive({
+  configureLocalRiveWasm();
+
+  const { rive, RiveComponent } = riveReactCanvas.useRive({
     src: riveAssetPath,
     stateMachine: stateMachineName,
     autoplay: true,
@@ -83,11 +107,27 @@ function RiveAvatarPlayer({
   });
 
   /* eslint-disable @typescript-eslint/no-deprecated -- useStateMachineInput binds the camelCase Rive state machine inputs specified for MVP avatars */
-  const isListeningInput = useStateMachineInput(rive, stateMachineName, 'isListening');
-  const isThinkingInput = useStateMachineInput(rive, stateMachineName, 'isThinking');
-  const isDeepThinkingInput = useStateMachineInput(rive, stateMachineName, 'isDeepThinking');
-  const isSpeakingInput = useStateMachineInput(rive, stateMachineName, 'isSpeaking');
-  const hasErrorInput = useStateMachineInput(rive, stateMachineName, 'hasError');
+  const isListeningInput = riveReactCanvas.useStateMachineInput(
+    rive,
+    stateMachineName,
+    'isListening',
+  );
+  const isThinkingInput = riveReactCanvas.useStateMachineInput(
+    rive,
+    stateMachineName,
+    'isThinking',
+  );
+  const isDeepThinkingInput = riveReactCanvas.useStateMachineInput(
+    rive,
+    stateMachineName,
+    'isDeepThinking',
+  );
+  const isSpeakingInput = riveReactCanvas.useStateMachineInput(
+    rive,
+    stateMachineName,
+    'isSpeaking',
+  );
+  const hasErrorInput = riveReactCanvas.useStateMachineInput(rive, stateMachineName, 'hasError');
   /* eslint-enable @typescript-eslint/no-deprecated */
 
   useEffect(() => {
