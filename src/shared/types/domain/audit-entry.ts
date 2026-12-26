@@ -103,8 +103,8 @@ function formatReceiptSummary(entry: AuditEntry): string {
       if (decisionSource === 'workspace-read') {
         const target = readNonEmptyString(entry.details, 'target');
         return target !== undefined
-          ? `Read ${truncateText(target)} (auto-allowed inside project)`
-          : 'Read inside project (auto-allowed)';
+          ? `Auto-approved Read ${truncateText(target)} (inside project)`
+          : 'Auto-approved Read inside project';
       }
       return formatToolSummary('Approved', entry.details);
     }

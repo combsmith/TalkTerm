@@ -93,7 +93,9 @@ export function AuditLog({ entries, onClose, onRefresh }: AuditLogProps): ReactE
             role="status"
             className="rounded-md bg-surface-muted p-4 text-small text-text-muted-on-dark"
           >
-            No actions recorded in this session yet.
+            {entries.length === 0
+              ? 'No actions recorded in this session yet.'
+              : 'No actions match this filter.'}
           </p>
         ) : (
           filtered.map(({ receipt, userIntent }) => {

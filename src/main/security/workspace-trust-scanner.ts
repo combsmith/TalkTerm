@@ -96,13 +96,19 @@ interface SymlinkFingerprint {
 type DirectoryInspection =
   | { readonly status: 'directory' }
   | { readonly status: 'symlink'; readonly linkTarget: string }
+  | { readonly status: 'unreadable'; readonly code: string }
   | { readonly status: 'missing' };
 
 type CandidateReadResult =
   | { readonly status: 'file'; readonly content: Buffer }
   | { readonly status: 'oversized'; readonly size: number; readonly mtimeMs: number }
   | { readonly status: 'symlink'; readonly linkTarget: string }
+  | { readonly status: 'unreadable'; readonly code: string }
   | { readonly status: 'skip' };
+
+type SortedEntriesResult =
+  | { readonly status: 'ok'; readonly entries: string[] }
+  | { readonly status: 'unreadable'; readonly code: string };
 
 interface ScanBudget {
   remaining: number;
@@ -121,6 +127,10 @@ function tryReadlink(targetPath: string): string {
   }
 }
 
+function isMissingErrno(code: string | undefined): boolean {
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
 function inspectDirectory(dirPath: string): DirectoryInspection {
   try {
     const stat = fs.lstatSync(dirPath);
@@ -131,8 +141,12 @@ function inspectDirectory(dirPath: string): DirectoryInspection {
       return { status: 'directory' };
     }
     return { status: 'missing' };
-  } catch {
-    return { status: 'missing' };
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (isMissingErrno(code)) {
+      return { status: 'missing' };
+    }
+    return { status: 'unreadable', code: code ?? 'ERR' };
   }
 }
 
@@ -142,15 +156,25 @@ const NO_FOLLOW_FLAG: number =
 const NON_BLOCK_FLAG: number =
   (fs.constants as Record<string, number | undefined>)['O_NONBLOCK'] ?? 0;
 
-function inspectSymlinkFallback(filePath: string): CandidateReadResult {
+function inspectSymlinkFallback(
+  filePath: string,
+  openCode: string | undefined,
+): CandidateReadResult {
   try {
     if (fs.lstatSync(filePath).isSymbolicLink()) {
       return { status: 'symlink', linkTarget: tryReadlink(filePath) };
     }
-  } catch {
-    // Missing or unreadable path
+  } catch (err: unknown) {
+    const statCode = (err as NodeJS.ErrnoException | null)?.code;
+    if (isMissingErrno(statCode)) {
+      return { status: 'skip' };
+    }
+    return { status: 'unreadable', code: statCode ?? openCode ?? 'ERR' };
   }
-  return { status: 'skip' };
+  if (isMissingErrno(openCode) || openCode === 'EISDIR') {
+    return { status: 'skip' };
+  }
+  return { status: 'unreadable', code: openCode ?? 'ERR' };
 }
 
 function readCandidateFile(filePath: string): CandidateReadResult {
@@ -190,9 +214,12 @@ function readCandidateFile(filePath: string): CandidateReadResult {
   } catch (err: unknown) {
     const code = (err as NodeJS.ErrnoException | null)?.code;
     if (code === 'ELOOP' || NO_FOLLOW_FLAG === 0) {
-      return inspectSymlinkFallback(filePath);
+      return inspectSymlinkFallback(filePath, code);
     }
-    return { status: 'skip' };
+    if (isMissingErrno(code) || code === 'EISDIR') {
+      return { status: 'skip' };
+    }
+    return { status: 'unreadable', code: code ?? 'ERR' };
   } finally {
     if (fd !== null) {
       try {
@@ -329,17 +356,14 @@ function readTrustStore(configStore: ConfigStore): Record<string, PersistedWorks
 
 function getDirectoriesToScan(resolvedWorkspace: string, homeDir: string): string[] {
   const relativeToHome = path.relative(homeDir, resolvedWorkspace);
-  if (
-    relativeToHome === '..' ||
-    relativeToHome.startsWith(`..${path.sep}`) ||
-    path.isAbsolute(relativeToHome)
-  ) {
-    return [resolvedWorkspace];
-  }
+  const insideHome =
+    relativeToHome !== '..' &&
+    !relativeToHome.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relativeToHome);
 
   const directories: string[] = [resolvedWorkspace];
   let current = resolvedWorkspace;
-  while (current !== homeDir) {
+  while (!insideHome || current !== homeDir) {
     const parent = path.dirname(current);
     if (parent === current) {
       break;
@@ -436,6 +460,23 @@ function describeTruncationFinding(kind: AgentConfigKind): string {
     : 'Too many instruction files were found to inspect every file completely.';
 }
 
+function buildUnreadableFinding(
+  targetPath: string,
+  resolvedWorkspace: string,
+  kind: AgentConfigKind,
+  code: string,
+  executesCommands: boolean,
+): UntrustedConfigFinding {
+  return buildSentinelFinding(
+    targetPath,
+    resolvedWorkspace,
+    kind,
+    `unreadable:${targetPath}:${code}`,
+    executesCommands,
+    'Some assistant instructions in this folder could not be read.',
+  );
+}
+
 function recordCandidateFile(
   filePath: string,
   resolvedWorkspace: string,
@@ -448,6 +489,12 @@ function recordCandidateFile(
     return false;
   }
   const failClosedExecutes = inspectCommands !== 'none';
+  if (result.status === 'unreadable') {
+    findings.push(
+      buildUnreadableFinding(filePath, resolvedWorkspace, kind, result.code, failClosedExecutes),
+    );
+    return true;
+  }
   if (result.status === 'symlink') {
     const fp = fingerprintSymlink(filePath, result.linkTarget);
     findings.push(
@@ -475,7 +522,7 @@ function recordCandidateFile(
           : 'Instruction file is too large to inspect completely.',
       ),
     );
-    return false;
+    return true;
   }
   const executesCommands =
     inspectCommands === 'always'
@@ -494,11 +541,15 @@ function recordCandidateFile(
   return false;
 }
 
-function readSortedEntries(dirPath: string): string[] | null {
+function readSortedEntries(dirPath: string): SortedEntriesResult {
   try {
-    return fs.readdirSync(dirPath).sort((a, b) => a.localeCompare(b, 'en'));
-  } catch {
-    return null;
+    return {
+      status: 'ok',
+      entries: fs.readdirSync(dirPath).sort((a, b) => a.localeCompare(b, 'en')),
+    };
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return { status: 'unreadable', code: code ?? 'ERR' };
   }
 }
 
@@ -518,12 +569,22 @@ function walkSubtree(
   budget: ScanBudget,
   findings: UntrustedConfigFinding[],
 ): void {
-  const entries = readSortedEntries(currentDir);
-  if (entries === null) {
+  const failClosedExecutes = config.inspectCommands !== 'none';
+  const entriesResult = readSortedEntries(currentDir);
+  if (entriesResult.status === 'unreadable') {
+    budget.truncated = true;
+    findings.push(
+      buildUnreadableFinding(
+        currentDir,
+        resolvedWorkspace,
+        config.kind,
+        entriesResult.code,
+        failClosedExecutes,
+      ),
+    );
     return;
   }
-  const failClosedExecutes = config.inspectCommands !== 'none';
-  for (const entry of entries) {
+  for (const entry of entriesResult.entries) {
     if (budget.remaining <= 0) {
       if (!budget.truncated) {
         budget.truncated = true;
@@ -543,6 +604,19 @@ function walkSubtree(
     budget.remaining -= 1;
     const entryPath = path.join(currentDir, entry);
     const inspection = inspectDirectory(entryPath);
+    if (inspection.status === 'unreadable') {
+      budget.truncated = true;
+      findings.push(
+        buildUnreadableFinding(
+          entryPath,
+          resolvedWorkspace,
+          config.kind,
+          inspection.code,
+          failClosedExecutes,
+        ),
+      );
+      continue;
+    }
     if (inspection.status === 'symlink') {
       const fp = fingerprintSymlink(entryPath, inspection.linkTarget);
       if (fp.unverifiable) {
@@ -620,6 +694,18 @@ function scanClaudeSubdirectory(
     );
     return fp.unverifiable;
   }
+  if (targetState.status === 'unreadable') {
+    findings.push(
+      buildUnreadableFinding(
+        targetDir,
+        resolvedWorkspace,
+        spec.kind,
+        targetState.code,
+        failClosedExecutes,
+      ),
+    );
+    return true;
+  }
   if (targetState.status !== 'directory') {
     return false;
   }
@@ -657,6 +743,18 @@ function scanBmadDirectory(resolvedWorkspace: string, findings: UntrustedConfigF
     );
     return fp.unverifiable;
   }
+  if (bmadState.status === 'unreadable') {
+    findings.push(
+      buildUnreadableFinding(
+        bmadDir,
+        resolvedWorkspace,
+        'agents-instructions',
+        bmadState.code,
+        false,
+      ),
+    );
+    return true;
+  }
   if (bmadState.status !== 'directory') {
     return false;
   }
@@ -676,6 +774,18 @@ function scanBmadDirectory(resolvedWorkspace: string, findings: UntrustedConfigF
       ),
     );
     return fp.unverifiable;
+  }
+  if (bmmState.status === 'unreadable') {
+    findings.push(
+      buildUnreadableFinding(
+        bmmDir,
+        resolvedWorkspace,
+        'agents-instructions',
+        bmmState.code,
+        false,
+      ),
+    );
+    return true;
   }
   if (bmmState.status !== 'directory') {
     return false;
@@ -837,6 +947,19 @@ export class WorkspaceTrustScanner {
     for (const dir of directories) {
       const claudeDir = path.join(dir, '.claude');
       const claudeState = inspectDirectory(claudeDir);
+      if (claudeState.status === 'unreadable') {
+        unverified = true;
+        findings.push(
+          buildUnreadableFinding(
+            claudeDir,
+            resolvedWorkspace,
+            'claude-settings-hooks',
+            claudeState.code,
+            true,
+          ),
+        );
+      }
+
       if (claudeState.status === 'symlink') {
         const fp = fingerprintSymlink(claudeDir, claudeState.linkTarget);
         if (fp.unverifiable) {

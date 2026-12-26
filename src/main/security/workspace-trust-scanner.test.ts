@@ -276,7 +276,7 @@ describe('WorkspaceTrustScanner', () => {
     expect(result.findings.map((finding) => finding.relativePath)).toEqual(['CLAUDE.md']);
   });
 
-  it('scans only workspacePath when outside homeDir, including sibling prefix paths', () => {
+  it('scans ancestor directories even when workspacePath is outside homeDir', () => {
     const outsideParent = path.join(tmpRoot, 'home2');
     const outsideWorkspace = path.join(outsideParent, 'proj');
     writeFile(path.join(tmpRoot, 'CLAUDE.md'), 'root level');
@@ -284,7 +284,11 @@ describe('WorkspaceTrustScanner', () => {
     writeFile(path.join(outsideWorkspace, 'AGENTS.md'), 'outside workspace');
 
     const result = scanner.assess(outsideWorkspace);
-    expect(result.findings.map((finding) => finding.relativePath)).toEqual(['AGENTS.md']);
+    expect(result.findings.map((finding) => finding.relativePath)).toEqual([
+      'AGENTS.md',
+      '../CLAUDE.md',
+      '../../CLAUDE.md',
+    ]);
   });
 
   it('reports symlinked config files and symlinked .claude dir while skipping plain directories', () => {
@@ -448,7 +452,12 @@ describe('WorkspaceTrustScanner', () => {
     });
     expect(byRel.get('.claude/settings.json')?.sha256).not.toBe(sha256(oversizedContent));
 
-    scanner.recordDecision(workspaceDir, 'trust');
+    const oversizedTrustAttempt = scanner.recordDecision(workspaceDir, 'trust');
+    expect(oversizedTrustAttempt.requiresPrompt).toBe(true);
+    expect(oversizedTrustAttempt.decision).toBe('ignore');
+    expect(oversizedTrustAttempt.settingSources).toEqual([]);
+    expect(scanner.assess(workspaceDir).requiresPrompt).toBe(true);
+
     writeFile(settingsPath, `${oversizedContent}b`);
     expect(scanner.assess(workspaceDir).requiresPrompt).toBe(true);
   });
@@ -745,10 +754,13 @@ describe('WorkspaceTrustScanner', () => {
     }
   });
 
-  it('skips unreadable config files without throwing', () => {
+  it('treats unreadable config files and directories as unverified without throwing', () => {
     const filePath = path.join(workspaceDir, 'CLAUDE.md');
+    const rulesDir = path.join(workspaceDir, '.claude', 'rules');
     writeFile(filePath, 'secret');
+    writeFile(path.join(rulesDir, 'rule.md'), 'hidden rule');
     fs.chmodSync(filePath, 0o000);
+    fs.chmodSync(rulesDir, 0o000);
     try {
       const result = scanner.assess(workspaceDir);
       // Skip assertion on Windows (chmod 0o000 does not revoke owner read) or when running as root.
@@ -757,9 +769,21 @@ describe('WorkspaceTrustScanner', () => {
         typeof process.getuid === 'function' &&
         process.getuid() !== 0
       ) {
-        expect(result.findings).toEqual([]);
+        expect(result.requiresPrompt).toBe(true);
+        const byRel = new Map(result.findings.map((f) => [f.relativePath, f]));
+        expect(byRel.get('CLAUDE.md')?.plainSummary).toBe(
+          'Some assistant instructions in this folder could not be read.',
+        );
+        expect(byRel.get('.claude/rules')?.plainSummary).toBe(
+          'Some assistant instructions in this folder could not be read.',
+        );
+        const trustAttempt = scanner.recordDecision(workspaceDir, 'trust');
+        expect(trustAttempt.requiresPrompt).toBe(true);
+        expect(trustAttempt.decision).toBe('ignore');
+        expect(trustAttempt.settingSources).toEqual([]);
       }
     } finally {
+      fs.chmodSync(rulesDir, 0o700);
       fs.chmodSync(filePath, 0o600);
     }
   });

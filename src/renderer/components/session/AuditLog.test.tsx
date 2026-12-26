@@ -118,7 +118,7 @@ describe('AuditLog', () => {
     ];
 
     render(<AuditLog entries={receiptEntries} />);
-    expect(screen.getByText('Read README.md (auto-allowed inside project)')).toBeInTheDocument();
+    expect(screen.getByText('Auto-approved Read README.md (inside project)')).toBeInTheDocument();
     expect(screen.getByText('Read project README')).toBeInTheDocument();
     expect(
       screen.getByText('Ignored folder AI configuration in /tmp/untrusted'),
@@ -163,7 +163,7 @@ describe('AuditLog', () => {
 
     rerender(<AuditLog entries={entries} />);
     await user.click(screen.getByRole('button', { name: 'cancelled' }));
-    expect(screen.getByText('No actions recorded in this session yet.')).toBeInTheDocument();
+    expect(screen.getByText('No actions match this filter.')).toBeInTheDocument();
   });
 
   it('renders optional Refresh and Close buttons with accessible labels and invokes callbacks', async () => {

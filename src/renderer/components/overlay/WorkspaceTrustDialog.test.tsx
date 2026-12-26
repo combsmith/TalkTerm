@@ -132,4 +132,53 @@ describe('WorkspaceTrustDialog', () => {
     expect(onDecision).toHaveBeenCalledTimes(1);
     expect(onDecision).toHaveBeenCalledWith('ignore');
   });
+
+  it('traps Tab and Shift+Tab inside the dialog and restores focus on unmount', async () => {
+    const user = userEvent.setup();
+    const { unmount } = render(
+      <div>
+        <input aria-label="Prompt input" />
+        <button type="button">Background button</button>
+      </div>,
+    );
+    const input = screen.getByRole('textbox', { name: 'Prompt input' });
+    input.focus();
+    expect(input).toHaveFocus();
+
+    const dialogRender = render(
+      <WorkspaceTrustDialog assessment={baseAssessment} onDecision={vi.fn()} />,
+    );
+    const showDetailsButton = screen.getByRole('button', { name: 'Show me' });
+    const ignoreButton = screen.getByRole('button', {
+      name: 'Ignore these instructions (Recommended)',
+    });
+    const trustButton = screen.getByRole('button', {
+      name: 'Trust and load folder instructions',
+    });
+
+    expect(ignoreButton).toHaveFocus();
+    await user.tab();
+    expect(trustButton).toHaveFocus();
+    await user.tab();
+    expect(showDetailsButton).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(trustButton).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(ignoreButton).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(showDetailsButton).toHaveFocus();
+
+    // Even if focus drifts outside the dialog, Tab wraps back into it.
+    input.focus();
+    await user.tab();
+    expect(showDetailsButton).toHaveFocus();
+    input.focus();
+    await user.tab({ shift: true });
+    expect(trustButton).toHaveFocus();
+
+    // Restores previously focused input on unmount.
+    dialogRender.unmount();
+    expect(input).toHaveFocus();
+    unmount();
+  });
 });

@@ -33,7 +33,12 @@ function parseQuestionAnswers(value: unknown): Record<string, string> | null {
     if (typeof entryValue !== 'string') {
       return null;
     }
-    parsed[key] = entryValue;
+    Object.defineProperty(parsed, key, {
+      value: entryValue,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return parsed;
 }

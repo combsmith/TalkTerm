@@ -412,6 +412,21 @@ describe('AgentIPCHandler', () => {
       'What stack?': 'React',
       'Auth?': 'API key',
     });
+
+    const protoPayload = Object.create(null) as Record<string, string>;
+    Object.defineProperty(protoPayload, '__proto__', {
+      value: 'custom-proto-answer',
+      enumerable: true,
+    });
+    answerHandler?.({}, protoPayload);
+    const forwarded = vi.mocked(router.respondToQuestions).mock.calls.at(-1)?.[0] as Record<
+      string,
+      string
+    >;
+    expect(Object.hasOwn(forwarded, '__proto__')).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(forwarded, '__proto__')?.value).toBe(
+      'custom-proto-answer',
+    );
   });
 
   it('ignores invalid agent:answer-questions payloads', () => {

@@ -152,8 +152,8 @@ describe('summariseAuditEntries', () => {
         }),
       ]);
 
-    expect(autoRead?.summary).toBe('Read src/app.ts (auto-allowed inside project)');
-    expect(autoReadNoTarget?.summary).toBe('Read inside project (auto-allowed)');
+    expect(autoRead?.summary).toBe('Auto-approved Read src/app.ts (inside project)');
+    expect(autoReadNoTarget?.summary).toBe('Auto-approved Read inside project');
     expect(approvedWithTarget?.summary).toBe('Approved Edit on README.md');
     expect(approvedNoTarget?.summary).toBe('Approved Bash');
     expect(approvedBlankTool?.summary).toBe('Approved action');
