@@ -47,22 +47,25 @@ See [AGENTS.md](AGENTS.md) and [`docs/`](docs/) for repository conventions and a
 
 ## Local Development Commands
 
-- Install: `npm ci --legacy-peer-deps`
+- Install: `npm ci`
 - Dev run: `npm run dev`
 - Test: `npm test`
 - Lint: `npm run lint`
 - Typecheck: `npm run typecheck`
 - Format check: `npm run format:check`
 - Coverage: `npm run test:coverage`
-- E2E (renderer): `npm run test:e2e`
-- E2E (Electron): `npm run test:e2e:electron`
+- E2E (all specs in `test/e2e`, including Electron and live-Claude conversation tests): `npm run test:e2e`
+- E2E (Electron suite): `npm run test:e2e:electron`
 - Mutation testing: `npm run test:mutate`
 - Package app: `npm run package`
 - Build distributable: `npm run build`
 
 > **Note:** On macOS/Linux CI without full lifecycle scripts, install with
-> `npm ci --legacy-peer-deps --ignore-scripts && npm rebuild better-sqlite3`. If running Playwright
-> renderer E2E tests for the first time, run `npx playwright install chromium`.
+> `npm ci --ignore-scripts && npm rebuild better-sqlite3`. Run `npm run build` before
+> `npm run test:e2e` or `npm run test:e2e:electron` so `.vite/build/main.cjs` is generated. The
+> default Playwright config runs all specs in `test/e2e` (live-Claude conversation tests require a
+> signed-in Claude subscription unless skipped with `CI=true`). If running Playwright Chromium tests
+> for the first time, run `npx playwright install chromium`.
 
 ## Required Environment Variables
 
@@ -71,12 +74,15 @@ configured through the in-app setup flow and encrypted via Electron `safeStorage
 
 Optional environment variables:
 
-- `ELECTRON_USER_DATA_DIR`: Overrides the Electron `userData` directory for isolated E2E tests or
-  local smoke runs (e.g., `/tmp/talkterm-dev-userdata`).
+- `ELECTRON_USER_DATA_DIR`: Overrides the directory used for SQLite database and config store paths
+  during isolated E2E tests or local smoke runs (e.g., `/tmp/talkterm-dev-userdata`). It does not
+  override Electron's `app.getPath('userData')`, which speech models still use.
 - `ANTHROPIC_API_KEY`: Optional fallback API key when no key is stored in `safeStorage` and auth
   mode is `api-key` (e.g., `sk-ant-api03-...`). Never commit keys to the repository.
 - `TALKTERM_DEBUG_SDK`: Set to `1` or `true` to enable verbose main-process Claude Agent SDK debug
-  logs (prompts and API keys are redacted).
+  logs. Direct user prompts and environment variables/API keys are masked, but serialized system
+  prompt content (including cross-session memory and workspace context) may still appear in console
+  output — leave unset for sensitive sessions and review logs before sharing.
 - `CI`: When set to `true`, skips live-Claude Electron E2E specs and prevents Playwright from
   reusing an existing dev server.
 
