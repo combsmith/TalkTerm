@@ -200,9 +200,9 @@ describe('WorkspaceTrustScanner', () => {
     const result = scanner.assess(workspaceDir);
     const relPaths = result.findings.map((finding) => finding.relativePath);
     expect(relPaths).toContain('CLAUDE.md');
-    expect(relPaths).toContain(path.join('..', 'AGENTS.md'));
-    expect(relPaths).toContain(path.join('..', '..', 'CLAUDE.md'));
-    expect(relPaths).not.toContain(path.join('..', '..', '..', 'CLAUDE.md'));
+    expect(relPaths).toContain('../AGENTS.md');
+    expect(relPaths).toContain('../../CLAUDE.md');
+    expect(relPaths).not.toContain('../../../CLAUDE.md');
   });
 
   it('scans homeDir only when workspacePath equals homeDir', () => {
