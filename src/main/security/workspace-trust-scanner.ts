@@ -65,6 +65,7 @@ type CandidateReadResult =
 
 interface ScanBudget {
   remaining: number;
+  truncated: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -122,7 +123,8 @@ function readCandidateFile(filePath: string): CandidateReadResult {
     if (lstat.isSymbolicLink()) {
       return { status: 'symlink', linkTarget: tryReadlink(filePath) };
     }
-    if (lstat.dev !== fstat.dev || lstat.ino !== fstat.ino || !fstat.isFile()) {
+    const hasInode = lstat.ino !== 0 && fstat.ino !== 0;
+    if ((hasInode && (lstat.dev !== fstat.dev || lstat.ino !== fstat.ino)) || !fstat.isFile()) {
       return { status: 'skip' };
     }
     if (fstat.size > MAX_CONFIG_FILE_BYTES) {
@@ -248,6 +250,50 @@ function getDirectoriesToScan(resolvedWorkspace: string, homeDir: string): strin
   return directories;
 }
 
+function normalizeRelativePath(resolvedWorkspace: string, filePath: string): string {
+  return path.relative(resolvedWorkspace, filePath).replace(/\\/g, '/');
+}
+
+function fingerprintSymlink(filePath: string, linkTarget: string): string {
+  const resolvedTarget = path.resolve(path.dirname(filePath), linkTarget);
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(resolvedTarget, fs.constants.O_RDONLY | NON_BLOCK_FLAG);
+    const fstat = fs.fstatSync(fd);
+    if (fstat.isFile()) {
+      if (fstat.size > MAX_CONFIG_FILE_BYTES) {
+        return `symlink:${linkTarget}:oversized:${String(fstat.size)}:${String(fstat.mtimeMs)}`;
+      }
+      const maxPlusOne = MAX_CONFIG_FILE_BYTES + 1;
+      const buffer = Buffer.alloc(maxPlusOne);
+      let totalRead = 0;
+      while (totalRead < maxPlusOne) {
+        const bytesRead = fs.readSync(fd, buffer, totalRead, maxPlusOne - totalRead, totalRead);
+        if (bytesRead === 0) {
+          break;
+        }
+        totalRead += bytesRead;
+      }
+      if (totalRead > MAX_CONFIG_FILE_BYTES) {
+        const postStat = fs.fstatSync(fd);
+        return `symlink:${linkTarget}:oversized:${String(postStat.size)}:${String(postStat.mtimeMs)}`;
+      }
+      return `symlink:${linkTarget}:sha256:${computeSha256(buffer.subarray(0, totalRead))}`;
+    }
+    return `symlink:${linkTarget}:stat:${String(fstat.dev)}:${String(fstat.ino)}:${String(fstat.mtimeMs)}`;
+  } catch {
+    return `symlink:${linkTarget}:unreadable`;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
 function buildSentinelFinding(
   filePath: string,
   resolvedWorkspace: string,
@@ -258,7 +304,7 @@ function buildSentinelFinding(
 ): UntrustedConfigFinding {
   return {
     filePath,
-    relativePath: path.relative(resolvedWorkspace, filePath).replaceAll('\\', '/'),
+    relativePath: normalizeRelativePath(resolvedWorkspace, filePath),
     kind,
     sha256: computeSha256(Buffer.from(sentinel, 'utf-8')),
     plainSummary,
@@ -284,7 +330,7 @@ function recordCandidateFile(
         filePath,
         resolvedWorkspace,
         kind,
-        `symlink:${result.linkTarget}`,
+        fingerprintSymlink(filePath, result.linkTarget),
         failClosedExecutes,
         failClosedExecutes
           ? 'Linked assistant setup that could point to instructions or automatic commands from another location.'
@@ -316,7 +362,7 @@ function recordCandidateFile(
         : false;
   findings.push({
     filePath,
-    relativePath: path.relative(resolvedWorkspace, filePath).replaceAll('\\', '/'),
+    relativePath: normalizeRelativePath(resolvedWorkspace, filePath),
     kind,
     sha256: computeSha256(result.content),
     plainSummary: describeFinding(kind, executesCommands),
@@ -326,7 +372,7 @@ function recordCandidateFile(
 
 function readSortedEntries(dirPath: string): string[] | null {
   try {
-    return fs.readdirSync(dirPath).sort();
+    return fs.readdirSync(dirPath).sort((a, b) => a.localeCompare(b, 'en'));
   } catch {
     return null;
   }
@@ -345,6 +391,19 @@ function walkRulesDirectory(
   }
   for (const entry of entries) {
     if (budget.remaining <= 0) {
+      if (!budget.truncated) {
+        budget.truncated = true;
+        findings.push(
+          buildSentinelFinding(
+            currentDir,
+            resolvedWorkspace,
+            'claude-rules',
+            `truncated:${currentDir}`,
+            false,
+            'Too many rule files were found to inspect every file completely.',
+          ),
+        );
+      }
       return;
     }
     budget.remaining -= 1;
@@ -356,7 +415,7 @@ function walkRulesDirectory(
           entryPath,
           resolvedWorkspace,
           'claude-rules',
-          `symlink:${inspection.linkTarget}`,
+          fingerprintSymlink(entryPath, inspection.linkTarget),
           false,
           'Linked rule entry pointing to another location.',
         ),
@@ -388,7 +447,7 @@ function scanRulesDirectory(
         rulesDir,
         resolvedWorkspace,
         'claude-rules',
-        `symlink:${rulesState.linkTarget}`,
+        fingerprintSymlink(rulesDir, rulesState.linkTarget),
         false,
         'Linked rules folder pointing to another location.',
       ),
@@ -398,7 +457,14 @@ function scanRulesDirectory(
   if (rulesState.status !== 'directory') {
     return;
   }
-  walkRulesDirectory(rulesDir, resolvedWorkspace, 0, { remaining: MAX_SCAN_ENTRIES }, findings);
+  walkRulesDirectory(
+    rulesDir,
+    resolvedWorkspace,
+    0,
+    { remaining: MAX_SCAN_ENTRIES, truncated: false },
+    findings,
+  );
+  // Propagate truncation via finding summary check in assess()
 }
 
 function walkBmadSkills(
@@ -414,6 +480,19 @@ function walkBmadSkills(
   }
   for (const entry of entries) {
     if (budget.remaining <= 0) {
+      if (!budget.truncated) {
+        budget.truncated = true;
+        findings.push(
+          buildSentinelFinding(
+            currentDir,
+            resolvedWorkspace,
+            'agents-instructions',
+            `truncated:${currentDir}`,
+            false,
+            'Too many instruction files were found to inspect every file completely.',
+          ),
+        );
+      }
       return;
     }
     budget.remaining -= 1;
@@ -428,7 +507,7 @@ function walkBmadSkills(
           entryPath,
           resolvedWorkspace,
           'agents-instructions',
-          `symlink:${inspection.linkTarget}`,
+          fingerprintSymlink(entryPath, inspection.linkTarget),
           false,
           'Linked assistant instruction entry pointing to another location.',
         ),
@@ -456,7 +535,7 @@ function scanBmadDirectory(resolvedWorkspace: string, findings: UntrustedConfigF
         bmadDir,
         resolvedWorkspace,
         'agents-instructions',
-        `symlink:${bmadState.linkTarget}`,
+        fingerprintSymlink(bmadDir, bmadState.linkTarget),
         false,
         'Linked assistant instruction folder pointing to another location.',
       ),
@@ -475,7 +554,7 @@ function scanBmadDirectory(resolvedWorkspace: string, findings: UntrustedConfigF
         bmmDir,
         resolvedWorkspace,
         'agents-instructions',
-        `symlink:${bmmState.linkTarget}`,
+        fingerprintSymlink(bmmDir, bmmState.linkTarget),
         false,
         'Linked assistant instruction folder pointing to another location.',
       ),
@@ -494,7 +573,7 @@ function scanBmadDirectory(resolvedWorkspace: string, findings: UntrustedConfigF
     findings,
   );
 
-  const budget: ScanBudget = { remaining: MAX_SCAN_ENTRIES };
+  const budget: ScanBudget = { remaining: MAX_SCAN_ENTRIES, truncated: false };
   const agentsDir = path.join(bmmDir, 'agents');
   const agentsState = inspectDirectory(agentsDir);
   if (agentsState.status === 'symlink') {
@@ -503,7 +582,7 @@ function scanBmadDirectory(resolvedWorkspace: string, findings: UntrustedConfigF
         agentsDir,
         resolvedWorkspace,
         'agents-instructions',
-        `symlink:${agentsState.linkTarget}`,
+        fingerprintSymlink(agentsDir, agentsState.linkTarget),
         false,
         'Linked assistant instruction folder pointing to another location.',
       ),
@@ -513,6 +592,19 @@ function scanBmadDirectory(resolvedWorkspace: string, findings: UntrustedConfigF
     if (entries !== null) {
       for (const entry of entries) {
         if (budget.remaining <= 0) {
+          if (!budget.truncated) {
+            budget.truncated = true;
+            findings.push(
+              buildSentinelFinding(
+                agentsDir,
+                resolvedWorkspace,
+                'agents-instructions',
+                `truncated:${agentsDir}`,
+                false,
+                'Too many instruction files were found to inspect every file completely.',
+              ),
+            );
+          }
           break;
         }
         budget.remaining -= 1;
@@ -567,7 +659,8 @@ export class WorkspaceTrustScanner {
           saved.fingerprints[finding.filePath] === finding.sha256,
       );
 
-    if (allMatched) {
+    const isTruncated = findings.some((f) => f.plainSummary.startsWith('Too many '));
+    if (allMatched && !(saved.decision === 'trust' && isTruncated)) {
       return {
         workspacePath: resolvedWorkspace,
         requiresPrompt: false,
@@ -641,7 +734,7 @@ export class WorkspaceTrustScanner {
             claudeDir,
             resolvedWorkspace,
             'claude-settings-hooks',
-            `symlink:${claudeState.linkTarget}`,
+            fingerprintSymlink(claudeDir, claudeState.linkTarget),
             true,
             'Linked assistant settings folder that could include instructions or automatic commands from another location.',
           ),
