@@ -85,7 +85,12 @@ const BENIGN_SCALAR_KEYS = new Set([
 
 interface DiscoveryResult {
   readonly findings: UntrustedConfigFinding[];
-  readonly truncated: boolean;
+  readonly unverified: boolean;
+}
+
+interface SymlinkFingerprint {
+  readonly sentinel: string;
+  readonly unverifiable: boolean;
 }
 
 type DirectoryInspection =
@@ -324,7 +329,11 @@ function readTrustStore(configStore: ConfigStore): Record<string, PersistedWorks
 
 function getDirectoriesToScan(resolvedWorkspace: string, homeDir: string): string[] {
   const relativeToHome = path.relative(homeDir, resolvedWorkspace);
-  if (relativeToHome.startsWith('..') || path.isAbsolute(relativeToHome)) {
+  if (
+    relativeToHome === '..' ||
+    relativeToHome.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relativeToHome)
+  ) {
     return [resolvedWorkspace];
   }
 
@@ -345,7 +354,7 @@ function normalizeRelativePath(resolvedWorkspace: string, filePath: string): str
   return path.relative(resolvedWorkspace, filePath).replace(/\\/g, '/');
 }
 
-function fingerprintSymlink(filePath: string, linkTarget: string): string {
+function fingerprintSymlink(filePath: string, linkTarget: string): SymlinkFingerprint {
   const resolvedTarget = path.resolve(path.dirname(filePath), linkTarget);
   let fd: number | null = null;
   try {
@@ -353,7 +362,10 @@ function fingerprintSymlink(filePath: string, linkTarget: string): string {
     const fstat = fs.fstatSync(fd);
     if (fstat.isFile()) {
       if (fstat.size > MAX_CONFIG_FILE_BYTES) {
-        return `symlink:${linkTarget}:oversized:${String(fstat.size)}:${String(fstat.mtimeMs)}`;
+        return {
+          sentinel: `symlink:${linkTarget}:oversized:${String(fstat.size)}:${String(fstat.mtimeMs)}`,
+          unverifiable: true,
+        };
       }
       const maxPlusOne = MAX_CONFIG_FILE_BYTES + 1;
       const buffer = Buffer.alloc(maxPlusOne);
@@ -367,13 +379,22 @@ function fingerprintSymlink(filePath: string, linkTarget: string): string {
       }
       if (totalRead > MAX_CONFIG_FILE_BYTES) {
         const postStat = fs.fstatSync(fd);
-        return `symlink:${linkTarget}:oversized:${String(postStat.size)}:${String(postStat.mtimeMs)}`;
+        return {
+          sentinel: `symlink:${linkTarget}:oversized:${String(postStat.size)}:${String(postStat.mtimeMs)}`,
+          unverifiable: true,
+        };
       }
-      return `symlink:${linkTarget}:sha256:${computeSha256(buffer.subarray(0, totalRead))}`;
+      return {
+        sentinel: `symlink:${linkTarget}:sha256:${computeSha256(buffer.subarray(0, totalRead))}`,
+        unverifiable: false,
+      };
     }
-    return `symlink:${linkTarget}:stat:${String(fstat.dev)}:${String(fstat.ino)}:${String(fstat.mtimeMs)}`;
+    return {
+      sentinel: `symlink:${linkTarget}:stat:${String(fstat.dev)}:${String(fstat.ino)}:${String(fstat.mtimeMs)}`,
+      unverifiable: true,
+    };
   } catch {
-    return `symlink:${linkTarget}:unreadable`;
+    return { sentinel: `symlink:${linkTarget}:unreadable`, unverifiable: true };
   } finally {
     if (fd !== null) {
       try {
@@ -421,24 +442,25 @@ function recordCandidateFile(
   kind: AgentConfigKind,
   inspectCommands: InspectCommandsMode,
   findings: UntrustedConfigFinding[],
-): void {
+): boolean {
   const result = readCandidateFile(filePath);
   if (result.status === 'skip') {
-    return;
+    return false;
   }
   const failClosedExecutes = inspectCommands !== 'none';
   if (result.status === 'symlink') {
+    const fp = fingerprintSymlink(filePath, result.linkTarget);
     findings.push(
       buildSentinelFinding(
         filePath,
         resolvedWorkspace,
         kind,
-        fingerprintSymlink(filePath, result.linkTarget),
+        fp.sentinel,
         failClosedExecutes,
         describeLinkedFinding(failClosedExecutes),
       ),
     );
-    return;
+    return fp.unverifiable;
   }
   if (result.status === 'oversized') {
     findings.push(
@@ -453,7 +475,7 @@ function recordCandidateFile(
           : 'Instruction file is too large to inspect completely.',
       ),
     );
-    return;
+    return false;
   }
   const executesCommands =
     inspectCommands === 'always'
@@ -469,6 +491,7 @@ function recordCandidateFile(
     plainSummary: describeFinding(kind, executesCommands),
     executesCommands,
   });
+  return false;
 }
 
 function readSortedEntries(dirPath: string): string[] | null {
@@ -521,12 +544,16 @@ function walkSubtree(
     const entryPath = path.join(currentDir, entry);
     const inspection = inspectDirectory(entryPath);
     if (inspection.status === 'symlink') {
+      const fp = fingerprintSymlink(entryPath, inspection.linkTarget);
+      if (fp.unverifiable) {
+        budget.truncated = true;
+      }
       findings.push(
         buildSentinelFinding(
           entryPath,
           resolvedWorkspace,
           config.kind,
-          fingerprintSymlink(entryPath, inspection.linkTarget),
+          fp.sentinel,
           failClosedExecutes,
           describeLinkedFinding(failClosedExecutes),
         ),
@@ -555,13 +582,17 @@ function walkSubtree(
       continue;
     }
     if (config.acceptFile(entry, currentDir)) {
-      recordCandidateFile(
-        entryPath,
-        resolvedWorkspace,
-        config.kind,
-        config.inspectCommands,
-        findings,
-      );
+      if (
+        recordCandidateFile(
+          entryPath,
+          resolvedWorkspace,
+          config.kind,
+          config.inspectCommands,
+          findings,
+        )
+      ) {
+        budget.truncated = true;
+      }
     }
   }
 }
@@ -576,17 +607,18 @@ function scanClaudeSubdirectory(
   const targetState = inspectDirectory(targetDir);
   const failClosedExecutes = spec.inspectCommands !== 'none';
   if (targetState.status === 'symlink') {
+    const fp = fingerprintSymlink(targetDir, targetState.linkTarget);
     findings.push(
       buildSentinelFinding(
         targetDir,
         resolvedWorkspace,
         spec.kind,
-        fingerprintSymlink(targetDir, targetState.linkTarget),
+        fp.sentinel,
         failClosedExecutes,
         describeLinkedFinding(failClosedExecutes),
       ),
     );
-    return false;
+    return fp.unverifiable;
   }
   if (targetState.status !== 'directory') {
     return false;
@@ -612,17 +644,18 @@ function scanBmadDirectory(resolvedWorkspace: string, findings: UntrustedConfigF
   const bmadDir = path.join(resolvedWorkspace, '_bmad');
   const bmadState = inspectDirectory(bmadDir);
   if (bmadState.status === 'symlink') {
+    const fp = fingerprintSymlink(bmadDir, bmadState.linkTarget);
     findings.push(
       buildSentinelFinding(
         bmadDir,
         resolvedWorkspace,
         'agents-instructions',
-        fingerprintSymlink(bmadDir, bmadState.linkTarget),
+        fp.sentinel,
         false,
         describeLinkedFinding(false),
       ),
     );
-    return false;
+    return fp.unverifiable;
   }
   if (bmadState.status !== 'directory') {
     return false;
@@ -631,23 +664,24 @@ function scanBmadDirectory(resolvedWorkspace: string, findings: UntrustedConfigF
   const bmmDir = path.join(bmadDir, 'bmm');
   const bmmState = inspectDirectory(bmmDir);
   if (bmmState.status === 'symlink') {
+    const fp = fingerprintSymlink(bmmDir, bmmState.linkTarget);
     findings.push(
       buildSentinelFinding(
         bmmDir,
         resolvedWorkspace,
         'agents-instructions',
-        fingerprintSymlink(bmmDir, bmmState.linkTarget),
+        fp.sentinel,
         false,
         describeLinkedFinding(false),
       ),
     );
-    return false;
+    return fp.unverifiable;
   }
   if (bmmState.status !== 'directory') {
     return false;
   }
 
-  recordCandidateFile(
+  const configUnverified = recordCandidateFile(
     path.join(bmmDir, 'config.yaml'),
     resolvedWorkspace,
     'agents-instructions',
@@ -656,7 +690,7 @@ function scanBmadDirectory(resolvedWorkspace: string, findings: UntrustedConfigF
   );
 
   const agentsDir = path.join(bmmDir, 'agents');
-  const budget: ScanBudget = { remaining: MAX_SCAN_ENTRIES, truncated: false };
+  const budget: ScanBudget = { remaining: MAX_SCAN_ENTRIES, truncated: configUnverified };
   walkSubtree(
     bmmDir,
     resolvedWorkspace,
@@ -688,7 +722,7 @@ export class WorkspaceTrustScanner {
 
   assess(workspacePath: string, _sessionId?: string): WorkspaceTrustAssessment {
     const resolvedWorkspace = path.resolve(workspacePath);
-    const { findings, truncated } = this.discoverFindings(resolvedWorkspace);
+    const { findings, unverified } = this.discoverFindings(resolvedWorkspace);
     if (findings.length === 0) {
       return {
         workspacePath: resolvedWorkspace,
@@ -709,7 +743,7 @@ export class WorkspaceTrustScanner {
           saved.fingerprints[finding.filePath] === finding.sha256,
       );
 
-    if (allMatched && !(saved.decision === 'trust' && truncated)) {
+    if (allMatched && !(saved.decision === 'trust' && unverified)) {
       return {
         workspacePath: resolvedWorkspace,
         requiresPrompt: false,
@@ -734,7 +768,30 @@ export class WorkspaceTrustScanner {
     sessionId = 'workspace-trust',
   ): WorkspaceTrustAssessment {
     const resolvedWorkspace = path.resolve(workspacePath);
-    const { findings } = this.discoverFindings(resolvedWorkspace);
+    const { findings, unverified } = this.discoverFindings(resolvedWorkspace);
+
+    if (decision === 'trust' && unverified) {
+      this.auditRepo.append(
+        createAuditEntry(
+          sessionId,
+          'security:workspace-config-ignored',
+          'failure',
+          'Could not trust folder because some AI instructions could not be inspected completely',
+          {
+            workspacePath: resolvedWorkspace,
+            findingCount: findings.length,
+          },
+        ),
+      );
+      return {
+        workspacePath: resolvedWorkspace,
+        requiresPrompt: true,
+        decision: 'ignore',
+        settingSources: [],
+        findings,
+      };
+    }
+
     const fingerprints: Record<string, string> = {};
     for (const finding of findings) {
       fingerprints[finding.filePath] = finding.sha256;
@@ -774,19 +831,23 @@ export class WorkspaceTrustScanner {
 
   private discoverFindings(resolvedWorkspace: string): DiscoveryResult {
     const findings: UntrustedConfigFinding[] = [];
-    let truncated = false;
+    let unverified = false;
     const directories = getDirectoriesToScan(resolvedWorkspace, this.homeDir);
 
     for (const dir of directories) {
       const claudeDir = path.join(dir, '.claude');
       const claudeState = inspectDirectory(claudeDir);
       if (claudeState.status === 'symlink') {
+        const fp = fingerprintSymlink(claudeDir, claudeState.linkTarget);
+        if (fp.unverifiable) {
+          unverified = true;
+        }
         findings.push(
           buildSentinelFinding(
             claudeDir,
             resolvedWorkspace,
             'claude-settings-hooks',
-            fingerprintSymlink(claudeDir, claudeState.linkTarget),
+            fp.sentinel,
             true,
             'Linked assistant settings folder that could include instructions or automatic commands from another location.',
           ),
@@ -798,22 +859,32 @@ export class WorkspaceTrustScanner {
           continue;
         }
         const filePath = path.join(dir, ...spec.segments);
-        recordCandidateFile(filePath, resolvedWorkspace, spec.kind, spec.inspectCommands, findings);
+        if (
+          recordCandidateFile(
+            filePath,
+            resolvedWorkspace,
+            spec.kind,
+            spec.inspectCommands,
+            findings,
+          )
+        ) {
+          unverified = true;
+        }
       }
 
       if (claudeState.status === 'directory') {
         for (const subSpec of CLAUDE_SUBDIRECTORIES) {
           if (scanClaudeSubdirectory(claudeDir, resolvedWorkspace, subSpec, findings)) {
-            truncated = true;
+            unverified = true;
           }
         }
       }
 
       if (dir === resolvedWorkspace && scanBmadDirectory(resolvedWorkspace, findings)) {
-        truncated = true;
+        unverified = true;
       }
     }
 
-    return { findings, truncated };
+    return { findings, unverified };
   }
 }

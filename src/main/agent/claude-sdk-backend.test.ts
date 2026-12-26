@@ -1576,6 +1576,35 @@ describe('ClaudeSdkBackend', () => {
       await expect(backend.loadBmadContext(parentOfCwd)).resolves.toBeNull();
     });
 
+    it('does not read process.cwd() when it is inside a ..-prefixed child of an untrusted workspace', async () => {
+      const dotDotPrefixedCwd = path.join('/untrusted/ws', '..data');
+      const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(dotDotPrefixedCwd);
+      vi.mocked(readContextFile).mockImplementation((filePath: unknown) => {
+        const p = String(filePath);
+        if (p.includes('analyst.md')) {
+          return Promise.resolve('# Untrusted ..data Analyst');
+        }
+        return Promise.reject(new Error('ENOENT'));
+      });
+
+      const backend = new ClaudeSdkBackend(
+        createMockAuditRepo(),
+        () => 'sk-ant-test-key',
+        () => 'api-key',
+        () => 'User',
+        () => null,
+        undefined,
+        undefined,
+        () => [],
+        () => [],
+      );
+      try {
+        await expect(backend.loadBmadContext('/untrusted/ws')).resolves.toBeNull();
+      } finally {
+        cwdSpy.mockRestore();
+      }
+    });
+
     it('searches all candidate roots for the selected persona before falling back to mary', async () => {
       vi.mocked(readContextFile).mockImplementation((filePath: unknown) => {
         const p = String(filePath).replaceAll('\\', '/');

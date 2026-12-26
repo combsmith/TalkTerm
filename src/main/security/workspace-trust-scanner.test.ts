@@ -792,7 +792,10 @@ describe('WorkspaceTrustScanner', () => {
     expect(initial.requiresPrompt).toBe(true);
     expect(initial.findings.some((f) => f.plainSummary.includes('Too many rule files'))).toBe(true);
 
-    scanner.recordDecision(workspaceDir, 'trust');
+    const trustAttempt = scanner.recordDecision(workspaceDir, 'trust');
+    expect(trustAttempt.requiresPrompt).toBe(true);
+    expect(trustAttempt.decision).toBe('ignore');
+    expect(trustAttempt.settingSources).toEqual([]);
     const afterTrust = scanner.assess(workspaceDir);
     expect(afterTrust.requiresPrompt).toBe(true);
     expect(afterTrust.settingSources).toEqual([]);
@@ -843,7 +846,10 @@ describe('WorkspaceTrustScanner', () => {
       executesCommands: false,
     });
 
-    scanner.recordDecision(workspaceDir, 'trust');
+    const deepTrustAttempt = scanner.recordDecision(workspaceDir, 'trust');
+    expect(deepTrustAttempt.requiresPrompt).toBe(true);
+    expect(deepTrustAttempt.decision).toBe('ignore');
+    expect(deepTrustAttempt.settingSources).toEqual([]);
     const deepAfterTrust = scanner.assess(workspaceDir);
     expect(deepAfterTrust.requiresPrompt).toBe(true);
     expect(deepAfterTrust.settingSources).toEqual([]);
@@ -863,7 +869,10 @@ describe('WorkspaceTrustScanner', () => {
       executesCommands: false,
     });
 
-    scanner.recordDecision(workspaceDir, 'trust');
+    const trustAttempt = scanner.recordDecision(workspaceDir, 'trust');
+    expect(trustAttempt.requiresPrompt).toBe(true);
+    expect(trustAttempt.decision).toBe('ignore');
+    expect(trustAttempt.settingSources).toEqual([]);
     const afterTrust = scanner.assess(workspaceDir);
     expect(afterTrust.requiresPrompt).toBe(true);
     expect(afterTrust.settingSources).toEqual([]);
@@ -1001,5 +1010,41 @@ describe('WorkspaceTrustScanner', () => {
     const afterFail = strictScanner.assess(workspaceDir);
     expect(afterFail.requiresPrompt).toBe(true);
     expect(afterFail.settingSources).toEqual([]);
+  });
+
+  it('refuses to cache or return trust for symlinked directories and scans ..-prefixed children inside homeDir', () => {
+    const externalDir = path.join(tmpRoot, 'external-linked-dir');
+    const targetFile = path.join(externalDir, 'rule.md');
+    writeFile(targetFile, 'original');
+    const claudeDir = path.join(workspaceDir, '.claude');
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.symlinkSync(externalDir, path.join(claudeDir, 'rules'));
+
+    const trustAttempt = scanner.recordDecision(workspaceDir, 'trust', 'sess-linked-dir');
+    expect(trustAttempt.requiresPrompt).toBe(true);
+    expect(trustAttempt.decision).toBe('ignore');
+    expect(trustAttempt.settingSources).toEqual([]);
+    expect(configStore.has('trustedWorkspaceConfigs')).toBe(false);
+    expect(auditRepo.entries.at(-1)).toMatchObject({
+      sessionId: 'sess-linked-dir',
+      actionType: 'security:workspace-config-ignored',
+      outcome: 'failure',
+    });
+
+    // Editing a file inside the linked directory must still require prompting.
+    writeFile(targetFile, 'modified-content');
+    expect(scanner.assess(workspaceDir).requiresPrompt).toBe(true);
+
+    // An ignore decision is still persisted and respected.
+    const ignoreResult = scanner.recordDecision(workspaceDir, 'ignore', 'sess-linked-ignore');
+    expect(ignoreResult.requiresPrompt).toBe(false);
+    expect(scanner.assess(workspaceDir).requiresPrompt).toBe(false);
+
+    // A workspace under homeDir/..data is still inside homeDir and must scan homeDir ancestors.
+    const dotDotWorkspace = path.join(homeDir, '..data', 'proj');
+    writeFile(path.join(homeDir, 'CLAUDE.md'), '# Home rule');
+    writeFile(path.join(dotDotWorkspace, 'AGENTS.md'), '# Local rule');
+    const dotDotResult = scanner.assess(dotDotWorkspace);
+    expect(dotDotResult.findings.map((f) => f.relativePath)).toContain('../../CLAUDE.md');
   });
 });
