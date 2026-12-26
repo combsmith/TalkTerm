@@ -51,7 +51,7 @@ interface EstablishedPreferenceRow extends PreferenceStateRow {
  * Tracks repeated user choices in SQLite and surfaces established preferences.
  *
  * Expects `initializeDatabase(db)` to have created `sessions` and `memory_index`
- * when recording choices with a `sessionId` or clearing all preferences.
+ * when recording choices with a `sessionId` or resetting preferences.
  * If `PRAGMA foreign_keys` is ON and `sessionId` does not exist in `sessions`,
  * the `memory_index` mirror write is skipped gracefully while `preference_state`
  * is still persisted.
@@ -121,15 +121,65 @@ export class PreferenceTracker {
     return rows.map(mapRowToPreference);
   }
 
-  resetPreferences(workspacePath?: string): number {
-    if (workspacePath !== undefined) {
-      return this.db
-        .prepare('DELETE FROM preference_state WHERE workspace_path = ?')
-        .run(workspacePath).changes;
+  resetPreferences(workspacePath?: string, agentType?: string): number {
+    return this.runInTransaction(() => {
+      if (workspacePath !== undefined && agentType !== undefined) {
+        const deleted = this.db
+          .prepare('DELETE FROM preference_state WHERE workspace_path = ? AND agent_type = ?')
+          .run(workspacePath, agentType).changes;
+        this.db
+          .prepare(
+            `DELETE FROM memory_index
+             WHERE memory_type = 'preference'
+               AND session_id IN (
+                 SELECT id FROM sessions WHERE workspace_path = ? AND avatar_persona_id = ?
+               )`,
+          )
+          .run(workspacePath, agentType);
+        return deleted;
+      }
+      if (workspacePath !== undefined) {
+        const deleted = this.db
+          .prepare('DELETE FROM preference_state WHERE workspace_path = ?')
+          .run(workspacePath).changes;
+        this.db
+          .prepare(
+            `DELETE FROM memory_index
+             WHERE memory_type = 'preference'
+               AND session_id IN (SELECT id FROM sessions WHERE workspace_path = ?)`,
+          )
+          .run(workspacePath);
+        return deleted;
+      }
+      if (agentType !== undefined) {
+        const deleted = this.db
+          .prepare('DELETE FROM preference_state WHERE agent_type = ?')
+          .run(agentType).changes;
+        this.db
+          .prepare(
+            `DELETE FROM memory_index
+             WHERE memory_type = 'preference'
+               AND session_id IN (SELECT id FROM sessions WHERE avatar_persona_id = ?)`,
+          )
+          .run(agentType);
+        return deleted;
+      }
+      const deleted = this.db.prepare('DELETE FROM preference_state').run().changes;
+      this.db.prepare("DELETE FROM memory_index WHERE memory_type = 'preference'").run();
+      return deleted;
+    });
+  }
+
+  private runInTransaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error: unknown) {
+      this.db.exec('ROLLBACK');
+      throw error;
     }
-    const deleted = this.db.prepare('DELETE FROM preference_state').run().changes;
-    this.db.prepare("DELETE FROM memory_index WHERE memory_type = 'preference'").run();
-    return deleted;
   }
 
   private findState(

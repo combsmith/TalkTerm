@@ -86,19 +86,21 @@ export interface ElectronAPI {
     value: string;
   }) => Promise<{ established: string | null; shifted: boolean }>;
   listPreferences: (agentType: string, workspacePath: string) => Promise<Preference[]>;
-  resetPreferences: (workspacePath?: string) => Promise<number>;
+  resetPreferences: (workspacePath?: string, agentType?: string) => Promise<number>;
 
   // Writeback
-  detectWritebackOrigin: (workspacePath: string) => Promise<SessionOrigin>;
+  detectWritebackOrigin: (sessionId?: string) => Promise<SessionOrigin>;
   executeWriteback: (
-    workspacePath: string,
     target: WritebackTarget,
     content: string,
+    sessionId?: string,
   ) => Promise<WritebackResult>;
 
   // Auto-updater
   getUpdateStatus: () => Promise<UpdateStatus>;
   checkForUpdates: () => Promise<UpdateStatus>;
+  installUpdate?: () => Promise<boolean>;
+  onUpdateStatusChange?: (callback: (status: UpdateStatus) => void) => () => void;
 }
 
 declare global {

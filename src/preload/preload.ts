@@ -196,27 +196,32 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke(IPC_CHANNELS.PREFERENCE_LIST, agentType, workspacePath) as Promise<
       Preference[]
     >,
-  resetPreferences: (workspacePath?: string): Promise<number> =>
-    workspacePath !== undefined
+  resetPreferences: (workspacePath?: string, agentType?: string): Promise<number> => {
+    if (workspacePath !== undefined && agentType !== undefined) {
+      return ipcRenderer.invoke(
+        IPC_CHANNELS.PREFERENCE_RESET,
+        workspacePath,
+        agentType,
+      ) as Promise<number>;
+    }
+    return workspacePath !== undefined
       ? (ipcRenderer.invoke(IPC_CHANNELS.PREFERENCE_RESET, workspacePath) as Promise<number>)
-      : (ipcRenderer.invoke(IPC_CHANNELS.PREFERENCE_RESET) as Promise<number>),
+      : (ipcRenderer.invoke(IPC_CHANNELS.PREFERENCE_RESET) as Promise<number>);
+  },
 
   // Writeback
-  detectWritebackOrigin: (workspacePath: string): Promise<SessionOrigin> =>
-    ipcRenderer.invoke(
-      IPC_CHANNELS.WRITEBACK_DETECT_ORIGIN,
-      workspacePath,
-    ) as Promise<SessionOrigin>,
+  detectWritebackOrigin: (sessionId?: string): Promise<SessionOrigin> =>
+    ipcRenderer.invoke(IPC_CHANNELS.WRITEBACK_DETECT_ORIGIN, sessionId) as Promise<SessionOrigin>,
   executeWriteback: (
-    workspacePath: string,
     target: WritebackTarget,
     content: string,
+    sessionId?: string,
   ): Promise<WritebackResult> =>
     ipcRenderer.invoke(
       IPC_CHANNELS.WRITEBACK_EXECUTE,
-      workspacePath,
       target,
       content,
+      sessionId,
     ) as Promise<WritebackResult>,
 
   // Auto-updater
@@ -224,4 +229,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke(IPC_CHANNELS.UPDATER_GET_STATUS) as Promise<UpdateStatus>,
   checkForUpdates: (): Promise<UpdateStatus> =>
     ipcRenderer.invoke(IPC_CHANNELS.UPDATER_CHECK) as Promise<UpdateStatus>,
+  installUpdate: (): Promise<boolean> =>
+    ipcRenderer.invoke(IPC_CHANNELS.UPDATER_INSTALL) as Promise<boolean>,
+  onUpdateStatusChange: (callback: (status: UpdateStatus) => void): (() => void) => {
+    const handler = (_ipcEvent: unknown, data: unknown): void => {
+      callback(data as UpdateStatus);
+    };
+    ipcRenderer.on(IPC_CHANNELS.UPDATER_STATUS_CHANGED, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.UPDATER_STATUS_CHANGED, handler);
+    };
+  },
 });

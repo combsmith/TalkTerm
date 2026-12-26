@@ -15,6 +15,8 @@ export interface WritebackModalProps {
   workspacePath: string;
   initialAdoWorkItemId?: string;
   initialAdoProject?: string;
+  isSubmitting?: boolean;
+  errorMessage?: string | null;
   onConfirm: (target: WritebackTarget) => void | Promise<void>;
   onCancel: () => void;
 }
@@ -55,6 +57,8 @@ export function WritebackModal({
   workspacePath,
   initialAdoWorkItemId,
   initialAdoProject,
+  isSubmitting = false,
+  errorMessage = null,
   onConfirm,
   onCancel,
 }: WritebackModalProps): ReactElement {
@@ -64,6 +68,7 @@ export function WritebackModal({
   const prTitleId = useId();
   const workItemIdInputId = useId();
   const projectInputId = useId();
+  const dialogRef = useRef<HTMLDivElement>(null);
   const primaryButtonRef = useRef<HTMLButtonElement>(null);
 
   const suggestedTitle = useMemo(() => suggestTitleFromContent(content), [content]);
@@ -79,12 +84,20 @@ export function WritebackModal({
   const [project, setProject] = useState(initialAdoProject ?? '');
 
   useEffect(() => {
-    primaryButtonRef.current?.focus();
+    const primary = primaryButtonRef.current;
+    if (primary !== null && !primary.disabled) {
+      primary.focus();
+      return;
+    }
+    const activeTab = dialogRef.current?.querySelector<HTMLButtonElement>(
+      '[role="tab"][aria-selected="true"]:not(:disabled)',
+    );
+    activeTab?.focus();
   }, []);
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent): void {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !isSubmitting) {
         onCancel();
       }
     }
@@ -92,7 +105,7 @@ export function WritebackModal({
     return () => {
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [onCancel]);
+  }, [isSubmitting, onCancel]);
 
   const currentTarget: WritebackTarget = useMemo(() => {
     switch (selectedType) {
@@ -129,6 +142,7 @@ export function WritebackModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -152,10 +166,11 @@ export function WritebackModal({
                 type="button"
                 role="tab"
                 aria-selected={isSelected}
+                disabled={isSubmitting}
                 onClick={() => {
                   setSelectedType(option.type);
                 }}
-                className={`min-h-8 min-w-8 rounded-lg px-3 py-2 text-small font-medium transition-colors ${
+                className={`min-h-8 min-w-8 rounded-lg px-3 py-2 text-small font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                   isSelected
                     ? 'bg-primary text-white'
                     : 'border border-text-muted-on-dark/40 text-text-on-dark hover:border-text-on-dark'
@@ -175,10 +190,11 @@ export function WritebackModal({
                 id={filePathId}
                 type="text"
                 value={filePath}
+                disabled={isSubmitting}
                 onChange={(event) => {
                   setFilePath(event.target.value);
                 }}
-                className="min-h-8 rounded-lg border border-text-muted-on-dark/40 bg-stage-bg px-3 py-2 text-body text-text-on-dark"
+                className="min-h-8 rounded-lg border border-text-muted-on-dark/40 bg-stage-bg px-3 py-2 text-body text-text-on-dark disabled:cursor-not-allowed disabled:opacity-50"
               />
             </label>
           )}
@@ -191,10 +207,11 @@ export function WritebackModal({
                   id={branchNameId}
                   type="text"
                   value={branchName}
+                  disabled={isSubmitting}
                   onChange={(event) => {
                     setBranchName(event.target.value);
                   }}
-                  className="min-h-8 rounded-lg border border-text-muted-on-dark/40 bg-stage-bg px-3 py-2 text-body text-text-on-dark"
+                  className="min-h-8 rounded-lg border border-text-muted-on-dark/40 bg-stage-bg px-3 py-2 text-body text-text-on-dark disabled:cursor-not-allowed disabled:opacity-50"
                 />
               </label>
               <label htmlFor={prTitleId} className="flex flex-col gap-1 text-small">
@@ -203,10 +220,11 @@ export function WritebackModal({
                   id={prTitleId}
                   type="text"
                   value={prTitle}
+                  disabled={isSubmitting}
                   onChange={(event) => {
                     setPrTitle(event.target.value);
                   }}
-                  className="min-h-8 rounded-lg border border-text-muted-on-dark/40 bg-stage-bg px-3 py-2 text-body text-text-on-dark"
+                  className="min-h-8 rounded-lg border border-text-muted-on-dark/40 bg-stage-bg px-3 py-2 text-body text-text-on-dark disabled:cursor-not-allowed disabled:opacity-50"
                 />
               </label>
             </>
@@ -220,10 +238,11 @@ export function WritebackModal({
                   id={workItemIdInputId}
                   type="text"
                   value={workItemId}
+                  disabled={isSubmitting}
                   onChange={(event) => {
                     setWorkItemId(event.target.value);
                   }}
-                  className="min-h-8 rounded-lg border border-text-muted-on-dark/40 bg-stage-bg px-3 py-2 text-body text-text-on-dark"
+                  className="min-h-8 rounded-lg border border-text-muted-on-dark/40 bg-stage-bg px-3 py-2 text-body text-text-on-dark disabled:cursor-not-allowed disabled:opacity-50"
                 />
               </label>
               <label htmlFor={projectInputId} className="flex flex-col gap-1 text-small">
@@ -232,10 +251,11 @@ export function WritebackModal({
                   id={projectInputId}
                   type="text"
                   value={project}
+                  disabled={isSubmitting}
                   onChange={(event) => {
                     setProject(event.target.value);
                   }}
-                  className="min-h-8 rounded-lg border border-text-muted-on-dark/40 bg-stage-bg px-3 py-2 text-body text-text-on-dark"
+                  className="min-h-8 rounded-lg border border-text-muted-on-dark/40 bg-stage-bg px-3 py-2 text-body text-text-on-dark disabled:cursor-not-allowed disabled:opacity-50"
                 />
               </label>
               <p className="text-caption text-text-muted-on-dark">
@@ -259,18 +279,29 @@ export function WritebackModal({
           </pre>
         </section>
 
+        {errorMessage !== null && errorMessage !== '' && (
+          <div
+            role="alert"
+            className="rounded-lg border border-danger/60 bg-danger/10 px-3 py-2 text-small text-danger"
+          >
+            {errorMessage}
+          </div>
+        )}
+
         <div className="flex flex-wrap justify-end gap-2 pt-2">
           <button
             type="button"
+            disabled={isSubmitting}
             onClick={onCancel}
-            className="min-h-8 min-w-8 rounded-xl border border-text-muted-on-dark/40 px-4 py-2 text-small font-medium text-text-on-dark transition-colors hover:border-text-on-dark"
+            className="min-h-8 min-w-8 rounded-xl border border-text-muted-on-dark/40 px-4 py-2 text-small font-medium text-text-on-dark transition-colors hover:border-text-on-dark disabled:cursor-not-allowed disabled:opacity-50"
           >
             Cancel
           </button>
           <button
             ref={primaryButtonRef}
             type="button"
-            disabled={isSubmitDisabled}
+            disabled={isSubmitDisabled || isSubmitting}
+            aria-busy={isSubmitting}
             onClick={() => {
               void onConfirm(currentTarget);
             }}

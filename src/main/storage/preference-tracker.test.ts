@@ -15,12 +15,17 @@ function createTestDb(): BetterSqlite3.Database {
   return db;
 }
 
-function insertSession(db: Database, id: string, workspacePath = '/ws/alpha'): void {
+function insertSession(
+  db: Database,
+  id: string,
+  workspacePath = '/ws/alpha',
+  avatarPersonaId = 'mary',
+): void {
   const now = new Date().toISOString();
   db.prepare(
     `INSERT INTO sessions (id, sdk_session_id, workspace_path, status, avatar_persona_id, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
-  ).run(id, null, workspacePath, 'active', 'mary', now, now);
+  ).run(id, null, workspacePath, 'active', avatarPersonaId, now, now);
 }
 
 describe('PreferenceTracker', () => {
@@ -385,11 +390,19 @@ describe('PreferenceTracker', () => {
     expect(() => failingTracker.recordChoice(base)).toThrow('disk full');
   });
 
-  it('resets preferences for a single workspace without affecting others or memory_index', () => {
-    insertSession(db, 'sess-1', '/ws/alpha');
+  it('resets preferences and preference memories for a single workspace without affecting others or non-preference memories', () => {
+    insertSession(db, 'sess-alpha-mary', '/ws/alpha', 'mary');
+    insertSession(db, 'sess-beta-mary', '/ws/beta', 'mary');
+    memoryStore.save({
+      sessionId: 'sess-alpha-mary',
+      memoryType: 'decision',
+      key: 'architecture',
+      value: 'clean',
+      createdAt: new Date().toISOString(),
+    });
     for (let i = 0; i < 3; i += 1) {
       tracker.recordChoice({
-        sessionId: 'sess-1',
+        sessionId: 'sess-alpha-mary',
         agentType: 'mary',
         workspacePath: '/ws/alpha',
         key: 'technique',
@@ -402,6 +415,7 @@ describe('PreferenceTracker', () => {
         value: 'local',
       });
       tracker.recordChoice({
+        sessionId: 'sess-beta-mary',
         agentType: 'mary',
         workspacePath: '/ws/beta',
         key: 'technique',
@@ -413,8 +427,146 @@ describe('PreferenceTracker', () => {
     expect(tracker.getPreference('mary', '/ws/alpha', 'technique')).toBeNull();
     expect(tracker.getPreference('winston', '/ws/alpha', 'destination')).toBeNull();
     expect(tracker.getPreference('mary', '/ws/beta', 'technique')).toBe('freeform');
-    expect(memoryStore.findByType('preference')).toHaveLength(1);
+    expect(memoryStore.findByType('preference')).toEqual([
+      expect.objectContaining({ sessionId: 'sess-beta-mary', value: 'freeform' }),
+    ]);
+    expect(memoryStore.findByType('decision')).toHaveLength(1);
     expect(tracker.resetPreferences('/ws/missing')).toBe(0);
+  });
+
+  it('resets preferences scoped by workspacePath and agentType without affecting other personas or non-preference memories', () => {
+    insertSession(db, 'sess-alpha-mary', '/ws/alpha', 'mary');
+    insertSession(db, 'sess-alpha-winston', '/ws/alpha', 'winston');
+    insertSession(db, 'sess-beta-mary', '/ws/beta', 'mary');
+    memoryStore.save({
+      sessionId: 'sess-alpha-mary',
+      memoryType: 'decision',
+      key: 'scope',
+      value: 'mvp',
+      createdAt: new Date().toISOString(),
+    });
+    for (let i = 0; i < 3; i += 1) {
+      tracker.recordChoice({
+        sessionId: 'sess-alpha-mary',
+        agentType: 'mary',
+        workspacePath: '/ws/alpha',
+        key: 'technique',
+        value: 'guided',
+      });
+      tracker.recordChoice({
+        sessionId: 'sess-alpha-winston',
+        agentType: 'winston',
+        workspacePath: '/ws/alpha',
+        key: 'destination',
+        value: 'local',
+      });
+      tracker.recordChoice({
+        sessionId: 'sess-beta-mary',
+        agentType: 'mary',
+        workspacePath: '/ws/beta',
+        key: 'technique',
+        value: 'freeform',
+      });
+    }
+
+    expect(tracker.resetPreferences('/ws/alpha', 'mary')).toBe(1);
+    expect(tracker.getPreference('mary', '/ws/alpha', 'technique')).toBeNull();
+    expect(tracker.getPreference('winston', '/ws/alpha', 'destination')).toBe('local');
+    expect(tracker.getPreference('mary', '/ws/beta', 'technique')).toBe('freeform');
+    expect(
+      memoryStore
+        .findByType('preference')
+        .map((entry) => entry.sessionId)
+        .sort(),
+    ).toEqual(['sess-alpha-winston', 'sess-beta-mary']);
+    expect(memoryStore.findByType('decision')).toHaveLength(1);
+  });
+
+  it('resets preferences scoped by agentType across all workspaces when workspacePath is omitted', () => {
+    insertSession(db, 'sess-alpha-mary', '/ws/alpha', 'mary');
+    insertSession(db, 'sess-beta-mary', '/ws/beta', 'mary');
+    insertSession(db, 'sess-alpha-winston', '/ws/alpha', 'winston');
+    memoryStore.save({
+      sessionId: 'sess-alpha-mary',
+      memoryType: 'vocabulary',
+      key: 'term',
+      value: 'epic',
+      createdAt: new Date().toISOString(),
+    });
+    for (let i = 0; i < 3; i += 1) {
+      tracker.recordChoice({
+        sessionId: 'sess-alpha-mary',
+        agentType: 'mary',
+        workspacePath: '/ws/alpha',
+        key: 'technique',
+        value: 'guided',
+      });
+      tracker.recordChoice({
+        sessionId: 'sess-beta-mary',
+        agentType: 'mary',
+        workspacePath: '/ws/beta',
+        key: 'technique',
+        value: 'mind-map',
+      });
+      tracker.recordChoice({
+        sessionId: 'sess-alpha-winston',
+        agentType: 'winston',
+        workspacePath: '/ws/alpha',
+        key: 'destination',
+        value: 'github',
+      });
+    }
+
+    expect(tracker.resetPreferences(undefined, 'mary')).toBe(2);
+    expect(tracker.getPreference('mary', '/ws/alpha', 'technique')).toBeNull();
+    expect(tracker.getPreference('mary', '/ws/beta', 'technique')).toBeNull();
+    expect(tracker.getPreference('winston', '/ws/alpha', 'destination')).toBe('github');
+    expect(memoryStore.findByType('preference')).toEqual([
+      expect.objectContaining({ sessionId: 'sess-alpha-winston', value: 'github' }),
+    ]);
+    expect(memoryStore.findByType('vocabulary')).toHaveLength(1);
+  });
+
+  it('rolls back preference_state deletion if memory_index cleanup fails during resetPreferences', () => {
+    insertSession(db, 'sess-alpha-mary', '/ws/alpha', 'mary');
+    const execCalls: string[] = [];
+    const txFailingDb: Database = {
+      exec: (sql: string) => {
+        execCalls.push(sql);
+        db.exec(sql);
+      },
+      prepare: (sql: string) => {
+        if (sql.includes('DELETE FROM memory_index')) {
+          return {
+            run: () => {
+              throw new Error('memory delete failed');
+            },
+            get: () => undefined,
+            all: () => [],
+          };
+        }
+        return db.prepare(sql);
+      },
+      close: () => {
+        db.close();
+      },
+    };
+    const txTracker = new PreferenceTracker(txFailingDb);
+    for (let i = 0; i < 3; i += 1) {
+      txTracker.recordChoice({
+        sessionId: 'sess-alpha-mary',
+        agentType: 'mary',
+        workspacePath: '/ws/alpha',
+        key: 'technique',
+        value: 'guided',
+      });
+    }
+
+    expect(() => txTracker.resetPreferences('/ws/alpha', 'mary')).toThrow('memory delete failed');
+    expect(execCalls).toContain('BEGIN');
+    expect(execCalls).toContain('ROLLBACK');
+    expect(execCalls).not.toContain('COMMIT');
+    expect(txTracker.getPreference('mary', '/ws/alpha', 'technique')).toBe('guided');
   });
 
   it('resets all preferences and removes only preference entries from memory_index', () => {

@@ -7,6 +7,7 @@ export default {
     'src/main/storage/**/*.ts',
     'src/main/security/**/*.ts',
     'src/main/ipc/**/*.ts',
+    'src/main/updater/**/*.ts',
     'src/renderer/hooks/**/*.ts',
     '!src/**/*.test.{ts,tsx}',
     '!src/shared/types/domain/question-parser.ts',

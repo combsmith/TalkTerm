@@ -181,7 +181,10 @@ describe('AutoUpdateManager', () => {
     'http://updates.example.com/talkterm',
     'ftp://updates.example.com/talkterm',
     'not-a-valid-url',
-  ])('rejects non-HTTPS feed URL %s with a warning', (feedUrl) => {
+    'https://github.com@evil.example.com/feed',
+    'https://user:pass@updates.example.com/feed',
+    'https://:pass@updates.example.com/feed',
+  ])('rejects insecure or malformed feed URL %s with a warning', (feedUrl) => {
     const { backend } = createMockUpdaterBackend();
     const logger = createMockLogger();
     const manager = new AutoUpdateManager({
@@ -458,6 +461,110 @@ describe('AutoUpdateManager', () => {
     expect(logger.warn).toHaveBeenCalledWith(
       '[AutoUpdateManager] Update check failed: Cannot check updates while offline',
     );
+  });
+
+  it('catches synchronous throws from backend.setFeedURL during initialize without crashing', () => {
+    const { backend } = createMockUpdaterBackend();
+    const logger = createMockLogger();
+    backend.setFeedURL = vi.fn(() => {
+      throw new Error('Could not locate app signature for Squirrel.Mac');
+    });
+    const manager = new AutoUpdateManager({
+      isPackaged: true,
+      currentVersion: '0.2.0',
+      feedUrl: 'https://updates.example.com/talkterm',
+      backend,
+      logger,
+    });
+
+    const status = manager.initialize();
+
+    expect(status).toEqual({
+      state: 'error',
+      currentVersion: '0.2.0',
+      message: 'Could not check for updates right now.',
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      '[AutoUpdateManager] Update check failed: Could not locate app signature for Squirrel.Mac',
+    );
+    expect(backend.on).not.toHaveBeenCalled();
+    expect(manager.checkForUpdates()).toEqual(status);
+    expect(backend.checkForUpdates).not.toHaveBeenCalled();
+  });
+
+  it('catches synchronous throws from backend.on during initialize without crashing', () => {
+    const { backend } = createMockUpdaterBackend();
+    const logger = createMockLogger();
+    backend.on = vi.fn(() => {
+      throw new Error('Event registration unsupported on platform');
+    });
+    const manager = new AutoUpdateManager({
+      isPackaged: true,
+      currentVersion: '0.2.0',
+      feedUrl: 'https://updates.example.com/talkterm',
+      backend,
+      logger,
+    });
+
+    const status = manager.initialize();
+
+    expect(status).toEqual({
+      state: 'error',
+      currentVersion: '0.2.0',
+      message: 'Could not check for updates right now.',
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      '[AutoUpdateManager] Update check failed: Event registration unsupported on platform',
+    );
+    expect(manager.checkForUpdates()).toEqual(status);
+    expect(backend.checkForUpdates).not.toHaveBeenCalled();
+  });
+
+  it.each(['checking', 'available', 'downloaded'] as const)(
+    'short-circuits checkForUpdates when state is %s',
+    (state) => {
+      const { backend, emit } = createMockUpdaterBackend();
+      const manager = new AutoUpdateManager({
+        isPackaged: true,
+        currentVersion: '0.2.0',
+        feedUrl: 'https://updates.example.com/talkterm',
+        backend,
+      });
+
+      manager.initialize();
+      if (state === 'checking') {
+        emit('checking-for-update');
+      } else if (state === 'available') {
+        emit('update-available', { version: '0.3.0' });
+      } else {
+        emit('update-downloaded', { version: '0.3.0' });
+      }
+
+      const expected = manager.getStatus();
+      const result = manager.checkForUpdates();
+
+      expect(result).toEqual(expected);
+      expect(backend.checkForUpdates).not.toHaveBeenCalled();
+    },
+  );
+
+  it('allows checkForUpdates again after up-to-date or error states', () => {
+    const { backend, emit } = createMockUpdaterBackend();
+    const manager = new AutoUpdateManager({
+      isPackaged: true,
+      currentVersion: '0.2.0',
+      feedUrl: 'https://updates.example.com/talkterm',
+      backend,
+    });
+
+    manager.initialize();
+    emit('update-not-available');
+    manager.checkForUpdates();
+    expect(backend.checkForUpdates).toHaveBeenCalledTimes(1);
+
+    emit('error', new Error('temporary network blip'));
+    manager.checkForUpdates();
+    expect(backend.checkForUpdates).toHaveBeenCalledTimes(2);
   });
 
   it('calls quitAndInstall and returns true only when state is downloaded', () => {

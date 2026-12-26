@@ -50,7 +50,12 @@ const DEFAULT_LOGGER: UpdaterLogger = {
 function isSecureFeedUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
-    return parsed.protocol === 'https:';
+    return (
+      parsed.protocol === 'https:' &&
+      parsed.username === '' &&
+      parsed.password === '' &&
+      parsed.hostname !== ''
+    );
   } catch {
     return false;
   }
@@ -140,8 +145,13 @@ export class AutoUpdateManager {
     }
 
     const backend = this.backend;
-    backend.setFeedURL({ url: trimmedFeedUrl });
-    this.registerListeners(backend);
+    try {
+      backend.setFeedURL({ url: trimmedFeedUrl });
+      this.registerListeners(backend);
+    } catch (err: unknown) {
+      this.handleError(err);
+      return this.getStatus();
+    }
     this.enabled = true;
     this.logger.info(`${LOG_PREFIX} Auto-updates initialized for version ${this.currentVersion}.`);
 
@@ -154,6 +164,13 @@ export class AutoUpdateManager {
 
   checkForUpdates(): UpdateStatus {
     if (!this.enabled || this.backend === undefined) {
+      return this.getStatus();
+    }
+    if (
+      this.status.state === 'checking' ||
+      this.status.state === 'available' ||
+      this.status.state === 'downloaded'
+    ) {
       return this.getStatus();
     }
     try {

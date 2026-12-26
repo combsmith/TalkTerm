@@ -1,6 +1,11 @@
 import { execFile as nodeExecFile } from 'node:child_process';
 import { constants, existsSync as nodeExistsSync } from 'node:fs';
-import { mkdir as nodeMkdir, open as nodeOpen, realpath as nodeRealpath } from 'node:fs/promises';
+import {
+  lstat as nodeLstat,
+  mkdir as nodeMkdir,
+  open as nodeOpen,
+  realpath as nodeRealpath,
+} from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type {
@@ -26,11 +31,17 @@ export type ExecFileRunner = (
   options: ExecFileOptions,
 ) => Promise<ExecFileResult>;
 
+export interface WritebackFileStats {
+  isSymbolicLink(): boolean;
+  isFile(): boolean;
+}
+
 export interface WritebackFs {
   readonly existsSync: (targetPath: string) => boolean;
   readonly mkdir: (dirPath: string, options: { recursive: boolean }) => Promise<void>;
   readonly writeFile: (filePath: string, data: string, encoding: 'utf-8') => Promise<void>;
   readonly realpath: (targetPath: string) => Promise<string>;
+  readonly lstat: (targetPath: string) => Promise<WritebackFileStats>;
 }
 
 export interface WritebackServiceDeps {
@@ -62,13 +73,36 @@ const defaultExecFile: ExecFileRunner = async (file, args, options) => {
   };
 };
 
+const NO_FOLLOW_FLAG = (constants as Record<string, number | undefined>)['O_NOFOLLOW'] ?? 0;
+const GIT_DIR_ERROR_SUMMARY = 'Files cannot be saved inside the .git directory.';
+
+async function assertWritableRegularOrMissing(filePath: string): Promise<void> {
+  let stats: WritebackFileStats;
+  try {
+    stats = await nodeLstat(filePath);
+  } catch (err) {
+    if (isMissingPath(err)) {
+      return;
+    }
+    throw err;
+  }
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    throw new Error('Target path is not a regular file');
+  }
+}
+
 async function writeFileNoFollow(filePath: string, data: string, encoding: 'utf-8'): Promise<void> {
+  await assertWritableRegularOrMissing(filePath);
   const handle = await nodeOpen(
     filePath,
-    constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | NO_FOLLOW_FLAG,
     0o644,
   );
   try {
+    const handleStats = await handle.stat();
+    if (!handleStats.isFile()) {
+      throw new Error('Target path is not a regular file');
+    }
     await handle.writeFile(data, encoding);
   } finally {
     await handle.close();
@@ -82,11 +116,17 @@ const defaultFs: WritebackFs = {
   },
   writeFile: writeFileNoFollow,
   realpath: nodeRealpath,
+  lstat: nodeLstat,
 };
 
 function isMissingPath(err: unknown): boolean {
   const code = (err as NodeJS.ErrnoException | null)?.code;
   return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+function containsGitSegment(root: string, target: string): boolean {
+  const relative = path.relative(root, target);
+  return relative.split(/[\\/]/).some((segment) => segment.toLowerCase() === '.git');
 }
 
 async function canonicalizeWithFs(fs: WritebackFs, targetPath: string): Promise<string> {
@@ -97,6 +137,16 @@ async function canonicalizeWithFs(fs: WritebackFs, targetPath: string): Promise<
     const parent = path.dirname(absolute);
     if (!isMissingPath(err) || parent === absolute) {
       throw err;
+    }
+    try {
+      const stats = await fs.lstat(absolute);
+      if (stats.isSymbolicLink()) {
+        throw new Error('Symbolic links cannot be followed');
+      }
+    } catch (lstatErr) {
+      if (!isMissingPath(lstatErr)) {
+        throw lstatErr;
+      }
     }
     return path.join(await canonicalizeWithFs(fs, parent), path.basename(absolute));
   }
@@ -163,6 +213,15 @@ async function executeLocalFileWriteback(
     };
   }
 
+  if (containsGitSegment(canonicalRoot, canonicalTarget)) {
+    return {
+      success: false,
+      targetType: 'local-file',
+      location: filePath,
+      summary: GIT_DIR_ERROR_SUMMARY,
+    };
+  }
+
   try {
     const parentDir = path.dirname(canonicalTarget);
     await fs.mkdir(parentDir, { recursive: true });
@@ -173,6 +232,14 @@ async function executeLocalFileWriteback(
         targetType: 'local-file',
         location: filePath,
         summary: 'Files can only be saved inside your project folder.',
+      };
+    }
+    if (containsGitSegment(canonicalRoot, verifiedDir)) {
+      return {
+        success: false,
+        targetType: 'local-file',
+        location: filePath,
+        summary: GIT_DIR_ERROR_SUMMARY,
       };
     }
     await fs.writeFile(canonicalTarget, content, 'utf-8');
@@ -245,26 +312,49 @@ async function executePullRequestWriteback(
     };
   }
 
+  if (containsGitSegment(canonicalRoot, canonicalArtifact)) {
+    return {
+      success: false,
+      targetType: 'pull-request',
+      location: branchName,
+      summary: 'Pull request output files cannot be saved inside the .git directory.',
+    };
+  }
+
   const title = prTitle.trim() === '' ? DEFAULT_PR_TITLE : prTitle.trim();
   const byteSize = new TextEncoder().encode(content).byteLength;
   const prBody = `Generated by TalkTerm.\n\nArtifact: ${PR_ARTIFACT_FILENAME} (${String(byteSize)} bytes)`;
   const options: ExecFileOptions = { cwd: canonicalRoot, timeout: COMMAND_TIMEOUT_MS };
 
   let currentStep: PullRequestStep = 'checkout';
+  let priorRef: { readonly ref: string; readonly detached: boolean } | null = null;
+  let branchCreated = false;
+  let pushed = false;
   try {
+    const revParse = await execFile('git', ['rev-parse', '--abbrev-ref', 'HEAD'], options);
+    const currentBranch = revParse.stdout.trim();
+    if (currentBranch === 'HEAD') {
+      const shaResult = await execFile('git', ['rev-parse', 'HEAD'], options);
+      const sha = shaResult.stdout.trim();
+      priorRef = sha === '' ? null : { ref: sha, detached: true };
+    } else if (currentBranch !== '') {
+      priorRef = { ref: currentBranch, detached: false };
+    }
     await execFile('git', ['checkout', '-b', branchName], options);
+    branchCreated = true;
     currentStep = 'write';
     await fs.writeFile(canonicalArtifact, content, 'utf-8');
     currentStep = 'add';
     await execFile('git', ['add', '--', PR_ARTIFACT_FILENAME], options);
     currentStep = 'commit';
-    await execFile('git', ['commit', '-m', title], options);
+    await execFile('git', ['commit', `--message=${title}`, '--', PR_ARTIFACT_FILENAME], options);
     currentStep = 'push';
-    await execFile('git', ['push', '-u', 'origin', branchName], options);
+    await execFile('git', ['push', '-u', 'origin', '--', branchName], options);
+    pushed = true;
     currentStep = 'pr';
     const ghResult = await execFile(
       'gh',
-      ['pr', 'create', '--title', title, '--body', prBody],
+      ['pr', 'create', `--title=${title}`, `--body=${prBody}`],
       options,
     );
     const lines = ghResult.stdout
@@ -285,6 +375,26 @@ async function executePullRequestWriteback(
       location: branchName,
       summary: PR_STEP_ERRORS[currentStep],
     };
+  } finally {
+    if (branchCreated) {
+      if (priorRef !== null && (priorRef.detached || priorRef.ref !== branchName)) {
+        try {
+          const restoreArgs = priorRef.detached
+            ? ['checkout', '--detach', priorRef.ref]
+            : ['checkout', priorRef.ref, '--'];
+          await execFile('git', restoreArgs, options);
+        } catch {
+          // Best-effort restore; do not mask the primary writeback result.
+        }
+      }
+      if (!pushed) {
+        try {
+          await execFile('git', ['branch', '-D', '--', branchName], options);
+        } catch {
+          // Best-effort cleanup; do not mask the primary writeback result.
+        }
+      }
+    }
   }
 }
 

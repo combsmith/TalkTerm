@@ -57,9 +57,11 @@ export const IPC_CHANNELS = {
   WRITEBACK_DETECT_ORIGIN: 'writeback:detect-origin',
   WRITEBACK_EXECUTE: 'writeback:execute',
 
-  // Auto-updater (Renderer → Main invoke)
+  // Auto-updater (Renderer → Main invoke, Main → Renderer events)
   UPDATER_GET_STATUS: 'updater:get-status',
   UPDATER_CHECK: 'updater:check',
+  UPDATER_INSTALL: 'updater:install',
+  UPDATER_STATUS_CHANGED: 'updater:status-changed',
 } as const;
 
 export type IPCChannel = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS];

@@ -78,7 +78,7 @@ if (typeof (window as { electronAPI?: unknown }).electronAPI === 'undefined') {
     listPreferences: () => Promise.resolve([]),
     resetPreferences: () => Promise.resolve(0),
     detectWritebackOrigin: () => Promise.resolve('local-files'),
-    executeWriteback: (_workspacePath, target) =>
+    executeWriteback: (target) =>
       Promise.resolve({
         success: false,
         targetType: target.type,

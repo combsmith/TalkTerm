@@ -17,11 +17,16 @@ import {
 } from '../../../shared/types/domain/render-markdown';
 import type { TutorialArtifact } from '../../../shared/types/domain/tutorial-steps';
 import type { TutorialTelemetryEvent } from '../../../shared/types/domain/tutorial-telemetry';
+import type { UpdateStatus } from '../../../shared/types/domain/updater';
 import type {
   WorkspaceTrustAssessment,
   WorkspaceTrustDecision,
 } from '../../../shared/types/domain/workspace-trust';
-import type { SessionOrigin, WritebackTarget } from '../../../shared/types/domain/writeback';
+import type {
+  SessionOrigin,
+  WritebackResult,
+  WritebackTarget,
+} from '../../../shared/types/domain/writeback';
 import type { AvatarAnimationState } from '../../hooks/useAvatarState';
 import { useDisplayMode } from '../../hooks/useDisplayMode';
 import { useLayoutState, type LayoutMode } from '../../hooks/useLayoutState';
@@ -58,7 +63,12 @@ import { SuggestionChips } from './SuggestionChips';
 const DEFAULT_PERSONA = getPersonaById('mary');
 const MAX_ACTIVITY_ENTRIES = 100;
 const PREFERENCES_RESET_MESSAGE = "Done — I've forgotten your saved preferences for this project.";
-const RESET_PREFERENCE_PHRASES = new Set(['forget my preferences', 'reset my preferences']);
+const PREFERENCES_RESET_ERROR_MESSAGE = "I couldn't reset your saved preferences right now.";
+const RESET_PREFERENCE_PHRASES = new Set([
+  'forget my preferences',
+  'reset my preferences',
+  'stop suggesting defaults',
+]);
 
 function formatFeedTimestamp(): string {
   return new Date().toISOString().slice(11, 19);
@@ -167,10 +177,14 @@ export function ConversationView({
   const [trustAssessFailed, setTrustAssessFailed] = useState(false);
   const [trustAssessRetrySeq, setTrustAssessRetrySeq] = useState(0);
   const [preferredTitles, setPreferredTitles] = useState<ReadonlySet<string>>(() => new Set());
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [writebackState, setWritebackState] = useState<{
     content: string;
     defaultOrigin: SessionOrigin;
+    isSubmitting: boolean;
+    errorMessage: string | null;
   } | null>(null);
+  const [writebackConfirmation, setWritebackConfirmation] = useState<WritebackResult | null>(null);
   const agentType = avatarName.toLowerCase();
   const shownArtifactKeyRef = useRef<string | null>(null);
   const displayMode = useDisplayMode();
@@ -360,6 +374,33 @@ export function ConversationView({
     };
   }, [agentType, workspacePath]);
 
+  // Subscribe to auto-updater status updates and fetch initial status when available
+  useEffect(() => {
+    let cancelled = false;
+    if (typeof window.electronAPI.getUpdateStatus === 'function') {
+      void window.electronAPI
+        .getUpdateStatus()
+        .then((status) => {
+          if (!cancelled) {
+            setUpdateStatus(status);
+          }
+        })
+        .catch(() => {
+          // Update status failure must not block conversation view
+        });
+    }
+    const unsubscribe =
+      typeof window.electronAPI.onUpdateStatusChange === 'function'
+        ? window.electronAPI.onUpdateStatusChange((status) => {
+            setUpdateStatus(status);
+          })
+        : undefined;
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, []);
+
   const appendActivityEntry = useCallback(
     (actionType: string, description: string): void => {
       const nextEntries = [
@@ -379,6 +420,8 @@ export function ConversationView({
 
   /** Ref to startListening so flushPendingText can access it without circular deps */
   const startListeningRef = useRef<(() => void) | null>(null);
+  /** Ref to latest handleSendInternal so long-lived STT callbacks never capture stale props */
+  const handleSendInternalRef = useRef<((text: string) => void) | null>(null);
 
   // Barge-in: in live mode, start STT during TTS so voice can interrupt
   useEffect(() => {
@@ -401,13 +444,13 @@ export function ConversationView({
               }));
               return;
             }
-            handleSendInternal(text);
+            handleSendInternalRef.current?.(text);
           }
         };
         stt.start();
       }
     }
-  }, [liveMode, avatarState]); // eslint-disable-line react-hooks/exhaustive-deps -- handleSendInternal is stable
+  }, [liveMode, avatarState]);
 
   // Speak the active question aloud during live-mode guided answering (FR59)
   const speakActiveQuestion = useCallback(
@@ -876,7 +919,7 @@ export function ConversationView({
             }));
             return;
           }
-          handleSendInternal(text);
+          handleSendInternalRef.current?.(text);
         }
       } else {
         setCaption(result.transcript);
@@ -916,7 +959,7 @@ export function ConversationView({
     setAvatarState('listening');
     setCaption('Listening...');
     setIsCaptionVisible(true);
-  }, [clearRestartListeningTimer]); // eslint-disable-line react-hooks/exhaustive-deps -- handleSendInternal is stable
+  }, [clearRestartListeningTimer]);
 
   // Keep ref in sync so flushPendingText can call startListening without circular deps
   startListeningRef.current = startListening;
@@ -964,37 +1007,54 @@ export function ConversationView({
     onReplayTutorial?.();
   }
 
+  function announceResetOutcome(message: string, clearPreferences: boolean): void {
+    if (clearPreferences) {
+      setPreferredTitles(new Set());
+    }
+    setCaption(message);
+    setIsCaptionVisible(true);
+    setAvatarState('speaking');
+    if (ttsRef.current !== null) {
+      ttsRef.current.onEnd = (): void => {
+        setAvatarState('ready');
+        scheduleLiveModeRestart();
+      };
+      ttsRef.current.speak(message, voiceRef.current);
+    } else {
+      setAvatarState('ready');
+      scheduleLiveModeRestart();
+    }
+  }
+
   function handleSendInternal(text: string): void {
-    const normalized = text.trim().toLowerCase();
+    const normalized = text
+      .trim()
+      .toLowerCase()
+      .replace(/[.!?]+$/, '')
+      .replace(/\s+/g, ' ');
     if (RESET_PREFERENCE_PHRASES.has(normalized)) {
       clearRestartListeningTimer();
       sttRef.current?.stop();
       ttsRef.current?.stop();
       setInputValue('');
       setSuggestions([]);
-      setPreferredTitles(new Set());
-      if (typeof window.electronAPI.resetPreferences === 'function') {
-        const targetWorkspace =
-          workspacePath !== undefined && workspacePath !== '' ? workspacePath : undefined;
-        const resetPromise =
-          targetWorkspace !== undefined
-            ? window.electronAPI.resetPreferences(targetWorkspace)
-            : window.electronAPI.resetPreferences();
-        void resetPromise.catch(() => {
-          setCaption("I couldn't reset your saved preferences right now.");
-          setIsCaptionVisible(true);
+      if (typeof window.electronAPI.resetPreferences !== 'function') {
+        announceResetOutcome(PREFERENCES_RESET_ERROR_MESSAGE, false);
+        return;
+      }
+      const targetWorkspace =
+        workspacePath !== undefined && workspacePath !== '' ? workspacePath : undefined;
+      const resetPromise =
+        targetWorkspace !== undefined
+          ? window.electronAPI.resetPreferences(targetWorkspace, agentType)
+          : window.electronAPI.resetPreferences(undefined, agentType);
+      void resetPromise
+        .then(() => {
+          announceResetOutcome(PREFERENCES_RESET_MESSAGE, true);
+        })
+        .catch(() => {
+          announceResetOutcome(PREFERENCES_RESET_ERROR_MESSAGE, false);
         });
-      }
-      setCaption(PREFERENCES_RESET_MESSAGE);
-      setIsCaptionVisible(true);
-      setAvatarState('ready');
-      if (ttsRef.current !== null) {
-        ttsRef.current.onEnd = (): void => {
-          setAvatarState('ready');
-          scheduleLiveModeRestart();
-        };
-        ttsRef.current.speak(PREFERENCES_RESET_MESSAGE, voiceRef.current);
-      }
       return;
     }
 
@@ -1039,6 +1099,8 @@ export function ConversationView({
       setIsCaptionVisible(true);
     });
   }
+
+  handleSendInternalRef.current = handleSendInternal;
 
   function handleSend(text: string): void {
     handleSendInternal(text);
@@ -1259,55 +1321,100 @@ export function ConversationView({
     handleSendInternal(label);
   }
 
+  function handleRestartToUpdate(): void {
+    const install = window.electronAPI.installUpdate;
+    if (typeof install !== 'function') {
+      return;
+    }
+    void install().catch(() => {
+      setCaption("I couldn't restart to install the update right now.");
+      setIsCaptionVisible(true);
+    });
+  }
+
   const handleOpenWriteback = useCallback(
     (markdown: string): void => {
-      const targetWorkspace = workspacePath ?? '';
-      if (
-        targetWorkspace === '' ||
-        typeof window.electronAPI.detectWritebackOrigin !== 'function'
-      ) {
-        setWritebackState({ content: markdown, defaultOrigin: 'local-files' });
+      if (typeof window.electronAPI.detectWritebackOrigin !== 'function') {
+        setWritebackState({
+          content: markdown,
+          defaultOrigin: 'local-files',
+          isSubmitting: false,
+          errorMessage: null,
+        });
         return;
       }
       void window.electronAPI
-        .detectWritebackOrigin(targetWorkspace)
+        .detectWritebackOrigin(sessionId)
         .then((origin) => {
-          setWritebackState({ content: markdown, defaultOrigin: origin });
+          setWritebackState({
+            content: markdown,
+            defaultOrigin: origin,
+            isSubmitting: false,
+            errorMessage: null,
+          });
         })
         .catch(() => {
-          setWritebackState({ content: markdown, defaultOrigin: 'local-files' });
+          setWritebackState({
+            content: markdown,
+            defaultOrigin: 'local-files',
+            isSubmitting: false,
+            errorMessage: null,
+          });
         });
     },
-    [workspacePath],
+    [sessionId],
   );
 
   const handleExecuteWriteback = useCallback(
     async (target: WritebackTarget): Promise<void> => {
       const current = writebackState;
-      setWritebackState(null);
-      if (current === null) {
+      if (current === null || current.isSubmitting) {
         return;
       }
-      const targetWorkspace = workspacePath ?? '';
       if (typeof window.electronAPI.executeWriteback !== 'function') {
-        setCaption('Saving output is unavailable right now.');
-        setIsCaptionVisible(true);
+        setWritebackState((prev) =>
+          prev === null
+            ? null
+            : {
+                ...prev,
+                isSubmitting: false,
+                errorMessage: 'Saving output is unavailable right now.',
+              },
+        );
         return;
       }
+      setWritebackState((prev) =>
+        prev === null ? null : { ...prev, isSubmitting: true, errorMessage: null },
+      );
       try {
         const result = await window.electronAPI.executeWriteback(
-          targetWorkspace,
           target,
           current.content,
+          sessionId,
         );
-        setCaption(result.summary);
-        setIsCaptionVisible(true);
+        if (result.success) {
+          setWritebackState(null);
+          setWritebackConfirmation(result);
+          setCaption('Output sent — see confirmation in the panel.');
+          setIsCaptionVisible(true);
+        } else {
+          setWritebackState((prev) =>
+            prev === null ? null : { ...prev, isSubmitting: false, errorMessage: result.summary },
+          );
+        }
       } catch {
-        setCaption("I couldn't save or send that output right now. Please try again.");
-        setIsCaptionVisible(true);
+        setWritebackState((prev) =>
+          prev === null
+            ? null
+            : {
+                ...prev,
+                isSubmitting: false,
+                errorMessage: "I couldn't save or send that output right now. Please try again.",
+              },
+        );
       }
     },
-    [workspacePath, writebackState],
+    [sessionId, writebackState],
   );
 
   function handleMicClick(): void {
@@ -1341,7 +1448,8 @@ export function ConversationView({
     activeQuestionSet !== null ||
     displayMode.mode !== 'none' ||
     activeDocument !== null ||
-    showAuditLog;
+    showAuditLog ||
+    writebackConfirmation !== null;
   const targetLayoutMode: LayoutMode =
     hasDecision && hasOutput
       ? 'output-review'
@@ -1447,6 +1555,26 @@ export function ConversationView({
           Activity
         </button>
       </div>
+
+      {updateStatus?.state === 'downloaded' && (
+        <div
+          role="status"
+          className="mx-4 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/60 bg-surface-muted px-3 py-2 text-small text-text-on-dark"
+        >
+          <span>
+            {updateStatus.releaseVersion !== undefined && updateStatus.releaseVersion !== ''
+              ? `Update ${updateStatus.releaseVersion} is ready to install.`
+              : 'An update is ready to install.'}
+          </span>
+          <button
+            type="button"
+            onClick={handleRestartToUpdate}
+            className="min-h-8 min-w-8 rounded-lg bg-primary px-3 py-1 text-caption font-semibold text-white transition-colors hover:bg-primary-dark"
+          >
+            Restart to update
+          </button>
+        </div>
+      )}
 
       <div className="flex flex-1 flex-col items-center justify-center gap-4">
         <AvatarCanvas state={avatarState} riveAssetPath={riveAssetPath} accentColor={accentColor} />
@@ -1571,6 +1699,42 @@ export function ConversationView({
       )}
       {hasContentOutput && (
         <div className={showAuditLog ? 'hidden' : 'flex h-full w-full flex-col overflow-hidden'}>
+          {writebackConfirmation !== null && (
+            <section
+              role="status"
+              aria-label="Writeback confirmation"
+              className="m-3 flex flex-col gap-2 rounded-xl border border-primary/60 bg-stage-bg p-3 text-small text-text-on-dark"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <p className="font-medium text-text-on-dark">{writebackConfirmation.summary}</p>
+                <button
+                  type="button"
+                  aria-label="Dismiss confirmation"
+                  onClick={() => {
+                    setWritebackConfirmation(null);
+                  }}
+                  className="min-h-8 min-w-8 shrink-0 rounded-md px-2 text-text-muted-on-dark hover:text-text-on-dark"
+                >
+                  ✕
+                </button>
+              </div>
+              {writebackConfirmation.location !== '' &&
+                (writebackConfirmation.location.startsWith('https://') ? (
+                  <a
+                    href={writebackConfirmation.location}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="break-all text-caption text-primary underline hover:text-primary-dark"
+                  >
+                    {writebackConfirmation.location}
+                  </a>
+                ) : (
+                  <p className="break-all text-caption text-text-muted-on-dark">
+                    {writebackConfirmation.location}
+                  </p>
+                ))}
+            </section>
+          )}
           {/* FR57-59 — Question Card Stack or Menu Panel */}
           {activeQuestionSet !== null && (
             <div className="min-h-0 flex-1 overflow-y-auto">
@@ -1668,9 +1832,11 @@ export function ConversationView({
           content={writebackState.content}
           defaultOrigin={writebackState.defaultOrigin}
           workspacePath={workspacePath ?? ''}
+          isSubmitting={writebackState.isSubmitting}
+          errorMessage={writebackState.errorMessage}
           onConfirm={handleExecuteWriteback}
           onCancel={() => {
-            setWritebackState(null);
+            setWritebackState((prev) => (prev?.isSubmitting === true ? prev : null));
           }}
         />
       )}

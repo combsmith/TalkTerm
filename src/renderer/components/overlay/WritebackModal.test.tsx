@@ -201,4 +201,96 @@ describe('WritebackModal', () => {
       expect(button.className).toMatch(/min-w-8/);
     }
   });
+
+  it('disables controls and ignores Escape while isSubmitting is true', async () => {
+    const user = userEvent.setup();
+    const onCancel = vi.fn();
+
+    render(
+      <WritebackModal
+        content="Draft"
+        defaultOrigin="local-files"
+        workspacePath="/workspace/local"
+        isSubmitting={true}
+        onConfirm={vi.fn()}
+        onCancel={onCancel}
+      />,
+    );
+
+    for (const tab of screen.getAllByRole('tab')) {
+      expect(tab).toBeDisabled();
+    }
+    expect(screen.getByLabelText('File path')).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+    const submitButton = screen.getByRole('button', { name: 'Save to File' });
+    expect(submitButton).toBeDisabled();
+    expect(submitButton).toHaveAttribute('aria-busy', 'true');
+
+    await user.keyboard('{Escape}');
+    expect(onCancel).not.toHaveBeenCalled();
+  });
+
+  it('renders errorMessage in role=alert without losing user edits', async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <WritebackModal
+        content={'# Title\nBody'}
+        defaultOrigin="git-repo"
+        workspacePath="/workspace/repo"
+        errorMessage={null}
+        onConfirm={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+
+    const branchInput = screen.getByLabelText('Branch name');
+    const titleInput = screen.getByLabelText('Pull request title');
+    await user.clear(branchInput);
+    await user.type(branchInput, 'talkterm/keep-my-edit');
+    await user.clear(titleInput);
+    await user.type(titleInput, 'Keep My Title');
+
+    rerender(
+      <WritebackModal
+        content={'# Title\nBody'}
+        defaultOrigin="git-repo"
+        workspacePath="/workspace/repo"
+        errorMessage="Push failed — please verify branch permissions."
+        onConfirm={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Push failed — please verify branch permissions.',
+    );
+    expect(branchInput).toHaveValue('talkterm/keep-my-edit');
+    expect(titleInput).toHaveValue('Keep My Title');
+  });
+
+  it('focuses the primary button when enabled and falls back to active tab when disabled', () => {
+    const { unmount } = render(
+      <WritebackModal
+        content="Draft"
+        defaultOrigin="local-files"
+        workspacePath="/workspace/local"
+        onConfirm={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole('button', { name: 'Save to File' })).toHaveFocus();
+    unmount();
+
+    render(
+      <WritebackModal
+        content="Draft"
+        defaultOrigin="ado-work-item"
+        workspacePath="/workspace/ado"
+        onConfirm={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole('button', { name: 'Update Work Item' })).toBeDisabled();
+    expect(screen.getByRole('tab', { name: 'Azure DevOps Work Item' })).toHaveFocus();
+  });
 });
