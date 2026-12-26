@@ -82,7 +82,12 @@ function extractNativeQuestionAnswers(
       nextMarkerIdx === -1
         ? aggregatedMessage.slice(valueStart)
         : aggregatedMessage.slice(valueStart, nextMarkerIdx);
-    answers[current.key] = rawValue.trim();
+    Object.defineProperty(answers, current.key, {
+      value: rawValue.trim(),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return answers;
 }
@@ -145,6 +150,8 @@ export function ConversationView({
   const [showAuditLog, setShowAuditLog] = useState(false);
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
   const [trustAssessment, setTrustAssessment] = useState<WorkspaceTrustAssessment | null>(null);
+  const [trustAssessFailed, setTrustAssessFailed] = useState(false);
+  const [trustAssessRetrySeq, setTrustAssessRetrySeq] = useState(0);
   const displayMode = useDisplayMode();
   const {
     mode: layoutMode,
@@ -155,6 +162,7 @@ export function ConversationView({
   } = useLayoutState();
   const displayModeRef = useRef(displayMode.mode);
   displayModeRef.current = displayMode.mode;
+  const pendingNativePlanRef = useRef(false);
   const { isOnline } = useNetworkStatus();
   const taskStepsRef = useRef<TaskStep[]>([]);
   const toolStartTimeRef = useRef(new Map<string, number>());
@@ -245,23 +253,34 @@ export function ConversationView({
       typeof window.electronAPI.assessWorkspaceTrust !== 'function'
     ) {
       setTrustAssessment(null);
+      setTrustAssessFailed(false);
       return;
     }
     let cancelled = false;
+    setTrustAssessFailed(false);
     void window.electronAPI
       .assessWorkspaceTrust(workspacePath)
       .then((assessment) => {
-        if (!cancelled && assessment.requiresPrompt) {
-          setTrustAssessment(assessment);
+        if (!cancelled) {
+          setTrustAssessFailed(false);
+          if (assessment.requiresPrompt) {
+            setTrustAssessment(assessment);
+          }
         }
       })
       .catch(() => {
-        // Trust assessment failure must not block conversation view
+        if (!cancelled) {
+          setTrustAssessFailed(true);
+          setCaption(
+            "I couldn't check this folder's assistant settings. Folder instructions remain disabled.",
+          );
+          setIsCaptionVisible(true);
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [workspacePath]);
+  }, [workspacePath, trustAssessRetrySeq]);
 
   const appendActivityEntry = useCallback(
     (actionType: string, description: string): void => {
@@ -378,7 +397,7 @@ export function ConversationView({
 
       // If preamble is long enough for a document, show it in DocumentView
       if (isDocumentContent(parsed.preamble)) {
-        if (displayModeRef.current !== 'plan-preview') {
+        if (!pendingNativePlanRef.current) {
           displayModeRef.current = 'none';
           displayMode.clear();
           setActiveDocument(parsed.preamble);
@@ -415,7 +434,7 @@ export function ConversationView({
       const contentType = detectContentType(text);
       if (contentType === 'document') {
         pendingTextRef.current = '';
-        if (displayModeRef.current === 'plan-preview') return;
+        if (pendingNativePlanRef.current) return;
         displayModeRef.current = 'none';
         displayMode.clear();
         setActiveDocument(text);
@@ -424,7 +443,7 @@ export function ConversationView({
         finishPlaybackOrStayBusy();
       } else if (contentType === 'comparison-table') {
         pendingTextRef.current = '';
-        if (displayModeRef.current === 'plan-preview') return;
+        if (pendingNativePlanRef.current) return;
         displayModeRef.current = 'comparison-table';
         displayMode.setContent({
           type: 'comparison-table',
@@ -435,7 +454,7 @@ export function ConversationView({
         finishPlaybackOrStayBusy();
       } else if (contentType === 'plan') {
         pendingTextRef.current = '';
-        if (displayModeRef.current === 'plan-preview') return;
+        if (pendingNativePlanRef.current) return;
         displayModeRef.current = 'plan-preview';
         // detectContentType only returns 'plan' when the conversion is lossless; the optional
         // intro line becomes the plan heading so it isn't dropped either.
@@ -452,7 +471,7 @@ export function ConversationView({
         finishPlaybackOrStayBusy();
       } else if (contentType === 'clustered-cards') {
         pendingTextRef.current = '';
-        if (displayModeRef.current === 'plan-preview') return;
+        if (pendingNativePlanRef.current) return;
         displayModeRef.current = 'clustered-cards';
         displayMode.setContent({
           type: 'clustered-cards',
@@ -561,6 +580,7 @@ export function ConversationView({
         }
         case 'error':
           turnActiveRef.current = false;
+          pendingNativePlanRef.current = false;
           clearPendingTimers();
           pendingTextRef.current = '';
           setAvatarState('ready');
@@ -697,18 +717,31 @@ export function ConversationView({
           }
           break;
         }
-        case 'plan-proposed':
+        case 'plan-proposed': {
           clearPendingTimers();
           pendingTextRef.current = '';
+          pendingNativePlanRef.current = true;
           setShowAuditLog(false);
-          displayModeRef.current = 'plan-preview';
-          displayMode.setContent({
-            type: 'plan-preview',
-            data: normalizePlanData(parsePlanContent(event.planMarkdown)),
-          });
+          const losslessPlan = splitLosslessPlan(event.planMarkdown);
+          if (losslessPlan !== null) {
+            setActiveDocument(null);
+            displayModeRef.current = 'plan-preview';
+            displayMode.setContent({
+              type: 'plan-preview',
+              data: {
+                ...normalizePlanData(parsePlanContent(event.planMarkdown)),
+                ...(losslessPlan.intro !== '' ? { approach: losslessPlan.intro } : {}),
+              },
+            });
+          } else {
+            displayModeRef.current = 'none';
+            displayMode.clear();
+            setActiveDocument(event.planMarkdown);
+          }
           setCaption("Here's my proposed plan — take a look before I begin.");
           setIsCaptionVisible(true);
           break;
+        }
         case 'thinking':
           turnActiveRef.current = true;
           setAvatarState('deep-thinking');
@@ -814,6 +847,7 @@ export function ConversationView({
   function handleStopTalking(): void {
     clearRestartListeningTimer();
     turnActiveRef.current = false;
+    pendingNativePlanRef.current = false;
     pendingQuestionRequestIdRef.current = null;
     activeQuestionSetRef.current = null;
     pendingConfirmRef.current = null;
@@ -836,6 +870,7 @@ export function ConversationView({
       pendingQuestionRequestIdRef.current !== null || pendingConfirmRef.current !== null;
     clearRestartListeningTimer();
     turnActiveRef.current = true;
+    pendingNativePlanRef.current = false;
     pendingQuestionRequestIdRef.current = null;
     pendingConfirmRef.current = null;
     sttRef.current?.stop();
@@ -989,19 +1024,35 @@ export function ConversationView({
   }
 
   function handleTrustDecision(decision: WorkspaceTrustDecision): void {
+    const previousAssessment = trustAssessment;
     const currentWorkspace = workspacePath ?? trustAssessment?.workspacePath ?? '';
-    setTrustAssessment(null);
     if (currentWorkspace === '' || typeof window.electronAPI.setWorkspaceTrust !== 'function') {
+      setTrustAssessment(null);
       return;
     }
-    void window.electronAPI.setWorkspaceTrust(currentWorkspace, decision, sessionId).catch(() => {
-      setCaption("I couldn't save your folder preference right now.");
-      setIsCaptionVisible(true);
-    });
+    void window.electronAPI
+      .setWorkspaceTrust(currentWorkspace, decision, sessionId)
+      .then((updated) => {
+        if (decision === 'trust' && updated.requiresPrompt) {
+          setTrustAssessment(updated);
+          setCaption(
+            "This folder couldn't be trusted because some files couldn't be inspected completely. Choose Ignore to continue safely.",
+          );
+          setIsCaptionVisible(true);
+          return;
+        }
+        setTrustAssessment(null);
+      })
+      .catch(() => {
+        setTrustAssessment(previousAssessment);
+        setCaption("I couldn't save your folder preference right now.");
+        setIsCaptionVisible(true);
+      });
   }
 
   /** Handle confirmation for destructive actions (ConfirmPlan) — resolves the pending SDK permission */
   function handleConfirmApprove(): void {
+    pendingNativePlanRef.current = false;
     pendingConfirmRef.current = null;
     setPendingConfirm(null);
     turnActiveRef.current = true;
@@ -1011,6 +1062,7 @@ export function ConversationView({
     setIsCaptionVisible(false);
   }
   function handleConfirmModify(): void {
+    pendingNativePlanRef.current = false;
     pendingConfirmRef.current = null;
     setPendingConfirm(null);
     window.electronAPI.respondToConfirmation(false);
@@ -1018,6 +1070,7 @@ export function ConversationView({
     setIsCaptionVisible(true);
   }
   function handleConfirmCancel(): void {
+    pendingNativePlanRef.current = false;
     pendingConfirmRef.current = null;
     setPendingConfirm(null);
     window.electronAPI.respondToConfirmation(false);
@@ -1200,6 +1253,24 @@ export function ConversationView({
           </p>
         )}
 
+        {trustAssessFailed && (
+          <div
+            role="status"
+            className="flex items-center gap-2 rounded-lg border border-semantic-warning/40 bg-semantic-warning/10 px-3 py-1.5 text-small text-semantic-warning"
+          >
+            <span>Folder settings could not be checked — folder instructions stay disabled.</span>
+            <button
+              type="button"
+              onClick={() => {
+                setTrustAssessRetrySeq((prev) => prev + 1);
+              }}
+              className="rounded border border-semantic-warning/60 px-2 py-0.5 text-caption font-medium hover:bg-semantic-warning/20"
+            >
+              Retry folder check
+            </button>
+          </div>
+        )}
+
         {liveMode && avatarState !== 'speaking' && avatarState !== 'thinking' && (
           <p className="animate-pulse text-caption text-primary">
             Live mode — speak naturally, click mic to stop
@@ -1247,82 +1318,92 @@ export function ConversationView({
     </div>
   );
 
-  const rightPanel = showAuditLog ? (
-    <div className="h-full w-full overflow-y-auto border-l border-stage-bg bg-surface-muted">
-      <AuditLog
-        entries={auditEntries}
-        onClose={() => {
-          setShowAuditLog(false);
-        }}
-        onRefresh={refreshAuditHistory}
-      />
-    </div>
-  ) : hasOutput ? (
+  const hasContentOutput =
+    activeQuestionSet !== null || displayMode.mode !== 'none' || activeDocument !== null;
+
+  const rightPanel = hasOutput ? (
     <div className="flex h-full w-full flex-col overflow-hidden border-l border-stage-bg bg-surface-muted">
-      {/* FR57-59 — Question Card Stack or Menu Panel */}
-      {activeQuestionSet !== null && (
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          {activeQuestionSet.kind === 'menu' ? (
-            <ActionPanel
-              title={`${avatarName}'s Menu`}
-              aria-label="Agent menu options"
-              cards={activeQuestionSet.questions.map((q): ActionCardData => {
-                // Extract description after em-dash to avoid repeating title
-                const dashIdx = q.body.indexOf('—');
-                const desc = dashIdx !== -1 ? q.body.slice(dashIdx + 1).trim() : '';
-                return {
-                  label: String(q.index),
-                  title: q.title,
-                  description: desc,
-                };
-              })}
-              onSelect={(label) => {
-                const idx = Number(label) - 1;
-                const item = activeQuestionSet.questions[idx];
-                if (item !== undefined) {
-                  handleMenuSelect(item.title);
-                }
-              }}
-            />
-          ) : (
-            <QuestionCardStack
-              key={activeQuestionSet.questions.map((q) => q.title).join('|')}
-              questionSet={activeQuestionSet}
-              avatarName={avatarName}
-              onSubmit={handleQuestionSubmit}
-              onDismiss={handleQuestionDismiss}
-              spokenAnswer={spokenQuestionAnswer}
-              onActiveQuestionChange={(question) => {
-                speakActiveQuestion(question.body);
-              }}
-            />
-          )}
-        </div>
-      )}
-
-      {/* OutputPanel for display modes (documents, task progress, plan preview, activity feed) */}
-      {displayMode.mode !== 'none' && (
-        <div className="min-h-0 flex-1 overflow-y-auto border-t border-stage-bg first:border-t-0">
-          <OutputPanel
-            mode={displayMode.mode}
-            data={displayMode.data}
+      {showAuditLog && (
+        <div className="h-full w-full overflow-y-auto">
+          <AuditLog
+            entries={auditEntries}
             onClose={() => {
-              displayModeRef.current = 'none';
-              displayMode.clear();
+              setShowAuditLog(false);
             }}
+            onRefresh={refreshAuditHistory}
           />
         </div>
       )}
+      {hasContentOutput && (
+        <div className={showAuditLog ? 'hidden' : 'flex h-full w-full flex-col overflow-hidden'}>
+          {/* FR57-59 — Question Card Stack or Menu Panel */}
+          {activeQuestionSet !== null && (
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              {activeQuestionSet.kind === 'menu' ? (
+                <ActionPanel
+                  title={`${avatarName}'s Menu`}
+                  aria-label="Agent menu options"
+                  cards={activeQuestionSet.questions.map((q): ActionCardData => {
+                    // Extract description after em-dash to avoid repeating title
+                    const dashIdx = q.body.indexOf('—');
+                    const desc = dashIdx !== -1 ? q.body.slice(dashIdx + 1).trim() : '';
+                    return {
+                      label: String(q.index),
+                      title: q.title,
+                      description: desc,
+                    };
+                  })}
+                  onSelect={(label) => {
+                    const idx = Number(label) - 1;
+                    const item = activeQuestionSet.questions[idx];
+                    if (item !== undefined) {
+                      handleMenuSelect(item.title);
+                    }
+                  }}
+                />
+              ) : (
+                <QuestionCardStack
+                  key={activeQuestionSet.questions.map((q) => q.title).join('|')}
+                  questionSet={activeQuestionSet}
+                  avatarName={avatarName}
+                  onSubmit={handleQuestionSubmit}
+                  onDismiss={handleQuestionDismiss}
+                  spokenAnswer={spokenQuestionAnswer}
+                  onActiveQuestionChange={(question) => {
+                    speakActiveQuestion(question.body);
+                  }}
+                />
+              )}
+            </div>
+          )}
 
-      {/* Document panel for long markdown content (legacy — before OutputPanel routing) */}
-      {activeDocument !== null && displayMode.mode === 'none' && (
-        <div className="min-h-0 flex-1 overflow-y-auto border-t border-stage-bg first:border-t-0">
-          <DocumentView
-            markdown={activeDocument}
-            onDismiss={() => {
-              setActiveDocument(null);
-            }}
-          />
+          {/* OutputPanel for display modes (documents, task progress, plan preview, activity feed) */}
+          {displayMode.mode !== 'none' && (
+            <div className="min-h-0 flex-1 overflow-y-auto border-t border-stage-bg first:border-t-0">
+              <OutputPanel
+                mode={displayMode.mode}
+                data={displayMode.data}
+                onClose={() => {
+                  pendingNativePlanRef.current = false;
+                  displayModeRef.current = 'none';
+                  displayMode.clear();
+                }}
+              />
+            </div>
+          )}
+
+          {/* Document panel for long markdown content (legacy — before OutputPanel routing) */}
+          {activeDocument !== null && displayMode.mode === 'none' && (
+            <div className="min-h-0 flex-1 overflow-y-auto border-t border-stage-bg first:border-t-0">
+              <DocumentView
+                markdown={activeDocument}
+                onDismiss={() => {
+                  pendingNativePlanRef.current = false;
+                  setActiveDocument(null);
+                }}
+              />
+            </div>
+          )}
         </div>
       )}
     </div>

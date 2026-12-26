@@ -1462,8 +1462,8 @@ describe('ConversationView', () => {
 
     await waitFor(() => {
       expect(mockSetWorkspaceTrust).toHaveBeenCalledWith('/untrusted/repo', 'trust', 's1');
+      expect(screen.queryByText('This folder has AI instructions')).not.toBeInTheDocument();
     });
-    expect(screen.queryByText('This folder has AI instructions')).not.toBeInTheDocument();
   });
 
   it('routes native questions-requested answers to answerAgentQuestions and dismiss cancels', async () => {
@@ -1812,5 +1812,159 @@ describe('ConversationView', () => {
       mockTtsInstance.onEnd?.();
     });
     expect(mockTtsSpeak).toHaveBeenLastCalledWith('Which environment?', undefined);
+  });
+
+  it('preserves __proto__ answer key when submitting native questions', async () => {
+    const user = userEvent.setup();
+    render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
+
+    simulateAgentEvent({
+      type: 'questions-requested',
+      requestId: 'req-proto',
+      questionSet: {
+        kind: 'questions',
+        preamble: '',
+        questions: [
+          {
+            index: 1,
+            title: 'Proto',
+            body: '__proto__',
+            suggestions: ['safe-value'],
+          },
+        ],
+      },
+    });
+
+    await user.click(screen.getByText('safe-value'));
+    await user.click(screen.getByRole('button', { name: /submit all answers/i }));
+    await user.click(screen.getByRole('button', { name: /send to mary/i }));
+
+    expect(mockAnswerAgentQuestions).toHaveBeenCalledTimes(1);
+    const submitted = mockAnswerAgentQuestions.mock.calls[0]?.[0] as Record<string, string>;
+    expect(Object.hasOwn(submitted, '__proto__')).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(submitted, '__proto__')?.value).toBe('safe-value');
+  });
+
+  it('surfaces workspace assessment failures with retry and keeps dialog open when trust is refused', async () => {
+    const user = userEvent.setup();
+    const unverifiedAssessment = {
+      workspacePath: '/unverified/repo',
+      requiresPrompt: true,
+      decision: 'ignore' as const,
+      settingSources: [] as const,
+      findings: [
+        {
+          filePath: '/unverified/repo/.claude/rules',
+          relativePath: '.claude/rules',
+          kind: 'claude-rules' as const,
+          sha256: 'abc',
+          plainSummary: 'Too many nested folders were found to inspect every file completely.',
+          executesCommands: false,
+        },
+      ],
+    };
+
+    mockAssessWorkspaceTrust
+      .mockRejectedValueOnce(new Error('disk error'))
+      .mockResolvedValueOnce(unverifiedAssessment);
+    mockSetWorkspaceTrust.mockResolvedValueOnce(unverifiedAssessment);
+
+    render(
+      <ConversationView
+        userName="DJ"
+        avatarName="Mary"
+        sessionId="s1"
+        workspacePath="/unverified/repo"
+      />,
+    );
+
+    expect(await screen.findByText(/folder settings could not be checked/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /retry folder check/i }));
+    expect(await screen.findByText('This folder has AI instructions')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /trust and load folder instructions/i }));
+    expect(
+      await screen.findByText(/couldn't be trusted because some files couldn't be inspected/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText('This folder has AI instructions')).toBeInTheDocument();
+  });
+
+  it('preserves full Markdown for lossy native plans and allows later output to replace text-derived plans', () => {
+    vi.useFakeTimers();
+    try {
+      render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
+
+      // Ordinary text-derived plan is NOT protected from later document output
+      simulateAgentEvent({ type: 'text', content: '1. Inspect\n2. Implement\n3. Verify' });
+      act(() => {
+        vi.advanceTimersByTime(600);
+      });
+      expect(screen.getByText('Inspect')).toBeInTheDocument();
+
+      simulateAgentEvent({
+        type: 'text',
+        content: `# Findings\n\n${'Detailed non-plan findings document text. '.repeat(15)}`,
+      });
+      act(() => {
+        vi.advanceTimersByTime(600);
+      });
+      expect(screen.getByText(/Detailed non-plan findings document text/)).toBeInTheDocument();
+
+      // Lossy native plan with heading + prose falls back to full Markdown document view
+      simulateAgentEvent({
+        type: 'plan-proposed',
+        planMarkdown: '# Migration\n\nBack up the database before proceeding.',
+      });
+      expect(screen.getByText(/Back up the database before proceeding/)).toBeInTheDocument();
+      expect(
+        screen.queryByText(/Here's my proposed plan — take a look before I begin/),
+      ).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves in-progress QuestionCardStack answers while Action History is toggled open and closed', async () => {
+    const user = userEvent.setup();
+    mockGetSessionAuditHistory.mockResolvedValueOnce([]);
+    render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s-keep-q" />);
+
+    simulateAgentEvent({
+      type: 'questions-requested',
+      requestId: 'req-preserve',
+      questionSet: {
+        kind: 'questions',
+        preamble: '',
+        questions: [
+          {
+            index: 1,
+            title: 'Framework',
+            body: 'Which framework?',
+            suggestions: ['React', 'Svelte'],
+          },
+          {
+            index: 2,
+            title: 'Testing',
+            body: 'Which test runner?',
+            suggestions: ['Vitest'],
+          },
+        ],
+      },
+    });
+
+    await user.click(screen.getByText('React'));
+    await user.click(screen.getByRole('button', { name: /next question/i }));
+    await user.click(screen.getByRole('button', { name: /action history/i }));
+    expect(await screen.findByText('No actions recorded in this session yet.')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /close action history/i }));
+    await user.click(screen.getByText('Vitest'));
+    await user.click(screen.getByRole('button', { name: /submit all answers/i }));
+    await user.click(screen.getByRole('button', { name: /send to mary/i }));
+
+    expect(mockAnswerAgentQuestions).toHaveBeenCalledWith({
+      'Which framework?': 'React',
+      'Which test runner?': 'Vitest',
+    });
   });
 });

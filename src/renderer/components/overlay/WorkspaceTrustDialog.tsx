@@ -18,18 +18,55 @@ export function WorkspaceTrustDialog({
   const titleId = useId();
   const detailsId = useId();
   const ignoreButtonRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
   const summary = summarizeFindingsForUser(assessment.findings);
   const hasCommandExecution = assessment.findings.some((finding) => finding.executesCommands);
 
   useEffect(() => {
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     ignoreButtonRef.current?.focus();
+    return () => {
+      if (previouslyFocused?.isConnected === true) {
+        previouslyFocused.focus();
+      }
+    };
   }, []);
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent): void {
       if (event.key === 'Escape') {
         onDecision('ignore');
+        return;
+      }
+      if (event.key !== 'Tab' || dialogRef.current === null) {
+        return;
+      }
+      const focusable = Array.from(
+        dialogRef.current.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+      if (focusable.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (first === undefined || last === undefined) {
+        return;
+      }
+      const active = document.activeElement;
+      const isInside = active instanceof Node && dialogRef.current.contains(active);
+      if (event.shiftKey) {
+        if (!isInside || active === first) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!isInside || active === last) {
+        event.preventDefault();
+        first.focus();
       }
     }
     document.addEventListener('keydown', handleKeyDown);
@@ -41,6 +78,7 @@ export function WorkspaceTrustDialog({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
