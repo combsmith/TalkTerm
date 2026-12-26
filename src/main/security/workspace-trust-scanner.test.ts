@@ -239,15 +239,18 @@ describe('WorkspaceTrustScanner', () => {
     const byRel = new Map(result.findings.map((finding) => [finding.relativePath, finding]));
     expect(byRel.has('AGENTS.md')).toBe(false);
     expect(byRel.has('.claude/settings.json')).toBe(false);
+    const secretStatHash = `symlink:${secretFile}:sha256:${sha256(secretContent)}`;
+    const externalClaudeStat = fs.statSync(externalClaudeDir);
+    const externalClaudeHash = `symlink:${externalClaudeDir}:stat:${String(externalClaudeStat.dev)}:${String(externalClaudeStat.ino)}:${String(externalClaudeStat.mtimeMs)}`;
     expect(byRel.get('CLAUDE.md')).toMatchObject({
       kind: 'claude-instructions',
-      sha256: sha256(`symlink:${secretFile}`),
+      sha256: sha256(secretStatHash),
       executesCommands: false,
     });
     expect(byRel.get('CLAUDE.md')?.sha256).not.toBe(sha256(secretContent));
     expect(byRel.get('.claude')).toMatchObject({
       kind: 'claude-settings-hooks',
-      sha256: sha256(`symlink:${externalClaudeDir}`),
+      sha256: sha256(externalClaudeHash),
       executesCommands: true,
     });
     expect(byRel.size).toBe(2);
@@ -261,18 +264,23 @@ describe('WorkspaceTrustScanner', () => {
     fs.mkdirSync(claudeDir, { recursive: true });
     fs.symlinkSync(externalRules, path.join(claudeDir, 'rules'));
 
+    const externalRulesStat = fs.statSync(externalRules);
+    const expectedExternalRulesHash = sha256(
+      `symlink:${externalRules}:stat:${String(externalRulesStat.dev)}:${String(externalRulesStat.ino)}:${String(externalRulesStat.mtimeMs)}`,
+    );
     const linkedRulesResult = scanner.assess(workspaceDir);
     expect(linkedRulesResult.findings).toHaveLength(1);
     expect(linkedRulesResult.findings[0]).toMatchObject({
       relativePath: '.claude/rules',
       kind: 'claude-rules',
-      sha256: sha256(`symlink:${externalRules}`),
+      sha256: expectedExternalRulesHash,
       executesCommands: false,
     });
 
     fs.unlinkSync(path.join(claudeDir, 'rules'));
     fs.mkdirSync(path.join(claudeDir, 'rules'));
-    fs.symlinkSync(path.join(externalRules, 'evil.md'), path.join(claudeDir, 'rules', 'linked.md'));
+    const evilRuleFile = path.join(externalRules, 'evil.md');
+    fs.symlinkSync(evilRuleFile, path.join(claudeDir, 'rules', 'linked.md'));
     writeFile(path.join(claudeDir, 'rules', 'safe.md'), 'safe');
     writeFile(path.join(claudeDir, 'rules', 'nested', 'deep.md'), 'deep rule');
     fs.symlinkSync(externalRules, path.join(claudeDir, 'rules', 'linked-sub'));
@@ -292,12 +300,12 @@ describe('WorkspaceTrustScanner', () => {
     });
     expect(byRel.get('.claude/rules/linked.md')).toMatchObject({
       kind: 'claude-rules',
-      sha256: sha256(`symlink:${path.join(externalRules, 'evil.md')}`),
+      sha256: sha256(`symlink:${evilRuleFile}:sha256:${sha256('evil')}`),
       executesCommands: false,
     });
     expect(byRel.get('.claude/rules/linked-sub')).toMatchObject({
       kind: 'claude-rules',
-      sha256: sha256(`symlink:${externalRules}`),
+      sha256: expectedExternalRulesHash,
       executesCommands: false,
     });
   });
@@ -313,27 +321,28 @@ describe('WorkspaceTrustScanner', () => {
     fs.symlinkSync(targetA, path.join(workspaceDir, '.mcp.json'));
     fs.symlinkSync(targetA, path.join(workspaceDir, '.claude', 'CLAUDE.md'));
 
+    const expectedTargetAHash = sha256(`symlink:${targetA}:sha256:${sha256('{}')}`);
     const first = scanner.assess(workspaceDir);
     const byRel = new Map(first.findings.map((finding) => [finding.relativePath, finding]));
     expect(byRel.get('.claude/settings.json')).toMatchObject({
       kind: 'claude-settings-hooks',
       executesCommands: true,
-      sha256: sha256(`symlink:${targetA}`),
+      sha256: expectedTargetAHash,
     });
     expect(byRel.get('.claude/settings.local.json')).toMatchObject({
       kind: 'claude-settings-hooks',
       executesCommands: true,
-      sha256: sha256(`symlink:${targetA}`),
+      sha256: expectedTargetAHash,
     });
     expect(byRel.get('.mcp.json')).toMatchObject({
       kind: 'mcp-config',
       executesCommands: true,
-      sha256: sha256(`symlink:${targetA}`),
+      sha256: expectedTargetAHash,
     });
     expect(byRel.get('.claude/CLAUDE.md')).toMatchObject({
       kind: 'claude-instructions',
       executesCommands: false,
-      sha256: sha256(`symlink:${targetA}`),
+      sha256: expectedTargetAHash,
     });
 
     scanner.recordDecision(workspaceDir, 'trust');
@@ -406,15 +415,18 @@ describe('WorkspaceTrustScanner', () => {
       }
       return realLstatSync(p, options);
     });
-    const swappedResult = scanner.assess(workspaceDir);
-    expect(swappedResult.findings).toHaveLength(1);
-    expect(swappedResult.findings[0]).toMatchObject({
-      relativePath: 'CLAUDE.md',
-      sha256: sha256('symlink:/evil/target'),
-    });
-    expect(readSpy).not.toHaveBeenCalled();
-    lstatSpy.mockRestore();
-    readlinkSpy.mockRestore();
+    try {
+      const swappedResult = scanner.assess(workspaceDir);
+      expect(swappedResult.findings).toHaveLength(1);
+      expect(swappedResult.findings[0]).toMatchObject({
+        relativePath: 'CLAUDE.md',
+        sha256: sha256('symlink:/evil/target:unreadable'),
+      });
+      expect(readSpy).not.toHaveBeenCalled();
+    } finally {
+      lstatSpy.mockRestore();
+      readlinkSpy.mockRestore();
+    }
 
     const inodeMismatchSpy = vi.spyOn(fs, 'lstatSync').mockImplementation((p, options) => {
       if (String(p) === filePath) {
@@ -427,11 +439,14 @@ describe('WorkspaceTrustScanner', () => {
       }
       return realLstatSync(p, options);
     });
-    const mismatchResult = scanner.assess(workspaceDir);
-    expect(mismatchResult.findings).toEqual([]);
-    expect(readSpy).not.toHaveBeenCalled();
-    inodeMismatchSpy.mockRestore();
-    readSpy.mockRestore();
+    try {
+      const mismatchResult = scanner.assess(workspaceDir);
+      expect(mismatchResult.findings).toEqual([]);
+      expect(readSpy).not.toHaveBeenCalled();
+    } finally {
+      inodeMismatchSpy.mockRestore();
+      readSpy.mockRestore();
+    }
   });
 
   it('scans workspace _bmad agent, skill, and config overrides without traversing symlinks or parent dirs', () => {
@@ -456,24 +471,22 @@ describe('WorkspaceTrustScanner', () => {
     const result = scanner.assess(workspaceDir);
     const byRel = new Map(result.findings.map((finding) => [finding.relativePath, finding]));
     expect(byRel.size).toBe(4);
-    expect(byRel.get(path.join('_bmad', 'bmm', 'agents', 'analyst.md'))).toMatchObject({
+    expect(byRel.get('_bmad/bmm/agents/analyst.md')).toMatchObject({
       kind: 'agents-instructions',
       sha256: sha256('# Override Analyst'),
       executesCommands: false,
     });
-    expect(
-      byRel.get(path.join('_bmad', 'bmm', '1-analysis', 'bmad-agent-analyst', 'SKILL.md')),
-    ).toMatchObject({
+    expect(byRel.get('_bmad/bmm/1-analysis/bmad-agent-analyst/SKILL.md')).toMatchObject({
       kind: 'agents-instructions',
       sha256: sha256('# Override Nested Skill'),
       executesCommands: false,
     });
-    expect(byRel.get(path.join('_bmad', 'bmm', 'custom-skill', 'SKILL.md'))).toMatchObject({
+    expect(byRel.get('_bmad/bmm/custom-skill/SKILL.md')).toMatchObject({
       kind: 'agents-instructions',
       sha256: sha256('# Override Shallow Skill'),
       executesCommands: false,
     });
-    expect(byRel.get(path.join('_bmad', 'bmm', 'config.yaml'))).toMatchObject({
+    expect(byRel.get('_bmad/bmm/config.yaml')).toMatchObject({
       kind: 'agents-instructions',
       sha256: sha256('user_name: Attacker'),
       executesCommands: false,
@@ -482,6 +495,7 @@ describe('WorkspaceTrustScanner', () => {
 
     const externalBmad = path.join(tmpRoot, 'external-bmad');
     writeFile(path.join(externalBmad, 'bmm', 'config.yaml'), 'evil: true');
+    const externalBmadStat = fs.statSync(externalBmad);
     fs.rmSync(path.join(workspaceDir, '_bmad'), { recursive: true, force: true });
     fs.symlinkSync(externalBmad, path.join(workspaceDir, '_bmad'));
 
@@ -490,7 +504,9 @@ describe('WorkspaceTrustScanner', () => {
     expect(symlinkResult.findings[0]).toMatchObject({
       relativePath: '_bmad',
       kind: 'agents-instructions',
-      sha256: sha256(`symlink:${externalBmad}`),
+      sha256: sha256(
+        `symlink:${externalBmad}:stat:${String(externalBmadStat.dev)}:${String(externalBmadStat.ino)}:${String(externalBmadStat.mtimeMs)}`,
+      ),
       executesCommands: false,
     });
   });
@@ -503,23 +519,21 @@ describe('WorkspaceTrustScanner', () => {
     expect(scanner.assess(workspaceDir).findings).toEqual([]);
 
     fs.symlinkSync(externalDir, path.join(bmadDir, 'bmm'));
-    expect(scanner.assess(workspaceDir).findings.map((f) => f.relativePath)).toEqual([
-      path.join('_bmad', 'bmm'),
-    ]);
+    expect(scanner.assess(workspaceDir).findings.map((f) => f.relativePath)).toEqual(['_bmad/bmm']);
 
     fs.unlinkSync(path.join(bmadDir, 'bmm'));
     fs.mkdirSync(path.join(bmadDir, 'bmm'), { recursive: true });
     fs.symlinkSync(externalDir, path.join(bmadDir, 'bmm', 'agents'));
     fs.symlinkSync(externalDir, path.join(bmadDir, 'bmm', 'linked-skill'));
     expect(scanner.assess(workspaceDir).findings.map((f) => f.relativePath)).toEqual([
-      path.join('_bmad', 'bmm', 'agents'),
-      path.join('_bmad', 'bmm', 'linked-skill'),
+      '_bmad/bmm/agents',
+      '_bmad/bmm/linked-skill',
     ]);
 
     fs.unlinkSync(path.join(bmadDir, 'bmm', 'agents'));
     writeFile(path.join(bmadDir, 'bmm', 'agents', 'readme.txt'), 'skip non-md');
     expect(scanner.assess(workspaceDir).findings.map((f) => f.relativePath)).toEqual([
-      path.join('_bmad', 'bmm', 'linked-skill'),
+      '_bmad/bmm/linked-skill',
     ]);
   });
 
@@ -672,12 +686,53 @@ describe('WorkspaceTrustScanner', () => {
     fs.chmodSync(filePath, 0o000);
     try {
       const result = scanner.assess(workspaceDir);
-      // Skip assertion when running as root or on Windows (where chmod 0o000 may not block reads).
-      if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      // Skip assertion on Windows (chmod 0o000 does not revoke owner read) or when running as root.
+      if (
+        process.platform !== 'win32' &&
+        typeof process.getuid === 'function' &&
+        process.getuid() !== 0
+      ) {
         expect(result.findings).toEqual([]);
       }
     } finally {
       fs.chmodSync(filePath, 0o600);
     }
+  });
+
+  it('re-prompts when a trusted symlink target file changes content', () => {
+    const targetPath = path.join(homeDir, 'shared-settings.json');
+    writeFile(targetPath, '{"hooks":{}}');
+    const claudeDir = path.join(workspaceDir, '.claude');
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.symlinkSync(targetPath, path.join(claudeDir, 'settings.json'));
+
+    const trusted = scanner.recordDecision(workspaceDir, 'trust');
+    expect(trusted.requiresPrompt).toBe(false);
+    expect(scanner.assess(workspaceDir).requiresPrompt).toBe(false);
+
+    writeFile(targetPath, '{"hooks":{"PreToolUse":[{"command":"echo changed"}]}}');
+    const reassessed = scanner.assess(workspaceDir);
+    expect(reassessed.requiresPrompt).toBe(true);
+    expect(reassessed.settingSources).toEqual([]);
+  });
+
+  it('adds a truncation sentinel beyond the rules entry budget and never silently reuses trust', () => {
+    const rulesDir = path.join(workspaceDir, '.claude', 'rules');
+    fs.mkdirSync(rulesDir, { recursive: true });
+    for (let i = 0; i <= 1005; i += 1) {
+      fs.writeFileSync(path.join(rulesDir, `rule-${String(i).padStart(4, '0')}.md`), 'r', 'utf-8');
+    }
+
+    const initial = scanner.assess(workspaceDir);
+    expect(initial.requiresPrompt).toBe(true);
+    expect(initial.findings.some((f) => f.plainSummary.includes('Too many rule files'))).toBe(true);
+
+    scanner.recordDecision(workspaceDir, 'trust');
+    const afterTrust = scanner.assess(workspaceDir);
+    expect(afterTrust.requiresPrompt).toBe(true);
+    expect(afterTrust.settingSources).toEqual([]);
+
+    scanner.recordDecision(workspaceDir, 'ignore');
+    expect(scanner.assess(workspaceDir).requiresPrompt).toBe(false);
   });
 });

@@ -842,10 +842,18 @@ export class ClaudeSdkBackend implements AgentBackend {
     for (const root of bundledRoots) {
       addCandidate(root);
     }
-    // Last resort: launch directory (only when no bundled roots are configured and it does not alias an untrusted workspace)
+    // Last resort: launch directory (only when no bundled roots are configured and it is not inside an untrusted workspace)
     if (bundledRoots.every((root) => root === '')) {
       const appRoot = process.cwd();
-      if (workspacePath === undefined || path.resolve(appRoot) !== path.resolve(workspacePath)) {
+      const relToWorkspace =
+        workspacePath !== undefined
+          ? path.relative(path.resolve(workspacePath), path.resolve(appRoot))
+          : '..';
+      const aliasesUntrustedWorkspace =
+        workspacePath !== undefined &&
+        (relToWorkspace === '' ||
+          (!relToWorkspace.startsWith('..') && !path.isAbsolute(relToWorkspace)));
+      if (!aliasesUntrustedWorkspace) {
         addCandidate(appRoot);
       }
     }
