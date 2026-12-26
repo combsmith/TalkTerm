@@ -57,14 +57,30 @@ function isDirectoryNoFollow(dirPath: string): boolean {
   }
 }
 
+// O_NOFOLLOW is undefined on Windows at runtime despite the Node typings.
+const NO_FOLLOW_FLAG: number =
+  (fs.constants as Record<string, number | undefined>)['O_NOFOLLOW'] ?? 0;
+
 function readRegularFile(filePath: string): Buffer | null {
+  let fd: number | null = null;
   try {
-    if (!fs.lstatSync(filePath).isFile()) {
+    // Open without following symlinks, then check and read via the same descriptor
+    // so the file cannot change between the check and the read (TOCTOU).
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | NO_FOLLOW_FLAG);
+    if (!fs.fstatSync(fd).isFile()) {
       return null;
     }
-    return fs.readFileSync(filePath);
+    return fs.readFileSync(fd);
   } catch {
     return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
   }
 }
 
