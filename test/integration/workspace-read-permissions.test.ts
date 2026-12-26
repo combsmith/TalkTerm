@@ -107,7 +107,7 @@ function textTurn(model: string): SseEvent[] {
 
 interface MessagesRequest {
   model: string;
-  messages: Array<{ content: unknown }>;
+  messages: Array<{ role?: string; content: unknown }>;
   tools?: Array<{ name: string }>;
 }
 
@@ -117,6 +117,14 @@ function toolResultText(content: unknown): string | null {
     (b) => b.type === 'tool_result',
   );
   return block === undefined ? null : JSON.stringify(block.content);
+}
+
+function lastToolResultText(messages: MessagesRequest['messages']): string | null {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const result = toolResultText(messages[i]?.content);
+    if (result !== null) return result;
+  }
+  return null;
 }
 
 async function startFakeApi(): Promise<FakeApi> {
@@ -135,7 +143,7 @@ async function startFakeApi(): Promise<FakeApi> {
       }
       api.bodies.push(body);
       const request = JSON.parse(body) as MessagesRequest;
-      const result = toolResultText(request.messages.at(-1)?.content);
+      const result = lastToolResultText(request.messages);
       if (result !== null) api.toolResults.push(result);
       const offersRead = request.tools?.some((tool) => tool.name === 'Read') ?? false;
       const events =
