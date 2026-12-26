@@ -25,10 +25,12 @@ export interface ElectronAPI {
   getKeyState: () => Promise<'none' | 'valid' | 'expired'>;
   setAuthMode: (mode: 'api-key' | 'claude-subscription') => Promise<void>;
   getAuthMode: () => Promise<'api-key' | 'claude-subscription'>;
+  getSetting?: (key: string) => Promise<unknown>;
+  setSetting?: (key: string, value: unknown) => Promise<void>;
 
   // Profile
   getProfile: () => Promise<UserProfile | null>;
-  setProfile: (name: string) => Promise<void>;
+  setProfile: (name: string, role?: string) => Promise<void>;
 
   // Avatar
   getAvatarRoster: () => Promise<readonly AvatarPersona[]>;

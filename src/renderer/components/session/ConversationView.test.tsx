@@ -1510,4 +1510,48 @@ describe('ConversationView', () => {
     expect(screen.getByText('Approve')).toBeInTheDocument();
     expect(screen.getByText('Draft spec')).toBeInTheDocument();
   });
+
+  it('displays initialArtifact in OutputPanel, supports Replay tutorial, and toggles Onboarding metrics', async () => {
+    const user = userEvent.setup();
+    const onReplayTutorial = vi.fn();
+    render(
+      <ConversationView
+        userName="DJ"
+        avatarName="Mary"
+        sessionId="s1"
+        initialArtifact={{
+          title: 'First Starter Plan',
+          items: ['Ship tests', 'Check lint', 'Review PR'],
+          createdAt: '2026-12-26T00:00:00.000Z',
+        }}
+        onReplayTutorial={onReplayTutorial}
+        telemetryEvents={[
+          {
+            eventName: 'tutorial_started',
+            userId: 'DJ',
+            timestamp: '2026-12-26T00:00:00.000Z',
+            firstLaunchAt: '2026-12-26T00:00:00.000Z',
+            cohort: 'guided-onboarding',
+          },
+        ]}
+      />,
+    );
+
+    // Real OutputPanel renders clustered-cards mode with the 3-item artifact
+    expect(await screen.findByText('Ideas')).toBeInTheDocument();
+    await user.click(await screen.findByRole('button', { name: /First Starter Plan/i }));
+    expect(screen.getByText('Ship tests')).toBeInTheDocument();
+    expect(screen.getByText('Check lint')).toBeInTheDocument();
+    expect(screen.getByText('Review PR')).toBeInTheDocument();
+
+    // Replay tutorial button works
+    await user.click(screen.getByRole('button', { name: /replay tutorial/i }));
+    expect(onReplayTutorial).toHaveBeenCalledOnce();
+
+    // Onboarding metrics dialog opens and closes cleanly
+    await user.click(screen.getByRole('button', { name: /onboarding metrics/i }));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /^close$/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
 });

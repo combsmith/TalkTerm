@@ -15,6 +15,8 @@ import {
   parsePlanContent,
   splitLosslessPlan,
 } from '../../../shared/types/domain/render-markdown';
+import type { TutorialArtifact } from '../../../shared/types/domain/tutorial-steps';
+import type { TutorialTelemetryEvent } from '../../../shared/types/domain/tutorial-telemetry';
 import type {
   WorkspaceTrustAssessment,
   WorkspaceTrustDecision,
@@ -47,6 +49,7 @@ import { ConfirmPlan } from '../overlay/ConfirmPlan';
 import { ErrorRecovery } from '../overlay/ErrorRecovery';
 import { WorkspaceTrustDialog } from '../overlay/WorkspaceTrustDialog';
 import { AuditLog } from './AuditLog';
+import { OnboardingFunnelReport } from './OnboardingFunnelReport';
 import { QuestionCardStack } from './QuestionCardStack';
 import { SuggestionChips } from './SuggestionChips';
 
@@ -96,6 +99,9 @@ interface ConversationViewProps {
   ttsVoiceName?: string;
   greeting?: string;
   workspacePath?: string;
+  initialArtifact?: TutorialArtifact | null;
+  onReplayTutorial?: () => void;
+  telemetryEvents?: readonly TutorialTelemetryEvent[];
   onSetupKey?: () => void;
 }
 
@@ -108,6 +114,9 @@ export function ConversationView({
   ttsVoiceName = DEFAULT_PERSONA.ttsVoiceName,
   greeting,
   workspacePath,
+  initialArtifact,
+  onReplayTutorial,
+  telemetryEvents,
   onSetupKey,
 }: ConversationViewProps): ReactElement {
   const [avatarState, setAvatarState] = useState<AvatarAnimationState>('ready');
@@ -137,8 +146,10 @@ export function ConversationView({
   const lastMessageRef = useRef<string | null>(null);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [showAuditLog, setShowAuditLog] = useState(false);
+  const [showOnboardingMetrics, setShowOnboardingMetrics] = useState(false);
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
   const [trustAssessment, setTrustAssessment] = useState<WorkspaceTrustAssessment | null>(null);
+  const shownArtifactKeyRef = useRef<string | null>(null);
   const displayMode = useDisplayMode();
   const {
     mode: layoutMode,
@@ -193,6 +204,30 @@ export function ConversationView({
   useEffect(() => {
     liveModeRef.current = liveMode;
   }, [liveMode]);
+
+  // Display persisted tutorial starter artifact inside OutputPanel
+  useEffect(() => {
+    if (initialArtifact == null) {
+      return;
+    }
+    const artifactKey = `${initialArtifact.title}:${initialArtifact.createdAt}`;
+    if (shownArtifactKeyRef.current === artifactKey) {
+      return;
+    }
+    shownArtifactKeyRef.current = artifactKey;
+    displayModeRef.current = 'clustered-cards';
+    displayMode.setContent({
+      type: 'clustered-cards',
+      data: {
+        clusters: [
+          {
+            category: initialArtifact.title,
+            ideas: initialArtifact.items.map((title) => ({ title })),
+          },
+        ],
+      },
+    });
+  }, [initialArtifact, displayMode.setContent]); // eslint-disable-line react-hooks/exhaustive-deps -- setContent is stable (useCallback)
 
   // Initialize STT and TTS instances
   useEffect(() => {
@@ -1073,6 +1108,33 @@ export function ConversationView({
   const centerStage = (
     <div className="flex flex-1 flex-col items-center justify-between">
       <div className="flex w-full items-center justify-end gap-2 px-4 pt-3">
+        {onReplayTutorial !== undefined && (
+          <button
+            type="button"
+            onClick={onReplayTutorial}
+            aria-label="Replay tutorial"
+            className="min-h-8 min-w-8 rounded-lg border border-text-muted-on-dark/40 bg-surface-muted px-3 py-1.5 text-caption font-medium text-text-on-dark transition-colors hover:border-primary"
+          >
+            Replay tutorial
+          </button>
+        )}
+        {telemetryEvents !== undefined && (
+          <button
+            type="button"
+            onClick={() => {
+              setShowOnboardingMetrics((prev) => !prev);
+            }}
+            aria-label="Onboarding metrics"
+            aria-pressed={showOnboardingMetrics}
+            className={`min-h-8 min-w-8 rounded-lg border px-3 py-1.5 text-caption font-medium transition-colors ${
+              showOnboardingMetrics
+                ? 'border-primary bg-primary text-white'
+                : 'border-text-muted-on-dark/40 bg-surface-muted text-text-on-dark hover:border-primary'
+            }`}
+          >
+            Onboarding metrics
+          </button>
+        )}
         <button
           type="button"
           onClick={handleToggleAuditLog}
@@ -1274,6 +1336,14 @@ export function ConversationView({
       </FileDropZone>
       {trustAssessment !== null && (
         <WorkspaceTrustDialog assessment={trustAssessment} onDecision={handleTrustDecision} />
+      )}
+      {showOnboardingMetrics && telemetryEvents !== undefined && (
+        <OnboardingFunnelReport
+          events={telemetryEvents}
+          onClose={() => {
+            setShowOnboardingMetrics(false);
+          }}
+        />
       )}
     </>
   );

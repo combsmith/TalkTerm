@@ -1,12 +1,15 @@
-import { useEffect, useRef, useState, type ReactElement, type SyntheticEvent } from 'react';
+import { useEffect, useId, useRef, useState, type ReactElement, type SyntheticEvent } from 'react';
+import { ROLE_SELECT_OPTIONS } from '../../../shared/types/domain/tutorial-variants';
 
 interface ProfileSetupProps {
-  onComplete: (name: string) => void;
+  onComplete: (name: string, role?: string) => void;
 }
 
 export function ProfileSetup({ onComplete }: ProfileSetupProps): ReactElement {
   const [name, setName] = useState('');
+  const [role, setRole] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
+  const roleSelectId = useId();
 
   // Auto-focus input on mount
   useEffect(() => {
@@ -16,7 +19,11 @@ export function ProfileSetup({ onComplete }: ProfileSetupProps): ReactElement {
   function handleSubmit(e: SyntheticEvent): void {
     e.preventDefault();
     if (name.trim() !== '') {
-      onComplete(name);
+      if (role !== '') {
+        onComplete(name, role);
+      } else {
+        onComplete(name);
+      }
     }
   }
 
@@ -37,6 +44,27 @@ export function ProfileSetup({ onComplete }: ProfileSetupProps): ReactElement {
           placeholder="Your name"
           className="w-full rounded-lg border border-text-muted-on-dark bg-stage-bg px-4 py-3 text-body text-text-on-dark outline-none focus:border-primary"
         />
+        <div className="flex flex-col gap-2">
+          <label htmlFor={roleSelectId} className="text-caption text-text-muted-on-dark">
+            Your role (optional)
+          </label>
+          <select
+            id={roleSelectId}
+            aria-label="Your role (optional)"
+            value={role}
+            onChange={(e) => {
+              setRole(e.target.value);
+            }}
+            className="w-full rounded-lg border border-text-muted-on-dark bg-stage-bg px-4 py-3 text-body text-text-on-dark outline-none focus:border-primary"
+          >
+            <option value="">Skip for now</option>
+            {ROLE_SELECT_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </div>
         <button
           type="submit"
           disabled={name.trim() === ''}
