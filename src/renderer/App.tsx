@@ -15,6 +15,7 @@ import {
   emitTutorialEventNonBlocking,
   type OnboardingCohort,
   type TutorialTelemetryEvent,
+  type TutorialTelemetryEventName,
 } from '../shared/types/domain/tutorial-telemetry';
 import { extractUserRole } from '../shared/types/domain/tutorial-variants';
 import { ConversationView } from './components/session/ConversationView';
@@ -32,6 +33,30 @@ type AppPhase = 'admin-check' | 'setup' | 'tutorial' | 'greeting' | 'conversatio
 const TUTORIAL_ARTIFACT_KEY = 'tutorialArtifact';
 const TUTORIAL_TELEMETRY_KEY = 'tutorialTelemetryEvents';
 const FIRST_LAUNCH_AT_KEY = 'firstLaunchAt';
+const MAX_TELEMETRY_EVENTS = 500;
+
+const TELEMETRY_EVENT_NAME_MAP: Readonly<Record<TutorialTelemetryEventName, true>> = {
+  tutorial_started: true,
+  step_completed: true,
+  tutorial_skipped: true,
+  tutorial_completed: true,
+  first_artifact_created: true,
+  first_real_workflow_started: true,
+};
+
+const VALID_TELEMETRY_EVENT_NAMES = new Set<string>(Object.keys(TELEMETRY_EVENT_NAME_MAP));
+
+function isTutorialTelemetryEventName(value: unknown): value is TutorialTelemetryEventName {
+  return typeof value === 'string' && VALID_TELEMETRY_EVENT_NAMES.has(value);
+}
+
+function isOnboardingCohort(value: unknown): value is OnboardingCohort {
+  return value === 'pre-onboarding-baseline' || value === 'guided-onboarding';
+}
+
+function isValidStepIndex(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
 
 interface AdminCheckResult {
   isAdmin: boolean;
@@ -97,21 +122,22 @@ function parseTelemetryEvents(raw: unknown): TutorialTelemetryEvent[] {
       stepIndex?: unknown;
     };
     if (
-      typeof candidate.eventName !== 'string' ||
+      !isTutorialTelemetryEventName(candidate.eventName) ||
       typeof candidate.userId !== 'string' ||
       typeof candidate.timestamp !== 'string' ||
       typeof candidate.firstLaunchAt !== 'string' ||
-      (candidate.cohort !== 'pre-onboarding-baseline' && candidate.cohort !== 'guided-onboarding')
+      !isOnboardingCohort(candidate.cohort) ||
+      (candidate.stepIndex !== undefined && !isValidStepIndex(candidate.stepIndex))
     ) {
       continue;
     }
     parsed.push({
-      eventName: candidate.eventName as TutorialTelemetryEvent['eventName'],
+      eventName: candidate.eventName,
       userId: candidate.userId,
       timestamp: candidate.timestamp,
       firstLaunchAt: candidate.firstLaunchAt,
       cohort: candidate.cohort,
-      ...(typeof candidate.stepIndex === 'number' ? { stepIndex: candidate.stepIndex } : {}),
+      ...(candidate.stepIndex !== undefined ? { stepIndex: candidate.stepIndex } : {}),
     });
   }
   return parsed;
@@ -139,31 +165,51 @@ export function App(): ReactElement | null {
   const [tutorialReturnPhase, setTutorialReturnPhase] = useState<'greeting' | 'conversation'>(
     'greeting',
   );
+  const [isTutorialReplay, setIsTutorialReplay] = useState(false);
   const [tutorialArtifact, setTutorialArtifact] = useState<TutorialArtifact | null>(null);
   const [telemetryEvents, setTelemetryEvents] = useState<TutorialTelemetryEvent[]>([]);
   const [firstLaunchAt, setFirstLaunchAt] = useState<string>(() => new Date().toISOString());
 
+  const phaseRef = useRef(phase);
+  phaseRef.current = phase;
+  const sessionRequestIdRef = useRef(0);
+  const isTutorialReplayRef = useRef(false);
   const tutorialPersistenceRef = useRef(tutorialPersistence);
   tutorialPersistenceRef.current = tutorialPersistence;
   const telemetryEventsRef = useRef(telemetryEvents);
+  const emittedFirstRealWorkflowUsersRef = useRef(new Set<string>());
   const firstLaunchAtRef = useRef(firstLaunchAt);
   firstLaunchAtRef.current = firstLaunchAt;
 
+  const updatePhase = useCallback((next: AppPhase): void => {
+    phaseRef.current = next;
+    setPhase(next);
+  }, []);
+
   const recordTelemetryEvent = useCallback((event: TutorialTelemetryEvent): void => {
-    const next = [...telemetryEventsRef.current, event];
+    const next = [...telemetryEventsRef.current, event].slice(-MAX_TELEMETRY_EVENTS);
     telemetryEventsRef.current = next;
     setTelemetryEvents(next);
     writeSetting(TUTORIAL_TELEMETRY_KEY, next);
   }, []);
 
   const emitFirstRealWorkflowStarted = useCallback((): void => {
-    const cohort: OnboardingCohort =
-      !isFirstLaunchProfileAbsent && !tutorialPersistenceRef.current.tutorialSeen
-        ? 'pre-onboarding-baseline'
-        : 'guided-onboarding';
+    const resolvedUserId = userName.trim() !== '' ? userName.trim() : 'anonymous';
+    if (
+      emittedFirstRealWorkflowUsersRef.current.has(resolvedUserId) ||
+      telemetryEventsRef.current.some(
+        (evt) => evt.eventName === 'first_real_workflow_started' && evt.userId === resolvedUserId,
+      )
+    ) {
+      return;
+    }
+    emittedFirstRealWorkflowUsersRef.current.add(resolvedUserId);
+    const cohort: OnboardingCohort = tutorialPersistenceRef.current.tutorialSeen
+      ? 'guided-onboarding'
+      : 'pre-onboarding-baseline';
     const event: TutorialTelemetryEvent = {
       eventName: 'first_real_workflow_started',
-      userId: userName.trim() !== '' ? userName.trim() : 'anonymous',
+      userId: resolvedUserId,
       timestamp: new Date().toISOString(),
       firstLaunchAt: firstLaunchAtRef.current,
       cohort,
@@ -171,7 +217,7 @@ export function App(): ReactElement | null {
     emitTutorialEventNonBlocking(event, (evt) => {
       recordTelemetryEvent(evt);
     });
-  }, [isFirstLaunchProfileAbsent, recordTelemetryEvent, userName]);
+  }, [recordTelemetryEvent, userName]);
 
   const persistTutorialSeen = useCallback((): void => {
     const next = markTutorialSeen(tutorialPersistenceRef.current);
@@ -180,13 +226,19 @@ export function App(): ReactElement | null {
     writeSetting(TUTORIAL_CONFIG_KEYS.SEEN, next.tutorialSeen);
   }, []);
 
-  const handleReplayTutorial = useCallback((fromPhase: 'greeting' | 'conversation'): void => {
-    const replay = startTutorialReplay(tutorialPersistenceRef.current);
-    tutorialPersistenceRef.current = replay.state;
-    setTutorialPersistence(replay.state);
-    setTutorialReturnPhase(fromPhase);
-    setPhase(replay.sessionKind);
-  }, []);
+  const handleReplayTutorial = useCallback(
+    (fromPhase: 'greeting' | 'conversation'): void => {
+      sessionRequestIdRef.current += 1;
+      const replay = startTutorialReplay(tutorialPersistenceRef.current);
+      tutorialPersistenceRef.current = replay.state;
+      setTutorialPersistence(replay.state);
+      isTutorialReplayRef.current = true;
+      setIsTutorialReplay(true);
+      setTutorialReturnPhase(fromPhase);
+      updatePhase(replay.sessionKind);
+    },
+    [updatePhase],
+  );
 
   // Listen for admin check result from main process
   useEffect(() => {
@@ -199,13 +251,20 @@ export function App(): ReactElement | null {
   }, []);
 
   async function startNewSession(): Promise<void> {
+    const requestId = ++sessionRequestIdRef.current;
     setSessionError(null);
     try {
       const id = await window.electronAPI.startSession(workspacePath);
+      if (requestId !== sessionRequestIdRef.current || phaseRef.current !== 'greeting') {
+        return;
+      }
       setSessionId(id);
       emitFirstRealWorkflowStarted();
-      setPhase('conversation');
+      updatePhase('conversation');
     } catch (err: unknown) {
+      if (requestId !== sessionRequestIdRef.current || phaseRef.current !== 'greeting') {
+        return;
+      }
       const message = err instanceof Error ? err.message : 'Failed to start session';
       setSessionError(message);
     }
@@ -214,7 +273,7 @@ export function App(): ReactElement | null {
   // Handle admin check completion and assess launch state for returning users
   useEffect(() => {
     if (phase === 'admin-check' && adminResult?.isAdmin === true) {
-      setPhase('setup');
+      updatePhase('setup');
       const getWorkspacePromise =
         typeof window.electronAPI.getWorkspace === 'function'
           ? window.electronAPI.getWorkspace()
@@ -276,8 +335,14 @@ export function App(): ReactElement | null {
               setTutorialArtifact(savedArtifact);
             }
             const savedEvents = parseTelemetryEvents(rawTelemetry);
-            telemetryEventsRef.current = savedEvents;
-            setTelemetryEvents(savedEvents);
+            for (const evt of savedEvents) {
+              if (evt.eventName === 'first_real_workflow_started') {
+                emittedFirstRealWorkflowUsersRef.current.add(evt.userId);
+              }
+            }
+            const cappedSavedEvents = savedEvents.slice(-MAX_TELEMETRY_EVENTS);
+            telemetryEventsRef.current = cappedSavedEvents;
+            setTelemetryEvents(cappedSavedEvents);
             if (typeof rawFirstLaunch === 'string' && rawFirstLaunch !== '') {
               firstLaunchAtRef.current = rawFirstLaunch;
               setFirstLaunchAt(rawFirstLaunch);
@@ -293,7 +358,7 @@ export function App(): ReactElement | null {
           // Default to needs-key if launch state assessment fails
         });
     }
-  }, [phase, adminResult?.isAdmin, goToStep]);
+  }, [phase, adminResult?.isAdmin, goToStep, updatePhase]);
 
   // Handle setup step completion
   useEffect(() => {
@@ -304,13 +369,15 @@ export function App(): ReactElement | null {
         autoLaunchEnabled: tutorialPersistenceRef.current.autoLaunchEnabled,
       });
       if (gate.shouldAutoLaunch) {
+        isTutorialReplayRef.current = false;
+        setIsTutorialReplay(false);
         setTutorialReturnPhase('greeting');
-        setPhase('tutorial');
+        updatePhase('tutorial');
       } else {
-        setPhase('greeting');
+        updatePhase('greeting');
       }
     }
-  }, [phase, currentStep, isFirstLaunchProfileAbsent]);
+  }, [phase, currentStep, isFirstLaunchProfileAbsent, updatePhase]);
 
   // Fetch incomplete sessions when entering greeting phase (including default workspace when skipped)
   useEffect(() => {
@@ -378,7 +445,7 @@ export function App(): ReactElement | null {
       const finishKeyStep = (): void => {
         if (recoveringKey || sessionId !== null) {
           setRecoveringKey(false);
-          setPhase('conversation');
+          updatePhase('conversation');
           return;
         }
         completeCurrentStep();
@@ -494,6 +561,7 @@ export function App(): ReactElement | null {
   if (phase === 'tutorial') {
     return (
       <TutorialSessionView
+        key={userRole ?? 'default'}
         userName={resolvedUserName}
         userRole={userRole}
         avatarName={persona.name}
@@ -503,16 +571,24 @@ export function App(): ReactElement | null {
         cohort="guided-onboarding"
         firstLaunchAt={firstLaunchAt}
         onComplete={(artifact) => {
-          persistTutorialSeen();
+          if (!isTutorialReplayRef.current) {
+            persistTutorialSeen();
+          }
+          isTutorialReplayRef.current = false;
+          setIsTutorialReplay(false);
           setTutorialArtifact(artifact);
           writeSetting(TUTORIAL_ARTIFACT_KEY, artifact);
-          setPhase(tutorialReturnPhase);
+          updatePhase(tutorialReturnPhase);
         }}
         onSkip={() => {
-          persistTutorialSeen();
-          setPhase(tutorialReturnPhase);
+          if (!isTutorialReplayRef.current) {
+            persistTutorialSeen();
+          }
+          isTutorialReplayRef.current = false;
+          setIsTutorialReplay(false);
+          updatePhase(tutorialReturnPhase);
         }}
-        onEmitTelemetry={recordTelemetryEvent}
+        {...(!isTutorialReplay ? { onEmitTelemetry: recordTelemetryEvent } : {})}
       />
     );
   }
@@ -543,12 +619,16 @@ export function App(): ReactElement | null {
         userName={resolvedUserName}
         incompleteSessions={incompleteSessions}
         onResume={(sessionIdToResume: string) => {
+          const requestId = ++sessionRequestIdRef.current;
           void window.electronAPI
             .resumeSession(sessionIdToResume)
             .then(() => {
+              if (requestId !== sessionRequestIdRef.current || phaseRef.current !== 'greeting') {
+                return;
+              }
               setSessionId(sessionIdToResume);
               emitFirstRealWorkflowStarted();
-              setPhase('conversation');
+              updatePhase('conversation');
             })
             .catch(() => {
               // Resume failed — fall through to start new session
@@ -583,7 +663,7 @@ export function App(): ReactElement | null {
       onSetupKey={() => {
         setRecoveringKey(true);
         goToStep('needs-key');
-        setPhase('setup');
+        updatePhase('setup');
       }}
     />
   );

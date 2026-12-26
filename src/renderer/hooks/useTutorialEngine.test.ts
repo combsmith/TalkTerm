@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
 import { act, renderHook } from '@testing-library/react';
-import { StrictMode, createElement, type ReactNode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import type {
   TutorialExpectedInteraction,
@@ -65,7 +64,7 @@ describe('useTutorialEngine', () => {
     expect(onSpeakPrompt).not.toHaveBeenCalled();
   });
 
-  it('auto-starts when autoStart is true, fires onStarted and speaks first prompt once', () => {
+  it('auto-starts when autoStart is true, fires onStarted once, and replays first prompt on StrictMode remount', () => {
     const onStarted = vi.fn();
     const firstSpeak = vi.fn();
     const secondSpeak = vi.fn();
@@ -86,8 +85,7 @@ describe('useTutorialEngine', () => {
         }),
       {
         initialProps: { onSpeak: firstSpeak, steps: makeSteps() },
-        wrapper: ({ children }: { children: ReactNode }) =>
-          createElement(StrictMode, null, children),
+        reactStrictMode: true,
       },
     );
 
@@ -102,12 +100,13 @@ describe('useTutorialEngine', () => {
     expect(result.current.effectiveInteraction).toBe('voice');
     expect(result.current.requiresGeneration).toBe(false);
     expect(onStarted).toHaveBeenCalledTimes(1);
-    expect(firstSpeak).toHaveBeenCalledTimes(1);
-    expect(firstSpeak).toHaveBeenCalledWith('Say hello to begin.');
+    expect(firstSpeak).toHaveBeenCalledTimes(2);
+    expect(firstSpeak).toHaveBeenNthCalledWith(1, 'Say hello to begin.');
+    expect(firstSpeak).toHaveBeenNthCalledWith(2, 'Say hello to begin.');
 
     rerender({ onSpeak: secondSpeak, steps: makeSteps() });
     expect(onStarted).toHaveBeenCalledTimes(1);
-    expect(firstSpeak).toHaveBeenCalledTimes(1);
+    expect(firstSpeak).toHaveBeenCalledTimes(2);
     expect(secondSpeak).not.toHaveBeenCalled();
 
     // Action references remain stable across rerenders.
@@ -367,5 +366,110 @@ describe('useTutorialEngine', () => {
       skippedHook.result.current.skip();
     });
     expect(skippedHook.result.current.state.status).toBe('skipped');
+  });
+
+  it('syncs updated options.steps cleanly while preserving progress and speaking the new active prompt', () => {
+    const onSpeakPrompt = vi.fn();
+    const { result, rerender } = renderHook(
+      ({ steps }: { steps: readonly TutorialStepDefinition[] }) =>
+        useTutorialEngine({
+          steps,
+          autoStart: true,
+          onSpeakPrompt,
+        }),
+      { initialProps: { steps: makeSteps() } },
+    );
+
+    act(() => {
+      result.current.submitInteraction({ mode: 'voice', value: 'hello' });
+    });
+    expect(result.current.state.currentStepIndex).toBe(1);
+    expect(result.current.state.completedStepIndices).toEqual([0]);
+    expect(onSpeakPrompt).toHaveBeenLastCalledWith('Pick option A or B.');
+
+    // Same step count with updated prompt and title preserves progress and replays updated prompt.
+    const updatedSteps = makeSteps().map((step) =>
+      step.index === 1
+        ? {
+            ...step,
+            title: 'Updated Choose',
+            avatarPrompt: 'Pick updated option A or B.',
+            actionCards: [
+              { label: 'A', title: 'Updated Option A', description: 'First choice' },
+              { label: 'B', title: 'Option B', description: 'Second choice' },
+            ],
+          }
+        : step,
+    );
+    rerender({ steps: updatedSteps });
+
+    expect(result.current.state.currentStepIndex).toBe(1);
+    expect(result.current.state.completedStepIndices).toEqual([0]);
+    expect(result.current.currentStep?.title).toBe('Updated Choose');
+    expect(result.current.currentStep?.avatarPrompt).toBe('Pick updated option A or B.');
+    expect(result.current.currentStep?.actionCards?.[0]?.title).toBe('Updated Option A');
+    expect(onSpeakPrompt).toHaveBeenLastCalledWith('Pick updated option A or B.');
+
+    // Action card list removal also registers as a step change.
+    const stepsWithoutCards = updatedSteps.map((step) =>
+      step.index === 1
+        ? {
+            id: step.id,
+            index: step.index,
+            title: step.title,
+            avatarPrompt: step.avatarPrompt,
+            expectedInteraction: step.expectedInteraction,
+            requiresGeneration: step.requiresGeneration,
+            isSatisfied: step.isSatisfied,
+          }
+        : step,
+    );
+    rerender({ steps: stepsWithoutCards });
+    expect(result.current.currentStep?.actionCards).toBeUndefined();
+
+    // Shrinking steps clamps currentStepIndex safely and filters out-of-range completed indices.
+    const singleUpdatedStep: readonly TutorialStepDefinition[] = [
+      {
+        id: 'only-step',
+        index: 0,
+        title: 'Only',
+        avatarPrompt: 'Only remaining step.',
+        expectedInteraction: 'text',
+        requiresGeneration: false,
+        isSatisfied: (event): boolean => event.value.trim().length > 0,
+      },
+    ];
+    rerender({ steps: singleUpdatedStep });
+
+    expect(result.current.state.currentStepIndex).toBe(0);
+    expect(result.current.state.completedStepIndices).toEqual([0]);
+    expect(result.current.currentStep?.id).toBe('only-step');
+    expect(onSpeakPrompt).toHaveBeenLastCalledWith('Only remaining step.');
+
+    // Clearing steps completes cleanly with no current step.
+    rerender({ steps: [] });
+    expect(result.current.state.status).toBe('completed');
+    expect(result.current.currentStep).toBeNull();
+    expect(result.current.state.completedStepIndices).toEqual([]);
+  });
+
+  it('keeps idle status at step 0 when options.steps changes before starting', () => {
+    const initialSteps = makeSteps();
+    const { result, rerender } = renderHook(
+      ({ steps }: { steps: readonly TutorialStepDefinition[] }) =>
+        useTutorialEngine({
+          steps,
+        }),
+      { initialProps: { steps: initialSteps } },
+    );
+
+    const replacementSteps = makeSteps().map((step) =>
+      step.index === 0 ? { ...step, avatarPrompt: 'New welcome prompt.' } : step,
+    );
+    rerender({ steps: replacementSteps });
+
+    expect(result.current.state.status).toBe('idle');
+    expect(result.current.state.currentStepIndex).toBe(0);
+    expect(result.current.state.steps[0]?.avatarPrompt).toBe('New welcome prompt.');
   });
 });

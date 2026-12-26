@@ -208,14 +208,360 @@ describe('SettingsIPCHandler', () => {
     );
   });
 
-  it('gets and sets generic settings', () => {
+  it('allows setting and getting allowlisted tutorial settings and reading workspacePath', () => {
     const store = new InMemoryConfigStore();
+    store.set('workspacePath', '/tmp/ws');
+    const handler = new SettingsIPCHandler(createMockKeyManager(), store);
+    handler.register(ipcMain);
+    const getSetting = handlers.get(IPC_CHANNELS.SETTINGS_GET);
+    const setSetting = handlers.get(IPC_CHANNELS.SETTINGS_SET);
+
+    expect(getSetting?.({}, 'workspacePath')).toBe('/tmp/ws');
+
+    setSetting?.({}, 'tutorialSeen', true);
+    expect(getSetting?.({}, 'tutorialSeen')).toBe(true);
+
+    setSetting?.({}, 'tutorialAutoLaunchEnabled', false);
+    expect(getSetting?.({}, 'tutorialAutoLaunchEnabled')).toBe(false);
+
+    setSetting?.({}, 'firstLaunchAt', '2026-12-20T00:00:00.000Z');
+    expect(getSetting?.({}, 'firstLaunchAt')).toBe('2026-12-20T00:00:00.000Z');
+    setSetting?.({}, 'firstLaunchAt', '2026-12-20T00:00:00Z');
+    expect(getSetting?.({}, 'firstLaunchAt')).toBe('2026-12-20T00:00:00Z');
+    setSetting?.({}, 'firstLaunchAt', '2026-12-20');
+    expect(getSetting?.({}, 'firstLaunchAt')).toBe('2026-12-20');
+
+    const artifact = {
+      title: 'Stakeholder Briefing Checklist',
+      items: ['One', 'Two', 'Three'],
+      createdAt: '2026-12-20T00:01:00.000Z',
+    };
+    setSetting?.({}, 'tutorialArtifact', artifact);
+    expect(getSetting?.({}, 'tutorialArtifact')).toEqual(artifact);
+
+    const nullProtoArtifact = Object.create(null) as Record<string, unknown>;
+    nullProtoArtifact['title'] = 'Null Proto Plan';
+    nullProtoArtifact['items'] = ['A', 'B', 'C'];
+    nullProtoArtifact['createdAt'] = '2026-12-20T00:02:00.000Z';
+    setSetting?.({}, 'tutorialArtifact', nullProtoArtifact);
+    expect(getSetting?.({}, 'tutorialArtifact')).toEqual({
+      title: 'Null Proto Plan',
+      items: ['A', 'B', 'C'],
+      createdAt: '2026-12-20T00:02:00.000Z',
+    });
+
+    const events = [
+      {
+        eventName: 'tutorial_started',
+        userId: 'user-1',
+        timestamp: '2026-12-20T00:00:01.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+      },
+      {
+        eventName: 'step_completed',
+        userId: 'user-1',
+        timestamp: '2026-12-20T00:00:02.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'pre-onboarding-baseline',
+        stepIndex: 0,
+      },
+      {
+        eventName: 'tutorial_skipped',
+        userId: 'user-1',
+        timestamp: '2026-12-20T00:00:03.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+      },
+      {
+        eventName: 'tutorial_completed',
+        userId: 'user-1',
+        timestamp: '2026-12-20T00:00:04.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+      },
+      {
+        eventName: 'first_artifact_created',
+        userId: 'user-1',
+        timestamp: '2026-12-20T00:00:05.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+      },
+      {
+        eventName: 'first_real_workflow_started',
+        userId: 'user-1',
+        timestamp: '2026-12-20T00:00:06.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+        stepIndex: 99,
+      },
+    ];
+    setSetting?.({}, 'tutorialTelemetryEvents', events);
+    expect(getSetting?.({}, 'tutorialTelemetryEvents')).toEqual(events);
+
+    const nullProtoEvent = Object.create(null) as Record<string, unknown>;
+    nullProtoEvent['eventName'] = 'tutorial_started';
+    nullProtoEvent['userId'] = 'u'.repeat(128);
+    nullProtoEvent['timestamp'] = '2026-12-20T00:00:07.000Z';
+    nullProtoEvent['firstLaunchAt'] = '2026-12-20T00:00:00.000Z';
+    nullProtoEvent['cohort'] = 'guided-onboarding';
+    setSetting?.({}, 'tutorialTelemetryEvents', [nullProtoEvent]);
+    expect(getSetting?.({}, 'tutorialTelemetryEvents')).toEqual([
+      {
+        eventName: 'tutorial_started',
+        userId: 'u'.repeat(128),
+        timestamp: '2026-12-20T00:00:07.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+      },
+    ]);
+
+    setSetting?.({}, 'tutorialTelemetryEvents', []);
+    expect(getSetting?.({}, 'tutorialTelemetryEvents')).toEqual([]);
+
+    const maxEvents = Array.from({ length: 500 }, () => ({
+      eventName: 'tutorial_started',
+      userId: 'user-max',
+      timestamp: '2026-12-20T00:00:01.000Z',
+      firstLaunchAt: '2026-12-20T00:00:00.000Z',
+      cohort: 'guided-onboarding',
+    }));
+    setSetting?.({}, 'tutorialTelemetryEvents', maxEvents);
+    expect(getSetting?.({}, 'tutorialTelemetryEvents')).toHaveLength(500);
+  });
+
+  it('rejects disallowed keys on SETTINGS_GET and SETTINGS_SET', () => {
+    const store = new InMemoryConfigStore();
+    store.set('encryptedApiKey', 'secret');
+    store.set('trustedWorkspaceConfigs', { '/ws': 'hash' });
+    store.set('userProfile', { name: 'Alice' });
+    store.set('authMode', 'api-key');
+    store.set('workspacePath', '/tmp/ws');
+    const handler = new SettingsIPCHandler(createMockKeyManager(), store);
+    handler.register(ipcMain);
+    const getSetting = handlers.get(IPC_CHANNELS.SETTINGS_GET);
+    const setSetting = handlers.get(IPC_CHANNELS.SETTINGS_SET);
+
+    const disallowedGetKeys = [
+      'encryptedApiKey',
+      'trustedWorkspaceConfigs',
+      'userProfile',
+      'authMode',
+      '__proto__',
+      'constructor',
+      'prototype',
+      'customKey',
+    ];
+    for (const key of disallowedGetKeys) {
+      expect(() => getSetting?.({}, key)).toThrow('Settings key is not allowed');
+    }
+
+    const disallowedSetKeys = ['workspacePath', ...disallowedGetKeys];
+    for (const key of disallowedSetKeys) {
+      expect(() => setSetting?.({}, key, 'tampered')).toThrow('Settings key is not allowed');
+    }
+
+    expect(store.get('workspacePath')).toBe('/tmp/ws');
+    expect(store.get('encryptedApiKey')).toBe('secret');
+    expect(store.get('trustedWorkspaceConfigs')).toEqual({ '/ws': 'hash' });
+    expect(store.get('userProfile')).toEqual({ name: 'Alice' });
+    expect(store.get('authMode')).toBe('api-key');
+  });
+
+  it('validates boolean and ISO date values on SETTINGS_SET without overwriting stored state', () => {
+    const store = new InMemoryConfigStore();
+    store.set('tutorialSeen', true);
+    store.set('tutorialAutoLaunchEnabled', false);
+    store.set('firstLaunchAt', '2026-12-20T00:00:00.000Z');
     const handler = new SettingsIPCHandler(createMockKeyManager(), store);
     handler.register(ipcMain);
     const setSetting = handlers.get(IPC_CHANNELS.SETTINGS_SET);
-    setSetting?.({}, 'customKey', 'customValue');
-    const getSetting = handlers.get(IPC_CHANNELS.SETTINGS_GET);
-    expect(getSetting?.({}, 'customKey')).toBe('customValue');
+
+    for (const invalidBool of ['true', 1, null, undefined, {}]) {
+      expect(() => setSetting?.({}, 'tutorialSeen', invalidBool)).toThrow(
+        'tutorialSeen must be a boolean',
+      );
+      expect(() => setSetting?.({}, 'tutorialAutoLaunchEnabled', invalidBool)).toThrow(
+        'tutorialAutoLaunchEnabled must be a boolean',
+      );
+    }
+
+    const oversizedIso = `2026-12-20T00:00:00.${'0'.repeat(50)}Z`;
+    for (const invalidDate of [
+      '',
+      'not-a-date',
+      '1',
+      '1969-12-31T23:59:59.999Z',
+      '2026-13-45T00:00:00.000Z',
+      oversizedIso,
+      123456,
+      null,
+    ]) {
+      expect(() => setSetting?.({}, 'firstLaunchAt', invalidDate)).toThrow(
+        'firstLaunchAt must be a valid ISO date string',
+      );
+    }
+
+    expect(store.get('tutorialSeen')).toBe(true);
+    expect(store.get('tutorialAutoLaunchEnabled')).toBe(false);
+    expect(store.get('firstLaunchAt')).toBe('2026-12-20T00:00:00.000Z');
+  });
+
+  it('validates tutorialArtifact schema, prototype, and bounds on SETTINGS_SET', () => {
+    const store = new InMemoryConfigStore();
+    const saved = {
+      title: 'Saved Plan',
+      items: ['One', 'Two', 'Three'],
+      createdAt: '2026-12-20T00:01:00.000Z',
+    };
+    store.set('tutorialArtifact', saved);
+    const handler = new SettingsIPCHandler(createMockKeyManager(), store);
+    handler.register(ipcMain);
+    const setSetting = handlers.get(IPC_CHANNELS.SETTINGS_SET);
+
+    class FakeArtifact {
+      title = 'Plan';
+      items = ['One', 'Two', 'Three'];
+      createdAt = '2026-12-20T00:01:00.000Z';
+    }
+
+    const protoPolluted = JSON.parse(
+      '{"__proto__":{"polluted":true},"title":"Plan","items":["One","Two","Three"],"createdAt":"2026-12-20T00:01:00.000Z"}',
+    ) as unknown;
+    const constructorKey = {
+      constructor: {},
+      title: 'Plan',
+      items: ['One', 'Two', 'Three'],
+      createdAt: '2026-12-20T00:01:00.000Z',
+    };
+    const prototypeKey = {
+      prototype: {},
+      title: 'Plan',
+      items: ['One', 'Two', 'Three'],
+      createdAt: '2026-12-20T00:01:00.000Z',
+    };
+    const withSymbol = {
+      ...saved,
+      [Symbol('extra')]: 'nope',
+    };
+    const sparseItems = ['One', , 'Three'];
+
+    const invalidArtifacts: unknown[] = [
+      null,
+      'not-an-object',
+      ['One', 'Two', 'Three'],
+      new Date(),
+      new FakeArtifact(),
+      protoPolluted,
+      constructorKey,
+      prototypeKey,
+      withSymbol,
+      { ...saved, extra: 'unexpected' },
+      { ...saved, title: '' },
+      { ...saved, title: 't'.repeat(201) },
+      { ...saved, items: ['One', 'Two'] },
+      { ...saved, items: ['One', 'Two', 'Three', 'Four'] },
+      { ...saved, items: 'not-an-array' },
+      { ...saved, items: sparseItems },
+      { ...saved, items: ['One', '', 'Three'] },
+      { ...saved, items: ['i'.repeat(501), 'Two', 'Three'] },
+      { ...saved, items: ['One', 2, 'Three'] },
+      { ...saved, createdAt: 'not-a-date' },
+    ];
+
+    for (const candidate of invalidArtifacts) {
+      expect(() => setSetting?.({}, 'tutorialArtifact', candidate)).toThrow(/tutorialArtifact/);
+    }
+    expect(store.get('tutorialArtifact')).toEqual(saved);
+  });
+
+  it('validates tutorialTelemetryEvents schema, literals, prototype, and bounds on SETTINGS_SET', () => {
+    const store = new InMemoryConfigStore();
+    const validEvent = {
+      eventName: 'step_completed',
+      userId: 'user-1',
+      timestamp: '2026-12-20T00:00:05.000Z',
+      firstLaunchAt: '2026-12-20T00:00:00.000Z',
+      cohort: 'guided-onboarding',
+      stepIndex: 2,
+    };
+    store.set('tutorialTelemetryEvents', [validEvent]);
+    const handler = new SettingsIPCHandler(createMockKeyManager(), store);
+    handler.register(ipcMain);
+    const setSetting = handlers.get(IPC_CHANNELS.SETTINGS_SET);
+
+    class FakeEvent {
+      eventName = 'tutorial_started';
+      userId = 'user-1';
+      timestamp = '2026-12-20T00:00:05.000Z';
+      firstLaunchAt = '2026-12-20T00:00:00.000Z';
+      cohort = 'guided-onboarding';
+    }
+
+    const protoPolluted = JSON.parse(
+      '{"__proto__":{"polluted":true},"eventName":"tutorial_started","userId":"user-1","timestamp":"2026-12-20T00:00:05.000Z","firstLaunchAt":"2026-12-20T00:00:00.000Z","cohort":"guided-onboarding"}',
+    ) as unknown;
+    const sparseEvents = new Array<unknown>(1);
+    const oversizedArray = Array.from({ length: 501 }, () => validEvent);
+
+    const invalidPayloads: unknown[] = [
+      'not-an-array',
+      null,
+      {},
+      oversizedArray,
+      sparseEvents,
+      [null],
+      [[]],
+      [new FakeEvent()],
+      [protoPolluted],
+      [{ ...validEvent, constructor: {} }],
+      [{ ...validEvent, prototype: {} }],
+      [{ ...validEvent, extra: 'unexpected' }],
+      [{ ...validEvent, [Symbol('extra')]: true }],
+      [{ ...validEvent, eventName: 'invalid_event' }],
+      [{ ...validEvent, eventName: 'toString' }],
+      [{ ...validEvent, cohort: 'unknown-cohort' }],
+      [{ ...validEvent, cohort: '__proto__' }],
+      [{ ...validEvent, userId: '' }],
+      [{ ...validEvent, userId: 'u'.repeat(129) }],
+      [{ ...validEvent, timestamp: 1700000000000 }],
+      [{ ...validEvent, timestamp: 'not-a-date' }],
+      [{ ...validEvent, timestamp: '1969-12-31T23:59:59.000Z' }],
+      [{ ...validEvent, firstLaunchAt: 'not-a-date' }],
+      [{ ...validEvent, stepIndex: -1 }],
+      [{ ...validEvent, stepIndex: 100 }],
+      [{ ...validEvent, stepIndex: 1.5 }],
+      [{ ...validEvent, stepIndex: Number.NaN }],
+      [{ ...validEvent, stepIndex: Number.POSITIVE_INFINITY }],
+      [{ ...validEvent, stepIndex: '2' }],
+      [{ ...validEvent, stepIndex: null }],
+    ];
+
+    for (const payload of invalidPayloads) {
+      expect(() => setSetting?.({}, 'tutorialTelemetryEvents', payload)).toThrow(
+        /tutorialTelemetryEvents/,
+      );
+    }
+    expect(store.get('tutorialTelemetryEvents')).toEqual([validEvent]);
+  });
+
+  it('rejects oversized role on PROFILE_SET without overwriting existing profile', () => {
+    const store = new InMemoryConfigStore();
+    const handler = new SettingsIPCHandler(createMockKeyManager(), store);
+    handler.register(ipcMain);
+    const setProfile = handlers.get(IPC_CHANNELS.PROFILE_SET);
+    const getProfile = handlers.get(IPC_CHANNELS.PROFILE_GET);
+
+    setProfile?.({}, 'Alice', 'r'.repeat(100));
+    expect(getProfile?.({})).toMatchObject({ name: 'Alice', role: 'r'.repeat(100) });
+
+    expect(() => setProfile?.({}, 'Alice', 'r'.repeat(101))).toThrow(
+      'Profile role must be at most 100 characters',
+    );
+    expect(() => setProfile?.({}, 'Alice', ' '.repeat(101))).toThrow(
+      'Profile role must be at most 100 characters',
+    );
+    expect(getProfile?.({})).toMatchObject({ name: 'Alice', role: 'r'.repeat(100) });
   });
 
   it('throws error when getting/setting empty setting key', () => {

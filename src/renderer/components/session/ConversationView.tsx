@@ -881,6 +881,14 @@ export function ConversationView({
   /** FR37 — Stop avatar talking (barge-in). Stops TTS/STT and cancels agent. */
   function handleStopTalking(): void {
     clearRestartListeningTimer();
+    if (flushTimerRef.current !== null) {
+      clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    if (progressTimerRef.current !== null) {
+      clearTimeout(progressTimerRef.current);
+      progressTimerRef.current = null;
+    }
     turnActiveRef.current = false;
     pendingNativePlanRef.current = false;
     pendingQuestionRequestIdRef.current = null;
@@ -898,6 +906,19 @@ export function ConversationView({
     setCaption(null);
     setIsCaptionVisible(false);
     window.electronAPI.cancelAgent();
+  }
+
+  function handleReplayTutorialClick(): void {
+    if (
+      turnActiveRef.current ||
+      pendingConfirm !== null ||
+      pendingQuestionRequestIdRef.current !== null ||
+      liveMode ||
+      avatarState === 'speaking'
+    ) {
+      handleStopTalking();
+    }
+    onReplayTutorial?.();
   }
 
   function handleSendInternal(text: string): void {
@@ -1223,7 +1244,7 @@ export function ConversationView({
         {onReplayTutorial !== undefined && (
           <button
             type="button"
-            onClick={onReplayTutorial}
+            onClick={handleReplayTutorialClick}
             aria-label="Replay tutorial"
             className="min-h-8 min-w-8 rounded-lg border border-text-muted-on-dark/40 bg-surface-muted px-3 py-1.5 text-caption font-medium text-text-on-dark transition-colors hover:border-primary"
           >

@@ -646,4 +646,333 @@ describe('App', () => {
     passAdminCheck();
     expect(await screen.findByText(/Hey Grace/i)).toBeInTheDocument();
   });
+
+  // Finding #1 — Runtime validation of persisted telemetry events
+  it('validates persisted telemetry eventName, cohort, and stepIndex at runtime', async () => {
+    const user = userEvent.setup();
+    mockSettings.set('tutorialSeen', true);
+    mockSettings.set('tutorialTelemetryEvents', [
+      {
+        eventName: 'tutorial_started',
+        userId: 'ValidUser',
+        timestamp: '2026-12-20T00:00:01.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+      },
+      {
+        eventName: 'not_a_real_event',
+        userId: 'BadEvent',
+        timestamp: '2026-12-20T00:00:02.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+      },
+      {
+        eventName: 'toString',
+        userId: 'ProtoKey',
+        timestamp: '2026-12-20T00:00:03.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+      },
+      {
+        eventName: 'tutorial_started',
+        userId: 'BadCohort',
+        timestamp: '2026-12-20T00:00:04.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'unexpected-cohort',
+      },
+      {
+        eventName: 'step_completed',
+        userId: 'ValidUser',
+        timestamp: '2026-12-20T00:00:05.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+        stepIndex: 2,
+      },
+      {
+        eventName: 'step_completed',
+        userId: 'BadStepNeg',
+        timestamp: '2026-12-20T00:00:06.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+        stepIndex: -1,
+      },
+      {
+        eventName: 'step_completed',
+        userId: 'BadStepFloat',
+        timestamp: '2026-12-20T00:00:07.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+        stepIndex: 1.5,
+      },
+      {
+        eventName: 'step_completed',
+        userId: 'BadStepType',
+        timestamp: '2026-12-20T00:00:08.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+        stepIndex: '2',
+      },
+    ]);
+    vi.mocked(window.electronAPI.assessLaunchState).mockResolvedValue({
+      apiKeyValid: true,
+      profileComplete: true,
+      avatarSelected: true,
+      workspaceSelected: true,
+      workspacePath: '/saved/workspace',
+    });
+    vi.mocked(window.electronAPI.getProfile).mockResolvedValue({
+      name: 'ValidUser',
+      avatarPersonaId: 'mary',
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    });
+    vi.mocked(window.electronAPI.getIncompleteSessions).mockResolvedValue([
+      { id: 'prev-1', workspacePath: '/saved/workspace', updatedAt: '2026-12-20T00:00:00Z' },
+    ]);
+
+    render(<App />);
+    passAdminCheck();
+    await user.click(await screen.findByRole('button', { name: /start new session/i }));
+
+    await waitFor(() => {
+      const persisted = mockSettings.get('tutorialTelemetryEvents') as Array<{
+        eventName: string;
+        userId: string;
+        stepIndex?: number;
+      }>;
+      expect(persisted).toHaveLength(3);
+      expect(persisted.map((e) => `${e.eventName}:${e.userId}`)).toEqual([
+        'tutorial_started:ValidUser',
+        'step_completed:ValidUser',
+        'first_real_workflow_started:ValidUser',
+      ]);
+      expect(persisted[1]?.stepIndex).toBe(2);
+    });
+  });
+
+  // Finding #2 — Session IPC race guard when replaying tutorial during in-flight start/resume
+  it('ignores in-flight startSession completion when user clicks Replay tutorial', async () => {
+    const user = userEvent.setup();
+    let resolveStart: ((id: string) => void) | null = null;
+    vi.mocked(window.electronAPI.startSession).mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+    mockSettings.set('tutorialSeen', true);
+    vi.mocked(window.electronAPI.assessLaunchState).mockResolvedValue({
+      apiKeyValid: true,
+      profileComplete: true,
+      avatarSelected: true,
+      workspaceSelected: true,
+      workspacePath: '/saved/workspace',
+    });
+    vi.mocked(window.electronAPI.getProfile).mockResolvedValue({
+      name: 'RaceUser',
+      avatarPersonaId: 'mary',
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    });
+    vi.mocked(window.electronAPI.getIncompleteSessions).mockResolvedValue([
+      { id: 'prev-1', workspacePath: '/saved/workspace', updatedAt: '2026-12-20T00:00:00Z' },
+    ]);
+
+    render(<App />);
+    passAdminCheck();
+
+    await user.click(await screen.findByRole('button', { name: /start new session/i }));
+    await user.click(screen.getByRole('button', { name: /replay tutorial/i }));
+    expect(await screen.findByText(/step 1 of 5/i)).toBeInTheDocument();
+
+    // Resolve the stale startSession IPC while user is in tutorial
+    await act(async () => {
+      resolveStart?.('stale-session-id');
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText(/step 1 of 5/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /action history/i })).not.toBeInTheDocument();
+    expect(mockSettings.get('tutorialTelemetryEvents')).toBeUndefined();
+  });
+
+  it('ignores in-flight resumeSession completion when user clicks Replay tutorial', async () => {
+    const user = userEvent.setup();
+    let resolveResume: (() => void) | null = null;
+    vi.mocked(window.electronAPI.resumeSession).mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveResume = resolve;
+        }),
+    );
+    mockSettings.set('tutorialSeen', true);
+    vi.mocked(window.electronAPI.assessLaunchState).mockResolvedValue({
+      apiKeyValid: true,
+      profileComplete: true,
+      avatarSelected: true,
+      workspaceSelected: true,
+      workspacePath: '/saved/workspace',
+    });
+    vi.mocked(window.electronAPI.getProfile).mockResolvedValue({
+      name: 'ResumeRaceUser',
+      avatarPersonaId: 'mary',
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    });
+    vi.mocked(window.electronAPI.getIncompleteSessions).mockResolvedValue([
+      { id: 'prev-1', workspacePath: '/saved/workspace', updatedAt: '2026-12-20T00:00:00Z' },
+    ]);
+
+    render(<App />);
+    passAdminCheck();
+
+    await user.click(await screen.findByText('/saved/workspace'));
+    await user.click(screen.getByRole('button', { name: /replay tutorial/i }));
+    expect(await screen.findByText(/step 1 of 5/i)).toBeInTheDocument();
+
+    await act(async () => {
+      resolveResume?.();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText(/step 1 of 5/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /action history/i })).not.toBeInTheDocument();
+    expect(mockSettings.get('tutorialTelemetryEvents')).toBeUndefined();
+  });
+
+  // Finding #6 — Suppress telemetry and tutorialSeen mutation on manual replay, keep cohort stable, dedupe, and cap at 500
+  it('suppresses telemetry and does not mutate tutorialSeen or cohort during manual replay', async () => {
+    mockSettings.set('tutorialAutoLaunchEnabled', false);
+    const user = userEvent.setup();
+    render(<App />);
+    passAdminCheck();
+
+    await user.click(screen.getByText(/Claude Pro \/ Max Subscription/));
+    await user.type(screen.getByPlaceholderText(/your name/i), 'OptOutUser');
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+    await user.click(screen.getByRole('button', { name: /skip/i }));
+    await user.click(screen.getByRole('button', { name: /select mary/i }));
+
+    // Bypasses tutorial straight to greeting
+    expect(await screen.findByText(/Hey OptOutUser!/i)).toBeInTheDocument();
+
+    // Manually replay and complete all 5 steps
+    await user.click(screen.getByRole('button', { name: /replay tutorial/i }));
+    expect(await screen.findByText(/step 1 of 5/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+    await user.click(screen.getByRole('button', { name: /no mic\? type instead/i }));
+    await user.type(screen.getByPlaceholderText(/speak to Mary/i), 'Draft notes{Enter}');
+    await user.click(await screen.findByRole('option', { name: /Quick Summary/i }));
+    await user.type(screen.getByPlaceholderText(/speak to Mary/i), 'Focus item{Enter}');
+    await user.click(await screen.findByRole('button', { name: /continue/i }));
+
+    // Returned to greeting; tutorialSeen was never written and no tutorial funnel telemetry was emitted
+    expect(await screen.findByText(/Hey OptOutUser!/i)).toBeInTheDocument();
+    expect(window.electronAPI.setSetting).not.toHaveBeenCalledWith('tutorialSeen', true);
+    expect(window.electronAPI.setSetting).not.toHaveBeenCalledWith('tutorialSeen', false);
+    expect(mockSettings.get('tutorialTelemetryEvents')).toBeUndefined();
+
+    // When greeting auto-advances to real conversation, cohort is pre-onboarding-baseline (onboarding did not auto-run)
+    await waitFor(
+      () => {
+        const persisted = mockSettings.get('tutorialTelemetryEvents') as
+          | Array<{ eventName: string; cohort: string }>
+          | undefined;
+        expect(persisted).toBeDefined();
+        expect(persisted).toHaveLength(1);
+        expect(persisted?.[0]?.eventName).toBe('first_real_workflow_started');
+        expect(persisted?.[0]?.cohort).toBe('pre-onboarding-baseline');
+      },
+      { timeout: 3500 },
+    );
+  });
+
+  it('deduplicates first_real_workflow_started per user and caps persisted telemetry at 500 events', async () => {
+    const user = userEvent.setup();
+    mockSettings.set('tutorialSeen', true);
+    const existingEvents = Array.from({ length: 500 }, (_, i) => ({
+      eventName: 'tutorial_started' as const,
+      userId: i === 0 ? 'OldestUser' : `User${String(i)}`,
+      timestamp: '2026-12-20T00:00:00.000Z',
+      firstLaunchAt: '2026-12-20T00:00:00.000Z',
+      cohort: 'guided-onboarding' as const,
+    }));
+    existingEvents[499] = {
+      eventName: 'tutorial_started',
+      userId: 'AlreadyStartedUser',
+      timestamp: '2026-12-20T00:00:00.000Z',
+      firstLaunchAt: '2026-12-20T00:00:00.000Z',
+      cohort: 'guided-onboarding',
+    };
+    mockSettings.set('tutorialTelemetryEvents', [
+      ...existingEvents.slice(0, 499),
+      {
+        eventName: 'first_real_workflow_started',
+        userId: 'AlreadyStartedUser',
+        timestamp: '2026-12-20T00:00:05.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+      },
+    ]);
+    vi.mocked(window.electronAPI.assessLaunchState).mockResolvedValue({
+      apiKeyValid: true,
+      profileComplete: true,
+      avatarSelected: true,
+      workspaceSelected: true,
+      workspacePath: '/saved/workspace',
+    });
+    vi.mocked(window.electronAPI.getProfile).mockResolvedValue({
+      name: 'AlreadyStartedUser',
+      avatarPersonaId: 'mary',
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    });
+    vi.mocked(window.electronAPI.getIncompleteSessions).mockResolvedValue([
+      { id: 'prev-1', workspacePath: '/saved/workspace', updatedAt: '2026-12-20T00:00:00Z' },
+    ]);
+
+    const { unmount } = render(<App />);
+    passAdminCheck();
+    await user.click(await screen.findByRole('button', { name: /start new session/i }));
+    expect(await screen.findByPlaceholderText(/speak to Mary/i)).toBeInTheDocument();
+
+    // Wait a tick for non-blocking telemetry sink
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const afterDedupe = mockSettings.get('tutorialTelemetryEvents') as Array<{
+      eventName: string;
+      userId: string;
+    }>;
+    expect(
+      afterDedupe.filter(
+        (e) => e.eventName === 'first_real_workflow_started' && e.userId === 'AlreadyStartedUser',
+      ),
+    ).toHaveLength(1);
+    unmount();
+
+    // Now test a brand-new user exceeding the 500-event cap
+    vi.mocked(window.electronAPI.getProfile).mockResolvedValue({
+      name: 'CapUser',
+      avatarPersonaId: 'mary',
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    });
+    render(<App />);
+    passAdminCheck();
+    await user.click(await screen.findByRole('button', { name: /start new session/i }));
+
+    await waitFor(() => {
+      const persisted = mockSettings.get('tutorialTelemetryEvents') as Array<{
+        eventName: string;
+        userId: string;
+      }>;
+      expect(persisted).toHaveLength(500);
+      expect(persisted.some((e) => e.userId === 'OldestUser')).toBe(false);
+      expect(persisted.at(-1)).toMatchObject({
+        eventName: 'first_real_workflow_started',
+        userId: 'CapUser',
+      });
+    });
+  });
 });
