@@ -149,6 +149,31 @@ describe('SettingsIPCHandler', () => {
     expect(profile?.name).toBe('Root');
   });
 
+  it('persists optional role on PROFILE_SET, ignores invalid/empty role, and preserves existing role', () => {
+    const store = new InMemoryConfigStore();
+    const handler = new SettingsIPCHandler(createMockKeyManager(), store);
+    handler.register(ipcMain);
+    const setProfile = handlers.get(IPC_CHANNELS.PROFILE_SET);
+    const getProfile = handlers.get(IPC_CHANNELS.PROFILE_GET);
+
+    setProfile?.({}, 'Alice', '  business-analyst  ');
+    expect(getProfile?.({})).toMatchObject({ name: 'Alice', role: 'business-analyst' });
+
+    // Omitting role preserves existing role
+    setProfile?.({}, 'Alice Smith');
+    expect(getProfile?.({})).toMatchObject({ name: 'Alice Smith', role: 'business-analyst' });
+
+    // Empty or non-string role is ignored safely while preserving existing role
+    setProfile?.({}, 'Alice S.', '   ');
+    expect(getProfile?.({})).toMatchObject({ name: 'Alice S.', role: 'business-analyst' });
+    setProfile?.({}, 'Alice S.', 42);
+    expect(getProfile?.({})).toMatchObject({ name: 'Alice S.', role: 'business-analyst' });
+
+    // Explicit new role updates role
+    setProfile?.({}, 'Alice S.', 'designer');
+    expect(getProfile?.({})).toMatchObject({ name: 'Alice S.', role: 'designer' });
+  });
+
   it('throws error when storing empty API key', () => {
     const handler = new SettingsIPCHandler(createMockKeyManager(), new InMemoryConfigStore());
     handler.register(ipcMain);

@@ -1,8 +1,25 @@
-import { useEffect, useState, type ReactElement } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
 import { getPersonaById, getPersonaGreeting } from '../shared/types/domain/avatar-persona';
 import { determineFirstIncompleteStep } from '../shared/types/domain/launch-state';
+import {
+  TUTORIAL_CONFIG_KEYS,
+  createDefaultTutorialPersistenceState,
+  evaluateTutorialGate,
+  markTutorialSeen,
+  resolveAutoLaunchFlag,
+  startTutorialReplay,
+  type TutorialPersistenceState,
+} from '../shared/types/domain/tutorial-gating';
+import type { TutorialArtifact } from '../shared/types/domain/tutorial-steps';
+import {
+  emitTutorialEventNonBlocking,
+  type OnboardingCohort,
+  type TutorialTelemetryEvent,
+} from '../shared/types/domain/tutorial-telemetry';
+import { extractUserRole } from '../shared/types/domain/tutorial-variants';
 import { ConversationView } from './components/session/ConversationView';
 import { SessionGreeting } from './components/session/SessionGreeting';
+import { TutorialSessionView } from './components/session/TutorialSessionView';
 import { AdminBlockScreen } from './components/setup/AdminBlockScreen';
 import { ApiKeySetup } from './components/setup/ApiKeySetup';
 import { AvatarSelection } from './components/setup/AvatarSelection';
@@ -10,7 +27,11 @@ import { ProfileSetup } from './components/setup/ProfileSetup';
 import { WorkspaceSelection } from './components/setup/WorkspaceSelection';
 import { useSetupRouter } from './hooks/useSetupRouter';
 
-type AppPhase = 'admin-check' | 'setup' | 'greeting' | 'conversation';
+type AppPhase = 'admin-check' | 'setup' | 'tutorial' | 'greeting' | 'conversation';
+
+const TUTORIAL_ARTIFACT_KEY = 'tutorialArtifact';
+const TUTORIAL_TELEMETRY_KEY = 'tutorialTelemetryEvents';
+const FIRST_LAUNCH_AT_KEY = 'firstLaunchAt';
 
 interface AdminCheckResult {
   isAdmin: boolean;
@@ -18,9 +39,88 @@ interface AdminCheckResult {
   instructions?: string;
 }
 
+function readSetting(key: string): Promise<unknown> {
+  if (typeof window.electronAPI.getSetting !== 'function') {
+    return Promise.resolve(undefined);
+  }
+  return window.electronAPI.getSetting(key).catch(() => undefined);
+}
+
+function writeSetting(key: string, value: unknown): void {
+  if (typeof window.electronAPI.setSetting !== 'function') {
+    return;
+  }
+  void window.electronAPI.setSetting(key, value).catch(() => {
+    // Best-effort persistence must not block UI flows
+  });
+}
+
+function parseTutorialArtifact(raw: unknown): TutorialArtifact | null {
+  if (typeof raw !== 'object' || raw === null) {
+    return null;
+  }
+  const candidate = raw as { title?: unknown; items?: unknown; createdAt?: unknown };
+  if (
+    typeof candidate.title !== 'string' ||
+    typeof candidate.createdAt !== 'string' ||
+    !Array.isArray(candidate.items) ||
+    candidate.items.length !== 3
+  ) {
+    return null;
+  }
+  const [first, second, third] = candidate.items as unknown[];
+  if (typeof first !== 'string' || typeof second !== 'string' || typeof third !== 'string') {
+    return null;
+  }
+  return {
+    title: candidate.title,
+    items: [first, second, third],
+    createdAt: candidate.createdAt,
+  };
+}
+
+function parseTelemetryEvents(raw: unknown): TutorialTelemetryEvent[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const parsed: TutorialTelemetryEvent[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null) {
+      continue;
+    }
+    const candidate = item as {
+      eventName?: unknown;
+      userId?: unknown;
+      timestamp?: unknown;
+      firstLaunchAt?: unknown;
+      cohort?: unknown;
+      stepIndex?: unknown;
+    };
+    if (
+      typeof candidate.eventName !== 'string' ||
+      typeof candidate.userId !== 'string' ||
+      typeof candidate.timestamp !== 'string' ||
+      typeof candidate.firstLaunchAt !== 'string' ||
+      (candidate.cohort !== 'pre-onboarding-baseline' && candidate.cohort !== 'guided-onboarding')
+    ) {
+      continue;
+    }
+    parsed.push({
+      eventName: candidate.eventName as TutorialTelemetryEvent['eventName'],
+      userId: candidate.userId,
+      timestamp: candidate.timestamp,
+      firstLaunchAt: candidate.firstLaunchAt,
+      cohort: candidate.cohort,
+      ...(typeof candidate.stepIndex === 'number' ? { stepIndex: candidate.stepIndex } : {}),
+    });
+  }
+  return parsed;
+}
+
 export function App(): ReactElement | null {
   const { currentStep, goToStep, completeCurrentStep } = useSetupRouter('needs-key');
   const [userName, setUserName] = useState('');
+  const [userRole, setUserRole] = useState<string | null>(null);
   const [avatarPersonaId, setAvatarPersonaId] = useState('mary');
   const [phase, setPhase] = useState<AppPhase>('admin-check');
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -32,6 +132,61 @@ export function App(): ReactElement | null {
   const [incompleteSessions, setIncompleteSessions] = useState<
     Array<{ id: string; workspacePath: string; updatedAt: string }>
   >([]);
+  const [isFirstLaunchProfileAbsent, setIsFirstLaunchProfileAbsent] = useState(false);
+  const [tutorialPersistence, setTutorialPersistence] = useState<TutorialPersistenceState>(() =>
+    createDefaultTutorialPersistenceState(),
+  );
+  const [tutorialReturnPhase, setTutorialReturnPhase] = useState<'greeting' | 'conversation'>(
+    'greeting',
+  );
+  const [tutorialArtifact, setTutorialArtifact] = useState<TutorialArtifact | null>(null);
+  const [telemetryEvents, setTelemetryEvents] = useState<TutorialTelemetryEvent[]>([]);
+  const [firstLaunchAt, setFirstLaunchAt] = useState<string>(() => new Date().toISOString());
+
+  const tutorialPersistenceRef = useRef(tutorialPersistence);
+  tutorialPersistenceRef.current = tutorialPersistence;
+  const telemetryEventsRef = useRef(telemetryEvents);
+  const firstLaunchAtRef = useRef(firstLaunchAt);
+  firstLaunchAtRef.current = firstLaunchAt;
+
+  const recordTelemetryEvent = useCallback((event: TutorialTelemetryEvent): void => {
+    const next = [...telemetryEventsRef.current, event];
+    telemetryEventsRef.current = next;
+    setTelemetryEvents(next);
+    writeSetting(TUTORIAL_TELEMETRY_KEY, next);
+  }, []);
+
+  const emitFirstRealWorkflowStarted = useCallback((): void => {
+    const cohort: OnboardingCohort =
+      !isFirstLaunchProfileAbsent && !tutorialPersistenceRef.current.tutorialSeen
+        ? 'pre-onboarding-baseline'
+        : 'guided-onboarding';
+    const event: TutorialTelemetryEvent = {
+      eventName: 'first_real_workflow_started',
+      userId: userName.trim() !== '' ? userName.trim() : 'anonymous',
+      timestamp: new Date().toISOString(),
+      firstLaunchAt: firstLaunchAtRef.current,
+      cohort,
+    };
+    emitTutorialEventNonBlocking(event, (evt) => {
+      recordTelemetryEvent(evt);
+    });
+  }, [isFirstLaunchProfileAbsent, recordTelemetryEvent, userName]);
+
+  const persistTutorialSeen = useCallback((): void => {
+    const next = markTutorialSeen(tutorialPersistenceRef.current);
+    tutorialPersistenceRef.current = next;
+    setTutorialPersistence(next);
+    writeSetting(TUTORIAL_CONFIG_KEYS.SEEN, next.tutorialSeen);
+  }, []);
+
+  const handleReplayTutorial = useCallback((fromPhase: 'greeting' | 'conversation'): void => {
+    const replay = startTutorialReplay(tutorialPersistenceRef.current);
+    tutorialPersistenceRef.current = replay.state;
+    setTutorialPersistence(replay.state);
+    setTutorialReturnPhase(fromPhase);
+    setPhase(replay.sessionKind);
+  }, []);
 
   // Listen for admin check result from main process
   useEffect(() => {
@@ -48,6 +203,7 @@ export function App(): ReactElement | null {
     try {
       const id = await window.electronAPI.startSession(workspacePath);
       setSessionId(id);
+      emitFirstRealWorkflowStarted();
       setPhase('conversation');
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Failed to start session';
@@ -67,30 +223,72 @@ export function App(): ReactElement | null {
         window.electronAPI.assessLaunchState(),
         window.electronAPI.getProfile(),
         getWorkspacePromise,
+        readSetting(TUTORIAL_CONFIG_KEYS.SEEN),
+        readSetting(TUTORIAL_CONFIG_KEYS.AUTO_LAUNCH),
+        readSetting(TUTORIAL_ARTIFACT_KEY),
+        readSetting(TUTORIAL_TELEMETRY_KEY),
+        readSetting(FIRST_LAUNCH_AT_KEY),
       ])
-        .then(([launchState, profile, savedWorkspace]) => {
-          if (profile != null && profile.name !== '') {
-            setUserName(profile.name);
-          }
-          if (
-            profile != null &&
-            profile.avatarPersonaId !== null &&
-            profile.avatarPersonaId !== ''
-          ) {
-            setAvatarPersonaId(profile.avatarPersonaId);
-          }
-          if (launchState.envKeyDetected === true) {
-            setEnvKeyDetected(true);
-          }
-          const resolvedWorkspace =
-            savedWorkspace ??
-            (typeof launchState.workspacePath === 'string' ? launchState.workspacePath : '');
-          if (resolvedWorkspace !== '') {
-            setWorkspacePath(resolvedWorkspace);
-          }
-          const firstStep = determineFirstIncompleteStep(launchState);
-          goToStep(firstStep);
-        })
+        .then(
+          ([
+            launchState,
+            profile,
+            savedWorkspace,
+            rawSeen,
+            rawAutoLaunch,
+            rawArtifact,
+            rawTelemetry,
+            rawFirstLaunch,
+          ]) => {
+            if (profile != null && profile.name !== '') {
+              setUserName(profile.name);
+            }
+            const extractedRole = extractUserRole(profile);
+            if (extractedRole !== null) {
+              setUserRole(extractedRole);
+            }
+            if (
+              profile != null &&
+              profile.avatarPersonaId !== null &&
+              profile.avatarPersonaId !== ''
+            ) {
+              setAvatarPersonaId(profile.avatarPersonaId);
+            }
+            if (launchState.envKeyDetected === true) {
+              setEnvKeyDetected(true);
+            }
+            const resolvedWorkspace =
+              savedWorkspace ??
+              (typeof launchState.workspacePath === 'string' ? launchState.workspacePath : '');
+            if (resolvedWorkspace !== '') {
+              setWorkspacePath(resolvedWorkspace);
+            }
+            const nextPersistence: TutorialPersistenceState = {
+              tutorialSeen: rawSeen === true,
+              autoLaunchEnabled: resolveAutoLaunchFlag(rawAutoLaunch),
+            };
+            tutorialPersistenceRef.current = nextPersistence;
+            setTutorialPersistence(nextPersistence);
+            setIsFirstLaunchProfileAbsent(!launchState.profileComplete);
+
+            const savedArtifact = parseTutorialArtifact(rawArtifact);
+            if (savedArtifact !== null) {
+              setTutorialArtifact(savedArtifact);
+            }
+            const savedEvents = parseTelemetryEvents(rawTelemetry);
+            telemetryEventsRef.current = savedEvents;
+            setTelemetryEvents(savedEvents);
+            if (typeof rawFirstLaunch === 'string' && rawFirstLaunch !== '') {
+              firstLaunchAtRef.current = rawFirstLaunch;
+              setFirstLaunchAt(rawFirstLaunch);
+            } else {
+              writeSetting(FIRST_LAUNCH_AT_KEY, firstLaunchAtRef.current);
+            }
+
+            const firstStep = determineFirstIncompleteStep(launchState);
+            goToStep(firstStep);
+          },
+        )
         .catch(() => {
           // Default to needs-key if launch state assessment fails
         });
@@ -100,9 +298,19 @@ export function App(): ReactElement | null {
   // Handle setup step completion
   useEffect(() => {
     if (phase === 'setup' && currentStep === 'ready') {
-      setPhase('greeting');
+      const gate = evaluateTutorialGate({
+        profileExists: !isFirstLaunchProfileAbsent,
+        tutorialSeen: tutorialPersistenceRef.current.tutorialSeen,
+        autoLaunchEnabled: tutorialPersistenceRef.current.autoLaunchEnabled,
+      });
+      if (gate.shouldAutoLaunch) {
+        setTutorialReturnPhase('greeting');
+        setPhase('tutorial');
+      } else {
+        setPhase('greeting');
+      }
     }
-  }, [phase, currentStep]);
+  }, [phase, currentStep, isFirstLaunchProfileAbsent]);
 
   // Fetch incomplete sessions when entering greeting phase (including default workspace when skipped)
   useEffect(() => {
@@ -207,10 +415,17 @@ export function App(): ReactElement | null {
     if (currentStep === 'needs-profile') {
       return (
         <ProfileSetup
-          onComplete={(name: string) => {
+          onComplete={(name: string, role?: string) => {
             setUserName(name);
-            void window.electronAPI
-              .setProfile(name)
+            const trimmedRole = role?.trim() ?? '';
+            if (trimmedRole !== '') {
+              setUserRole(trimmedRole);
+            }
+            const saveProfile =
+              trimmedRole !== ''
+                ? window.electronAPI.setProfile(name, trimmedRole)
+                : window.electronAPI.setProfile(name);
+            void saveProfile
               .then(() => {
                 completeCurrentStep();
               })
@@ -272,6 +487,36 @@ export function App(): ReactElement | null {
     );
   }
 
+  const persona = getPersonaById(avatarPersonaId);
+  const resolvedUserName = userName || 'there';
+
+  // Guided tutorial phase — first launch or user-requested replay
+  if (phase === 'tutorial') {
+    return (
+      <TutorialSessionView
+        userName={resolvedUserName}
+        userRole={userRole}
+        avatarName={persona.name}
+        riveAssetPath={persona.riveAssetPath}
+        accentColor={persona.accentColor}
+        ttsVoiceName={persona.ttsVoiceName}
+        cohort="guided-onboarding"
+        firstLaunchAt={firstLaunchAt}
+        onComplete={(artifact) => {
+          persistTutorialSeen();
+          setTutorialArtifact(artifact);
+          writeSetting(TUTORIAL_ARTIFACT_KEY, artifact);
+          setPhase(tutorialReturnPhase);
+        }}
+        onSkip={() => {
+          persistTutorialSeen();
+          setPhase(tutorialReturnPhase);
+        }}
+        onEmitTelemetry={recordTelemetryEvent}
+      />
+    );
+  }
+
   // Greeting phase — show greeting with incomplete sessions or session start error
   if (phase === 'greeting') {
     if (sessionError !== null) {
@@ -295,13 +540,14 @@ export function App(): ReactElement | null {
 
     return (
       <SessionGreeting
-        userName={userName || 'there'}
+        userName={resolvedUserName}
         incompleteSessions={incompleteSessions}
         onResume={(sessionIdToResume: string) => {
           void window.electronAPI
             .resumeSession(sessionIdToResume)
             .then(() => {
               setSessionId(sessionIdToResume);
+              emitFirstRealWorkflowStarted();
               setPhase('conversation');
             })
             .catch(() => {
@@ -311,13 +557,14 @@ export function App(): ReactElement | null {
         onStartNew={() => {
           void startNewSession();
         }}
+        onReplayTutorial={() => {
+          handleReplayTutorial('greeting');
+        }}
       />
     );
   }
 
   // Conversation phase — main interaction
-  const persona = getPersonaById(avatarPersonaId);
-  const resolvedUserName = userName || 'there';
   return (
     <ConversationView
       userName={resolvedUserName}
@@ -328,6 +575,11 @@ export function App(): ReactElement | null {
       greeting={getPersonaGreeting(persona, resolvedUserName)}
       workspacePath={workspacePath}
       sessionId={sessionId ?? ''}
+      initialArtifact={tutorialArtifact}
+      telemetryEvents={telemetryEvents}
+      onReplayTutorial={() => {
+        handleReplayTutorial('conversation');
+      }}
       onSetupKey={() => {
         setRecoveringKey(true);
         goToStep('needs-key');

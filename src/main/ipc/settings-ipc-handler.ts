@@ -86,15 +86,24 @@ export class SettingsIPCHandler implements IPCRegistrar {
       return this.configStore.get('userProfile') ?? null;
     });
 
-    ipcMain.handle(IPC_CHANNELS.PROFILE_SET, (_event: unknown, name: unknown) => {
+    ipcMain.handle(IPC_CHANNELS.PROFILE_SET, (_event: unknown, name: unknown, role?: unknown) => {
       const validName = validateString(name, 'Profile name');
       const now = new Date().toISOString();
       const existing = this.configStore.get('userProfile') as
-        | { name: string; avatarPersonaId: string | null; createdAt: string; updatedAt: string }
+        | {
+            name: string;
+            avatarPersonaId: string | null;
+            role?: string;
+            createdAt: string;
+            updatedAt: string;
+          }
         | undefined;
+      const normalizedRole =
+        typeof role === 'string' && role.trim() !== '' ? role.trim() : existing?.role;
       this.configStore.set('userProfile', {
         name: validName,
         avatarPersonaId: existing?.avatarPersonaId ?? null,
+        ...(normalizedRole !== undefined ? { role: normalizedRole } : {}),
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
       });

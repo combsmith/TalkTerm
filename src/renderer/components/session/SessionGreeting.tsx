@@ -6,6 +6,7 @@ interface SessionGreetingProps {
   incompleteSessions: Array<{ id: string; workspacePath: string; updatedAt: string }>;
   onResume: (sessionId: string) => void;
   onStartNew: () => void;
+  onReplayTutorial?: () => void;
 }
 
 export function SessionGreeting({
@@ -13,6 +14,7 @@ export function SessionGreeting({
   incompleteSessions,
   onResume,
   onStartNew,
+  onReplayTutorial,
 }: SessionGreetingProps): ReactElement {
   // Auto-advance to conversation after brief greeting when no incomplete sessions
   useEffect(() => {
@@ -36,6 +38,15 @@ export function SessionGreeting({
         <p className="text-caption text-text-muted-on-dark animate-pulse">
           Loading conversation...
         </p>
+        {onReplayTutorial !== undefined && (
+          <button
+            type="button"
+            onClick={onReplayTutorial}
+            className="rounded-lg border border-text-muted-on-dark/40 px-4 py-2 text-caption font-medium text-text-muted-on-dark transition-colors hover:border-primary hover:text-text-on-dark"
+          >
+            Replay tutorial
+          </button>
+        )}
       </div>
     );
   }
@@ -70,6 +81,15 @@ export function SessionGreeting({
         >
           Start new session
         </button>
+        {onReplayTutorial !== undefined && (
+          <button
+            type="button"
+            onClick={onReplayTutorial}
+            className="rounded-lg border border-text-muted-on-dark/40 py-2 text-caption font-medium text-text-muted-on-dark transition-colors hover:border-primary hover:text-text-on-dark"
+          >
+            Replay tutorial
+          </button>
+        )}
       </div>
     </div>
   );
