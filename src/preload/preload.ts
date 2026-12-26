@@ -1,10 +1,17 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { AuditEntry } from '../shared/types/domain/audit-entry';
 import { IPC_CHANNELS } from '../shared/types/domain/ipc-channels';
+import type { Preference } from '../shared/types/domain/preference';
+import type { UpdateStatus } from '../shared/types/domain/updater';
 import type {
   WorkspaceTrustAssessment,
   WorkspaceTrustDecision,
 } from '../shared/types/domain/workspace-trust';
+import type {
+  SessionOrigin,
+  WritebackResult,
+  WritebackTarget,
+} from '../shared/types/domain/writeback';
 
 contextBridge.exposeInMainWorld('electronAPI', {
   // Agent
@@ -169,4 +176,49 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke(IPC_CHANNELS.SESSION_GET_INCOMPLETE, workspacePath) as Promise<
       Array<{ id: string; workspacePath: string; updatedAt: string }>
     >,
+
+  // Preferences
+  recordPreferenceChoice: (params: {
+    sessionId?: string;
+    agentType: string;
+    workspacePath: string;
+    key: string;
+    value: string;
+  }): Promise<{ established: string | null; shifted: boolean }> =>
+    ipcRenderer.invoke(IPC_CHANNELS.PREFERENCE_RECORD, params) as Promise<{
+      established: string | null;
+      shifted: boolean;
+    }>,
+  listPreferences: (agentType: string, workspacePath: string): Promise<Preference[]> =>
+    ipcRenderer.invoke(IPC_CHANNELS.PREFERENCE_LIST, agentType, workspacePath) as Promise<
+      Preference[]
+    >,
+  resetPreferences: (workspacePath?: string): Promise<number> =>
+    workspacePath !== undefined
+      ? (ipcRenderer.invoke(IPC_CHANNELS.PREFERENCE_RESET, workspacePath) as Promise<number>)
+      : (ipcRenderer.invoke(IPC_CHANNELS.PREFERENCE_RESET) as Promise<number>),
+
+  // Writeback
+  detectWritebackOrigin: (workspacePath: string): Promise<SessionOrigin> =>
+    ipcRenderer.invoke(
+      IPC_CHANNELS.WRITEBACK_DETECT_ORIGIN,
+      workspacePath,
+    ) as Promise<SessionOrigin>,
+  executeWriteback: (
+    workspacePath: string,
+    target: WritebackTarget,
+    content: string,
+  ): Promise<WritebackResult> =>
+    ipcRenderer.invoke(
+      IPC_CHANNELS.WRITEBACK_EXECUTE,
+      workspacePath,
+      target,
+      content,
+    ) as Promise<WritebackResult>,
+
+  // Auto-updater
+  getUpdateStatus: (): Promise<UpdateStatus> =>
+    ipcRenderer.invoke(IPC_CHANNELS.UPDATER_GET_STATUS) as Promise<UpdateStatus>,
+  checkForUpdates: (): Promise<UpdateStatus> =>
+    ipcRenderer.invoke(IPC_CHANNELS.UPDATER_CHECK) as Promise<UpdateStatus>,
 });
