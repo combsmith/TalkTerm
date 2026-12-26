@@ -1,5 +1,5 @@
 # generated: 2026-03-24
-# last_updated: 2026-03-29
+# last_updated: 2026-12-25
 # project: TalkTerm
 # project_key: NOKEY
 # tracking_system: file-system
@@ -20,7 +20,7 @@
 #   - done: Story completed
 
 generated: 2026-03-24
-last_updated: 2026-03-29
+last_updated: 2026-12-25
 project: TalkTerm
 project_key: NOKEY
 tracking_system: file-system
@@ -44,8 +44,8 @@ development_status:
   epic-2-retrospective: optional
 
   # Epic 3: Avatar Presence & Voice Interaction
-  epic-3: done
-  3-1-implement-avatar-canvas-with-rive-state-machine: done
+  epic-3: in-progress
+  3-1-implement-avatar-canvas-with-rive-state-machine: in-progress
   3-2-implement-caption-bar-and-status-indicator: done
   3-3-implement-voice-input-with-speech-to-text: done
   3-4-implement-text-input-as-co-equal-alternative: done
@@ -62,23 +62,23 @@ development_status:
   epic-4-retrospective: optional
 
   # Epic 5: Decision Presentation & Workflow Interaction
-  epic-5: done
-  5-1-implement-three-zone-layout-shell: done
+  epic-5: in-progress
+  5-1-implement-three-zone-layout-shell: in-progress
   5-2-implement-action-cards-and-action-panel: done
   5-3-implement-confirm-plan-pattern-for-destructive-actions: done
   5-4-implement-plan-preview-display-mode: done
   epic-5-retrospective: optional
 
   # Epic 6: Workflow Execution & Rich Output
-  epic-6: done
+  epic-6: in-progress
   6-1-implement-multi-step-workflow-execution: done
   6-2-implement-task-progress-display-mode: done
   6-3-implement-document-display-mode: done
   6-4-implement-comparison-table-display-mode: done
   6-5-implement-clustered-cards-display-mode: done
-  6-6-implement-activity-feed-display-mode: done
+  6-6-implement-activity-feed-display-mode: in-progress
   6-7-implement-display-mode-auto-selection: done
-  6-8-implement-file-upload-via-dialog-and-drag-and-drop: done
+  6-8-implement-file-upload-via-dialog-and-drag-and-drop: in-progress
   epic-6-retrospective: optional
 
   # Epic 7: Error Handling & Network Recovery
@@ -96,35 +96,40 @@ development_status:
   epic-8-retrospective: optional
 
   # Epic 9: Traceability & Audit Logging
-  epic-9: done
-  9-1-implement-audit-trail-logging: done
-  9-2-implement-session-action-history-viewer: done
+  epic-9: in-progress
+  9-1-implement-audit-trail-logging: in-progress
+  9-2-implement-session-action-history-viewer: in-progress
   epic-9-retrospective: optional
 
   # Epic 10: Preference Memory & Personalized Experience
-  epic-10: done
-  10-1-integrate-context-scribe-for-preference-tracking: done
-  10-2-surface-learned-preferences-in-ui: done
+  epic-10: in-progress
+  10-1-integrate-context-scribe-for-preference-tracking: in-progress
+  10-2-surface-learned-preferences-in-ui: in-progress
   epic-10-retrospective: optional
 
   # Epic 11: External System Writeback & Contextual Save
-  epic-11: done
-  11-1-implement-send-to-writeback-option: done
-  11-2-implement-contextual-writeback-defaults: done
-  11-3-implement-pull-request-flow: done
+  epic-11: in-progress
+  11-1-implement-send-to-writeback-option: in-progress
+  11-2-implement-contextual-writeback-defaults: in-progress
+  11-3-implement-pull-request-flow: in-progress
   epic-11-retrospective: optional
 
   # Epic 12: Packaging, Distribution & Auto-Update
-  epic-12: done
+  epic-12: in-progress
   12-1-configure-ci-cd-pipeline-with-github-actions: done
-  12-2-implement-auto-update-mechanism: done
+  12-2-implement-auto-update-mechanism: in-progress
   epic-12-retrospective: optional
 
-  # Epic 13: Structured Question Input
-  epic-13: backlog
-  13-1-implement-question-parser-and-detection: backlog
-  13-2-implement-question-card-stack-component: backlog
-  13-3-implement-review-overlay-and-aggregated-submission: backlog
-  13-4-implement-voice-guided-question-flow: backlog
-  13-5-integrate-question-card-stack-into-conversation-view: backlog
+  # Epic 13: Structured Question Input (merged in PR #8)
+  epic-13: done
+  13-1-implement-question-parser-and-detection: done
+  13-2-implement-question-card-stack-component: done
+  13-3-implement-review-overlay-and-aggregated-submission: done
+  13-4-implement-voice-guided-question-flow: done
+  13-5-integrate-question-card-stack-into-conversation-view: done
   epic-13-retrospective: optional
+
+  # Epic 14: Native Streaming Speech-to-Text (merged in PR #8)
+  epic-14: done
+  14-1-implement-sherpa-onnx-native-stt: done
+  epic-14-retrospective: optional
