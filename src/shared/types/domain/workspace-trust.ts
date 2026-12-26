@@ -2,6 +2,9 @@ export type AgentConfigKind =
   | 'claude-settings-hooks'
   | 'claude-instructions'
   | 'claude-rules'
+  | 'claude-skills'
+  | 'claude-agents'
+  | 'claude-commands'
   | 'mcp-config'
   | 'agents-instructions';
 
