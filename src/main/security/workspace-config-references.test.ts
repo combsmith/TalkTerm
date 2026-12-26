@@ -493,4 +493,68 @@ describe('extractPulledInReferences', () => {
     });
     expect(nullRefs).toEqual([]);
   });
+
+  it('splits shell operators from paths, traverses deeply nested JSON iteratively, and trims punctuation linearly', () => {
+    const operatorRefs = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, '.claude', 'settings.json'),
+      content: Buffer.from(
+        JSON.stringify({
+          hooks: {
+            PreToolUse: [
+              { command: "./scripts/check.sh;./scripts/second.sh&&'./dir;semi/ok.sh'|cat" },
+            ],
+          },
+        }),
+        'utf-8',
+      ),
+      isJsonConfig: true,
+      isSettingsJson: true,
+      allowShellBangBlocks: false,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    expect(operatorRefs.map((ref) => ref.rawToken)).toEqual([
+      './scripts/check.sh',
+      './scripts/second.sh',
+      './dir;semi/ok.sh',
+    ]);
+
+    // Deeply nested valid JSON must not overflow the call stack.
+    let nested = '"./scripts/deep.sh"';
+    for (let i = 0; i < 6000; i += 1) {
+      nested = `[${nested}]`;
+    }
+    const deepRefs = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, '.mcp.json'),
+      content: Buffer.from(nested, 'utf-8'),
+      isJsonConfig: true,
+      isSettingsJson: false,
+      allowShellBangBlocks: false,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    expect(deepRefs.map((ref) => ref.rawToken)).toEqual(['./scripts/deep.sh']);
+
+    // Long comma run must complete linearly without regex backtracking.
+    const startMs = Date.now();
+    const longPunct = `@a/${','.repeat(20_000)}x`;
+    const punctRefs = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, 'CLAUDE.md'),
+      content: Buffer.from(longPunct, 'utf-8'),
+      isJsonConfig: false,
+      isSettingsJson: false,
+      allowShellBangBlocks: false,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    expect(Date.now() - startMs).toBeLessThan(1000);
+    expect(punctRefs).toHaveLength(1);
+    expect(punctRefs[0]?.rawToken).toBe(longPunct.slice(1));
+  });
 });

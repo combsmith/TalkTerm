@@ -72,8 +72,16 @@ export function isExecutableScriptPath(filePath: string): boolean {
   return SCRIPT_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
 
+function trimTrailingChars(value: string, chars: string): string {
+  let end = value.length;
+  while (end > 0 && chars.includes(value.charAt(end - 1))) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
+
 function splitCommandTokens(input: string): string[] {
-  const matches = input.match(/'[^']*'|"[^"]*"|\S+/g);
+  const matches = input.match(/'[^']*'|"[^"]*"|[^\s;|&()<>]+/g);
   if (matches === null) {
     return [];
   }
@@ -174,20 +182,25 @@ function collectCommandReferences(
   }
 }
 
-function collectStringLeaves(value: unknown, leaves: string[]): void {
-  if (typeof value === 'string') {
-    leaves.push(value);
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      collectStringLeaves(item, leaves);
+function collectStringLeaves(root: unknown, leaves: string[]): void {
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const value = stack.pop();
+    if (typeof value === 'string') {
+      leaves.push(value);
+      continue;
     }
-    return;
-  }
-  if (isRecord(value)) {
-    for (const entry of Object.values(value)) {
-      collectStringLeaves(entry, leaves);
+    if (Array.isArray(value)) {
+      for (let i = value.length - 1; i >= 0; i -= 1) {
+        stack.push(value[i]);
+      }
+      continue;
+    }
+    if (isRecord(value)) {
+      const entries = Object.values(value);
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        stack.push(entries[i]);
+      }
     }
   }
 }
@@ -241,7 +254,7 @@ function extractMarkdownReferences(
   MARKDOWN_AT_IMPORT_PATTERN.lastIndex = 0;
   let importMatch = MARKDOWN_AT_IMPORT_PATTERN.exec(sanitizedText);
   while (importMatch !== null) {
-    const rawTarget = (importMatch[1] ?? '').replace(/[.,;:!?]+$/, '');
+    const rawTarget = trimTrailingChars(importMatch[1] ?? '', '.,;:!?');
     if (rawTarget.length > 0 && !URL_PATTERN.test(rawTarget)) {
       const explicit =
         rawTarget.startsWith('./') ||
@@ -268,8 +281,8 @@ function extractMarkdownReferences(
   PROJECT_PATH_PATTERN.lastIndex = 0;
   let projectMatch = PROJECT_PATH_PATTERN.exec(sanitizedText);
   while (projectMatch !== null) {
-    const fullMatch = projectMatch[0].replace(/[.,;:!?*]+$/, '');
-    const rawRel = (projectMatch[1] ?? '').replace(/[.,;:!?*]+$/, '');
+    const fullMatch = trimTrailingChars(projectMatch[0], '.,;:!?*');
+    const rawRel = trimTrailingChars(projectMatch[1] ?? '', '.,;:!?*');
     if (rawRel.length > 0 && !/[*?{}<>]/.test(rawRel)) {
       const resolvedPath = path.resolve(options.scanDir, rawRel);
       const executesCommands = isExecutableScriptPath(rawRel);

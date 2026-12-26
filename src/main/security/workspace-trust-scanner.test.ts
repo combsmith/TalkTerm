@@ -1628,4 +1628,31 @@ describe('WorkspaceTrustScanner', () => {
     expect(ok.requiresPrompt).toBe(false);
     expect(ok.decision).toBe('trust');
   });
+
+  it('does not retain full 256 KiB backing buffers when reading small files', () => {
+    const claudeMd = path.join(workspaceDir, 'CLAUDE.md');
+    writeFile(claudeMd, 'tiny');
+    const seenBuffers: Buffer[] = [];
+    const origCreateHash = crypto.createHash.bind(crypto);
+    const createHashSpy = vi.spyOn(crypto, 'createHash').mockImplementation((algorithm) => {
+      const hash = origCreateHash(algorithm);
+      const origUpdate = hash.update.bind(hash);
+      hash.update = ((data: crypto.BinaryLike) => {
+        if (Buffer.isBuffer(data) && data.toString('utf-8') === 'tiny') {
+          seenBuffers.push(data);
+        }
+        return origUpdate(data);
+      }) as typeof hash.update;
+      return hash;
+    });
+    try {
+      scanner.assess(workspaceDir);
+      expect(seenBuffers).toHaveLength(1);
+      // Buffer.from() copies out of the 256 KiB + 1 read buffer (Node may use its shared Buffer.poolSize slab).
+      expect(seenBuffers[0]?.buffer.byteLength).toBeLessThanOrEqual(Buffer.poolSize);
+      expect(seenBuffers[0]?.buffer.byteLength).toBeLessThan(256 * 1024);
+    } finally {
+      createHashSpy.mockRestore();
+    }
+  });
 });

@@ -202,7 +202,7 @@ function readCandidateFile(filePath: string): CandidateReadResult {
       const postStat = fs.fstatSync(fd);
       return { status: 'oversized', size: postStat.size, mtimeMs: postStat.mtimeMs };
     }
-    return { status: 'file', content: buffer.subarray(0, totalRead) };
+    return { status: 'file', content: Buffer.from(buffer.subarray(0, totalRead)) };
   } catch (err: unknown) {
     const code = (err as NodeJS.ErrnoException | null)?.code;
     if (code === 'ELOOP' || NO_FOLLOW_FLAG === 0) {
@@ -696,10 +696,8 @@ function inspectIntermediateDirectories(
 }
 
 function processPulledInReferences(ctx: ScanContext, pendingRefs: PendingReferenceScan[]): void {
-  let queueIndex = 0;
-  while (queueIndex < pendingRefs.length) {
-    const item = pendingRefs[queueIndex];
-    queueIndex += 1;
+  while (pendingRefs.length > 0) {
+    const item = pendingRefs.shift();
     if (item === undefined) {
       break;
     }
