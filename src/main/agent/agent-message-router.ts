@@ -57,6 +57,11 @@ export class AgentMessageRouter {
     this.backend.respondToConfirmation(approved);
   }
 
+  /** Forward AskUserQuestion answers straight to the backend (bypasses the turn queue). */
+  respondToQuestions(answers: Record<string, string>): void {
+    this.backend.respondToQuestions?.(answers);
+  }
+
   resumeSession(sessionId: string): Promise<void> {
     return this.runSerialized(async () => {
       for await (const event of this.backend.resumeSession(sessionId)) {

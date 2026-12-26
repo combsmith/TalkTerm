@@ -10,6 +10,8 @@ export const IPC_CHANNELS = {
   AGENT_CANCEL: 'agent:cancel',
   /** User decision (approve/decline) for a pending tool-permission confirm-request */
   AGENT_CONFIRM: 'agent:confirm',
+  /** User answers submitted for a pending native AskUserQuestion prompt */
+  AGENT_ANSWER_QUESTIONS: 'agent:answer-questions',
   SESSION_START: 'session:start',
   SESSION_RESUME: 'session:resume',
   SETTINGS_GET: 'settings:get',
@@ -25,6 +27,8 @@ export const IPC_CHANNELS = {
   AVATAR_SELECT: 'avatar:select',
   WORKSPACE_BROWSE: 'workspace:browse',
   WORKSPACE_SET: 'workspace:set',
+  WORKSPACE_ASSESS_TRUST: 'workspace:assess-trust',
+  WORKSPACE_SET_TRUST: 'workspace:set-trust',
   WORKSPACE_CLONE: 'workspace:clone',
   LAUNCH_ASSESS_STATE: 'launch:assess-state',
   FILE_UPLOAD_DIALOG: 'file:upload-dialog',
