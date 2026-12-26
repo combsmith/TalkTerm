@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { AuditEntry } from '../shared/types/domain/audit-entry';
 import { IPC_CHANNELS } from '../shared/types/domain/ipc-channels';
 import type {
@@ -77,6 +77,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke(IPC_CHANNELS.SETTINGS_GET, 'workspacePath') as Promise<string | null>,
   openFileUploadDialog: (): Promise<string[]> =>
     ipcRenderer.invoke(IPC_CHANNELS.FILE_UPLOAD_DIALOG) as Promise<string[]>,
+  getPathForFile: (file: File): string => webUtils.getPathForFile(file),
   assessWorkspaceTrust: (workspacePath: string): Promise<WorkspaceTrustAssessment> =>
     ipcRenderer.invoke(
       IPC_CHANNELS.WORKSPACE_ASSESS_TRUST,
@@ -85,11 +86,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setWorkspaceTrust: (
     workspacePath: string,
     decision: WorkspaceTrustDecision,
+    sessionId?: string,
   ): Promise<WorkspaceTrustAssessment> =>
     ipcRenderer.invoke(
       IPC_CHANNELS.WORKSPACE_SET_TRUST,
       workspacePath,
       decision,
+      sessionId,
     ) as Promise<WorkspaceTrustAssessment>,
 
   // Launch

@@ -779,16 +779,9 @@ export class ClaudeSdkBackend implements AgentBackend {
    */
   private async tryLoadBmadFromDir(
     dir: string,
+    relativePaths: readonly string[],
   ): Promise<{ agent: string; config: string | null } | null> {
-    const candidateRelativePaths = [...getPersonaById(this.getPersonaId()).bmadAgentRelativePaths];
-    for (const fallback of getPersonaById('mary').bmadAgentRelativePaths) {
-      if (!candidateRelativePaths.includes(fallback)) {
-        candidateRelativePaths.push(fallback);
-      }
-    }
-    const candidatePaths = candidateRelativePaths.map((relPath) =>
-      path.join(dir, ...relPath.split('/')),
-    );
+    const candidatePaths = relativePaths.map((relPath) => path.join(dir, ...relPath.split('/')));
     const firstCandidatePath = candidatePaths[0];
     if (firstCandidatePath === undefined) {
       return null;
@@ -839,32 +832,53 @@ export class ClaudeSdkBackend implements AgentBackend {
         candidates.push(dir);
       }
     };
-    if (workspacePath !== undefined) {
+    const isWorkspaceTrusted =
+      workspacePath !== undefined && this.getSettingSources(workspacePath).includes('project');
+    if (isWorkspaceTrusted) {
       addCandidate(workspacePath);
     }
     // Bundled assets are independent of the launch directory (packaged apps start with cwd '/')
-    for (const root of this.getBundledAssetRoots()) {
+    const bundledRoots = this.getBundledAssetRoots();
+    for (const root of bundledRoots) {
       addCandidate(root);
     }
-    // Last resort: launch directory (project root when running from a checkout)
-    const appRoot = process.cwd();
-    addCandidate(appRoot);
+    // Last resort: launch directory (only when no bundled roots are configured and it does not alias an untrusted workspace)
+    if (bundledRoots.every((root) => root === '')) {
+      const appRoot = process.cwd();
+      if (workspacePath === undefined || path.resolve(appRoot) !== path.resolve(workspacePath)) {
+        addCandidate(appRoot);
+      }
+    }
+
+    const primaryRelativePaths = [...getPersonaById(this.getPersonaId()).bmadAgentRelativePaths];
+    const fallbackRelativePaths = getPersonaById('mary').bmadAgentRelativePaths.filter(
+      (relPath) => !primaryRelativePaths.includes(relPath),
+    );
+    const pathGroups: ReadonlyArray<readonly string[]> =
+      fallbackRelativePaths.length > 0
+        ? [primaryRelativePaths, fallbackRelativePaths]
+        : [primaryRelativePaths];
 
     let bmad: { agent: string; config: string | null } | null = null;
-    let resolvedRoot = workspacePath ?? appRoot;
+    let resolvedRoot = '';
 
-    for (const candidate of candidates) {
-      try {
-        bmad = await this.tryLoadBmadFromDir(candidate);
-        if (bmad !== null) {
-          resolvedRoot = candidate;
-          break;
+    for (const relativePaths of pathGroups) {
+      for (const candidate of candidates) {
+        try {
+          bmad = await this.tryLoadBmadFromDir(candidate, relativePaths);
+          if (bmad !== null) {
+            resolvedRoot = candidate;
+            break;
+          }
+        } catch (err) {
+          this.debugLog(
+            `[SDK Debug] Error checking BMAD in ${candidate}:`,
+            err instanceof Error ? err.message : String(err),
+          );
         }
-      } catch (err) {
-        this.debugLog(
-          `[SDK Debug] Error checking BMAD in ${candidate}:`,
-          err instanceof Error ? err.message : String(err),
-        );
+      }
+      if (bmad !== null) {
+        break;
       }
     }
 
@@ -935,15 +949,21 @@ export class ClaudeSdkBackend implements AgentBackend {
             // eslint-disable-next-line @typescript-eslint/require-await -- SDK HookCallback returns Promise
             async (hookInput) => {
               const toolName = resolveToolName(hookInput);
-              // Fail-closed: do NOT catch audit errors so SDK onFailure: 'block' blocks execution.
-              this.recordToolAudit(
-                sessionId,
-                'agent:tool-requested',
-                'success',
-                `Assistant requested ${toolName}`,
-                toolName,
-                hookInput.tool_input,
-              );
+              // Fail-closed: report safety error, interrupt query, and rethrow so SDK onFailure: 'block' blocks execution.
+              try {
+                this.recordToolAudit(
+                  sessionId,
+                  'agent:tool-requested',
+                  'success',
+                  `Assistant requested ${toolName}`,
+                  toolName,
+                  hookInput.tool_input,
+                );
+              } catch (err: unknown) {
+                this.pushAuditFailureError();
+                void this.activeQuery?.interrupt().catch(() => undefined);
+                throw err;
+              }
               return { continue: true };
             },
           ],
@@ -1265,7 +1285,9 @@ export class ClaudeSdkBackend implements AgentBackend {
         return;
       }
       const errMessage = err instanceof Error ? err.message : String(err);
-      this.lastTurnError = errMessage;
+      if (this.lastTurnError !== 'audit_log_failed') {
+        this.lastTurnError = errMessage;
+      }
       console.error('[ClaudeSdkBackend] SDK error:', errMessage);
       const category = classifyError(err);
       yield {
@@ -1321,7 +1343,9 @@ export class ClaudeSdkBackend implements AgentBackend {
 
   private mapAssistantMessage(msg: SdkAssistantMessage, sessionId: string): AgentEvent[] {
     if (msg.error !== undefined) {
-      this.lastTurnError = msg.error;
+      if (this.lastTurnError !== 'audit_log_failed') {
+        this.lastTurnError = msg.error;
+      }
       const rawCategory = classifyError(msg.error);
       const category = rawCategory === 'unknown' ? 'sdk-error' : rawCategory;
       return [
@@ -1438,7 +1462,9 @@ export class ClaudeSdkBackend implements AgentBackend {
     }
     const error = msg as SdkResultError;
     const rawDetail = error.errors?.join('; ') ?? '';
-    this.lastTurnError = rawDetail;
+    if (this.lastTurnError !== 'audit_log_failed') {
+      this.lastTurnError = rawDetail;
+    }
     const category = classifyError(new Error(rawDetail));
     return [
       ...expiryEvents,

@@ -21,6 +21,7 @@ const mockState = vi.hoisted(() => {
   let lastParams: MockUseRiveParams | undefined;
   let shouldThrowOnUseRive = false;
   let mockRiveInstance: object | null = { id: 'mock-rive' };
+  const setWasmUrlMock = vi.fn<(url: string) => void>();
   const useRiveMock = vi.fn((params?: MockUseRiveParams) => {
     lastParams = params;
     if (shouldThrowOnUseRive) {
@@ -49,12 +50,16 @@ const mockState = vi.hoisted(() => {
     setMockRiveInstance: (value: object | null): void => {
       mockRiveInstance = value;
     },
+    setWasmUrlMock,
     useRiveMock,
     useStateMachineInputMock,
   };
 });
 
 vi.mock('@rive-app/react-canvas', () => ({
+  RuntimeLoader: {
+    setWasmUrl: mockState.setWasmUrlMock,
+  },
   useRive: mockState.useRiveMock,
   useStateMachineInput: mockState.useStateMachineInputMock,
 }));
@@ -302,5 +307,23 @@ describe('AvatarCanvas', () => {
 
     warnSpy.mockRestore();
     errorSpy.mockRestore();
+  });
+
+  it('configures RuntimeLoader.setWasmUrl once with the local bundled rive.wasm asset', async () => {
+    vi.resetModules();
+    const { AvatarCanvas: FreshAvatarCanvas } = await import('./AvatarCanvas');
+
+    const { rerender } = render(
+      <FreshAvatarCanvas state="ready" riveAssetPath="assets/avatars/mary.riv" />,
+    );
+    rerender(<FreshAvatarCanvas state="listening" riveAssetPath="assets/avatars/john.riv" />);
+
+    expect(mockState.setWasmUrlMock).toHaveBeenCalledTimes(1);
+    const configuredUrl = mockState.setWasmUrlMock.mock.calls[0]?.[0];
+    expect(typeof configuredUrl).toBe('string');
+    expect(configuredUrl).not.toBe('');
+    expect(configuredUrl).not.toContain('unpkg.com');
+    expect(configuredUrl).not.toContain('jsdelivr');
+    expect(configuredUrl).toContain('rive.wasm');
   });
 });

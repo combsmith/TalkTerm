@@ -1,7 +1,18 @@
 // @vitest-environment jsdom
 import { render, screen, fireEvent, createEvent } from '@testing-library/react';
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import type { ElectronAPI } from '../../../shared/types/domain/electron-api';
 import { FileDropZone, SUPPORTED_UPLOAD_EXTENSIONS, isSupportedUploadPath } from './FileDropZone';
+
+const originalElectronApi = Object.getOwnPropertyDescriptor(window, 'electronAPI');
+
+function setMockElectronApi(api: Partial<ElectronAPI> | undefined): void {
+  Object.defineProperty(window, 'electronAPI', {
+    value: api,
+    configurable: true,
+    writable: true,
+  });
+}
 
 describe('SUPPORTED_UPLOAD_EXTENSIONS and isSupportedUploadPath', () => {
   it('exports the supported upload extensions', () => {
@@ -29,6 +40,14 @@ describe('SUPPORTED_UPLOAD_EXTENSIONS and isSupportedUploadPath', () => {
 });
 
 describe('FileDropZone', () => {
+  afterEach(() => {
+    if (originalElectronApi !== undefined) {
+      Object.defineProperty(window, 'electronAPI', originalElectronApi);
+    } else {
+      Reflect.deleteProperty(window, 'electronAPI');
+    }
+  });
+
   it('renders children', () => {
     render(
       <FileDropZone onFilesDropped={vi.fn()}>
@@ -222,5 +241,143 @@ describe('FileDropZone', () => {
       fireEvent(dropZone, dropEvt);
     }).not.toThrow();
     expect(onFilesDropped).not.toHaveBeenCalled();
+  });
+
+  it('uses electronAPI.getPathForFile when file.path is undefined', () => {
+    const getPathForFile = vi.fn((file: File) => `/electron/resolved/${file.name}`);
+    setMockElectronApi({ getPathForFile });
+
+    const onFilesDropped = vi.fn();
+    const onUnsupportedFiles = vi.fn();
+    render(
+      <FileDropZone onFilesDropped={onFilesDropped} onUnsupportedFiles={onUnsupportedFiles}>
+        <div>Content</div>
+      </FileDropZone>,
+    );
+    const dropZone = screen.getByTestId('file-drop-zone');
+    const supportedFile = { name: 'report.pdf' };
+    const unsupportedFile = { name: 'image.png' };
+
+    const dropEvt = createEvent.drop(dropZone);
+    Object.defineProperty(dropEvt, 'dataTransfer', {
+      value: { files: [supportedFile, unsupportedFile] },
+    });
+    fireEvent(dropZone, dropEvt);
+
+    expect(getPathForFile).toHaveBeenCalledWith(supportedFile);
+    expect(getPathForFile).toHaveBeenCalledWith(unsupportedFile);
+    expect(onFilesDropped).toHaveBeenCalledWith(['/electron/resolved/report.pdf']);
+    expect(onUnsupportedFiles).toHaveBeenCalledWith(['image.png']);
+  });
+
+  it('does not throw when file.path is undefined and getPathForFile returns empty string', () => {
+    const getPathForFile = vi.fn(() => '');
+    setMockElectronApi({ getPathForFile });
+
+    const onFilesDropped = vi.fn();
+    const onUnsupportedFiles = vi.fn();
+    render(
+      <FileDropZone onFilesDropped={onFilesDropped} onUnsupportedFiles={onUnsupportedFiles}>
+        <div>Content</div>
+      </FileDropZone>,
+    );
+    const dropZone = screen.getByTestId('file-drop-zone');
+
+    const dropEvt = createEvent.drop(dropZone);
+    Object.defineProperty(dropEvt, 'dataTransfer', {
+      value: { files: [{ name: 'mystery.txt' }] },
+    });
+
+    expect(() => {
+      fireEvent(dropZone, dropEvt);
+    }).not.toThrow();
+    expect(getPathForFile).toHaveBeenCalledTimes(1);
+    expect(onFilesDropped).not.toHaveBeenCalled();
+    expect(onUnsupportedFiles).not.toHaveBeenCalled();
+  });
+
+  it('does not throw when file.path is undefined and electronAPI omits getPathForFile', () => {
+    setMockElectronApi({});
+
+    const onFilesDropped = vi.fn();
+    const onUnsupportedFiles = vi.fn();
+    render(
+      <FileDropZone onFilesDropped={onFilesDropped} onUnsupportedFiles={onUnsupportedFiles}>
+        <div>Content</div>
+      </FileDropZone>,
+    );
+    const dropZone = screen.getByTestId('file-drop-zone');
+
+    const dropEvt = createEvent.drop(dropZone);
+    Object.defineProperty(dropEvt, 'dataTransfer', {
+      value: { files: [{ name: 'no-path.txt' }] },
+    });
+
+    expect(() => {
+      fireEvent(dropZone, dropEvt);
+    }).not.toThrow();
+    expect(onFilesDropped).not.toHaveBeenCalled();
+    expect(onUnsupportedFiles).not.toHaveBeenCalled();
+  });
+
+  it('falls back to file.path when getPathForFile returns an empty string', () => {
+    const getPathForFile = vi.fn(() => '');
+    setMockElectronApi({ getPathForFile });
+
+    const onFilesDropped = vi.fn();
+    render(
+      <FileDropZone onFilesDropped={onFilesDropped}>
+        <div>Content</div>
+      </FileDropZone>,
+    );
+    const dropZone = screen.getByTestId('file-drop-zone');
+
+    const dropEvt = createEvent.drop(dropZone);
+    Object.defineProperty(dropEvt, 'dataTransfer', {
+      value: { files: [{ path: '/legacy/notes.md', name: 'notes.md' }] },
+    });
+    fireEvent(dropZone, dropEvt);
+
+    expect(onFilesDropped).toHaveBeenCalledWith(['/legacy/notes.md']);
+  });
+
+  it('keeps dragging state on dragleave into a child element and clears it when leaving outside or to null', () => {
+    render(
+      <div>
+        <div data-testid="outside">Outside</div>
+        <FileDropZone onFilesDropped={vi.fn()}>
+          <div data-testid="inner-child">Content</div>
+        </FileDropZone>
+      </div>,
+    );
+    const dropZone = screen.getByTestId('file-drop-zone');
+    const child = screen.getByTestId('inner-child');
+    const outside = screen.getByTestId('outside');
+    const badgeText = 'Drop supported files (.pdf, .txt, .md, .docx, .csv, .json)';
+
+    fireEvent.dragOver(dropZone);
+    expect(dropZone.className).toContain('ring-2');
+    expect(screen.getByText(badgeText)).toBeInTheDocument();
+
+    const leaveChildEvt = createEvent.dragLeave(dropZone);
+    Object.defineProperty(leaveChildEvt, 'relatedTarget', { value: child });
+    fireEvent(dropZone, leaveChildEvt);
+    expect(dropZone.className).toContain('ring-2');
+    expect(screen.getByText(badgeText)).toBeInTheDocument();
+
+    const leaveOutsideEvt = createEvent.dragLeave(dropZone);
+    Object.defineProperty(leaveOutsideEvt, 'relatedTarget', { value: outside });
+    fireEvent(dropZone, leaveOutsideEvt);
+    expect(dropZone.className).not.toContain('ring-2');
+    expect(screen.queryByText(badgeText)).not.toBeInTheDocument();
+
+    fireEvent.dragOver(dropZone);
+    expect(dropZone.className).toContain('ring-2');
+
+    const leaveNullEvt = createEvent.dragLeave(dropZone);
+    Object.defineProperty(leaveNullEvt, 'relatedTarget', { value: null });
+    fireEvent(dropZone, leaveNullEvt);
+    expect(dropZone.className).not.toContain('ring-2');
+    expect(screen.queryByText(badgeText)).not.toBeInTheDocument();
   });
 });

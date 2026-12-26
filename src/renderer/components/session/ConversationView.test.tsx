@@ -92,7 +92,11 @@ const mockAssessWorkspaceTrust =
   vi.fn<(workspacePath: string) => Promise<WorkspaceTrustAssessment>>();
 const mockSetWorkspaceTrust =
   vi.fn<
-    (workspacePath: string, decision: 'ignore' | 'trust') => Promise<WorkspaceTrustAssessment>
+    (
+      workspacePath: string,
+      decision: 'ignore' | 'trust',
+      sessionId?: string,
+    ) => Promise<WorkspaceTrustAssessment>
   >();
 
 beforeEach(() => {
@@ -763,11 +767,51 @@ describe('ConversationView', () => {
     expect(screen.queryByText('Tell me more')).not.toBeInTheDocument();
   });
 
-  it('shows auth-status message as caption', () => {
+  it('shows auth-status message in a persistent notice without switching to thinking', () => {
     render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
     simulateAgentEvent({ type: 'auth-status', message: 'Opening browser for login...' });
-    expect(screen.getByText('Opening browser for login...')).toBeInTheDocument();
-    expect(screen.getByLabelText(/avatar is thinking/i)).toBeInTheDocument();
+    expect(screen.getByRole('status', { name: /authentication notice/i })).toHaveTextContent(
+      'Opening browser for login...',
+    );
+    expect(screen.getByLabelText(/avatar is ready/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/avatar is thinking/i)).not.toBeInTheDocument();
+  });
+
+  it('preserves auth-status notice when followed synchronously by complete with buffered text or error', () => {
+    render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
+
+    simulateAgentEvent({ type: 'text', content: 'Final response.' });
+    act(() => {
+      agentEventCallback?.({
+        type: 'auth-status',
+        message: 'Your session expired. Please sign in again.',
+      });
+      agentEventCallback?.({ type: 'complete', summary: 'Done' });
+    });
+
+    expect(screen.getByRole('status', { name: /authentication notice/i })).toHaveTextContent(
+      'Your session expired. Please sign in again.',
+    );
+    expect(screen.getByText('Final response.')).toBeInTheDocument();
+    expect(screen.queryByLabelText(/avatar is thinking/i)).not.toBeInTheDocument();
+
+    act(() => {
+      agentEventCallback?.({
+        type: 'auth-status',
+        message: 'Session renewal failed. Please sign in again.',
+      });
+      agentEventCallback?.({
+        type: 'error',
+        userMessage: 'Could not complete request.',
+        recoveryOptions: [],
+      });
+    });
+
+    expect(screen.getByRole('status', { name: /authentication notice/i })).toHaveTextContent(
+      'Session renewal failed. Please sign in again.',
+    );
+    expect(screen.getByText('Could not complete request.')).toBeInTheDocument();
+    expect(screen.getByLabelText(/avatar is ready/i)).toBeInTheDocument();
   });
 
   it('shows stop button during deep-thinking state', () => {
@@ -1417,7 +1461,7 @@ describe('ConversationView', () => {
     await user.click(screen.getByRole('button', { name: /trust and load folder instructions/i }));
 
     await waitFor(() => {
-      expect(mockSetWorkspaceTrust).toHaveBeenCalledWith('/untrusted/repo', 'trust');
+      expect(mockSetWorkspaceTrust).toHaveBeenCalledWith('/untrusted/repo', 'trust', 's1');
     });
     expect(screen.queryByText('This folder has AI instructions')).not.toBeInTheDocument();
   });
@@ -1509,5 +1553,264 @@ describe('ConversationView', () => {
     });
     expect(screen.getByText('Approve')).toBeInTheDocument();
     expect(screen.getByText('Draft spec')).toBeInTheDocument();
+  });
+
+  it('cancels pending native question before sending free-form text', async () => {
+    const user = userEvent.setup();
+    render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
+
+    simulateAgentEvent({
+      type: 'questions-requested',
+      requestId: 'req-free-form',
+      questionSet: {
+        kind: 'questions',
+        preamble: 'Quick question:',
+        questions: [
+          {
+            index: 1,
+            title: 'Target',
+            body: 'Where should we deploy?',
+            suggestions: ['AWS'],
+          },
+        ],
+      },
+    });
+    expect(screen.getByTestId('question-card-stack')).toBeInTheDocument();
+
+    await user.type(
+      screen.getByPlaceholderText(/speak to Mary/i),
+      'Skip that and inspect logs{Enter}',
+    );
+
+    expect(mockCancelAgent).toHaveBeenCalledOnce();
+    expect(mockSendAgentMessage).toHaveBeenCalledWith('s1', 'Skip that and inspect logs');
+    expect(mockCancelAgent.mock.invocationCallOrder[0]).toBeLessThan(
+      mockSendAgentMessage.mock.invocationCallOrder[0] ?? 0,
+    );
+    expect(screen.queryByTestId('question-card-stack')).not.toBeInTheDocument();
+  });
+
+  it('cancels pending confirm-request before sending free-form text', async () => {
+    const user = userEvent.setup();
+    render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
+
+    simulateAgentEvent({
+      type: 'confirm-request',
+      action: 'Bash',
+      description: 'Run rm -rf temp',
+    });
+    expect(screen.getByText('Approve')).toBeInTheDocument();
+
+    await user.type(
+      screen.getByPlaceholderText(/speak to Mary/i),
+      'Do something safer instead{Enter}',
+    );
+
+    expect(mockCancelAgent).toHaveBeenCalledOnce();
+    expect(mockSendAgentMessage).toHaveBeenCalledWith('s1', 'Do something safer instead');
+    expect(mockCancelAgent.mock.invocationCallOrder[0]).toBeLessThan(
+      mockSendAgentMessage.mock.invocationCallOrder[0] ?? 0,
+    );
+    expect(screen.queryByText('Approve')).not.toBeInTheDocument();
+  });
+
+  it('clears pending native question and confirm-request UI when clicking Stop', () => {
+    render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
+
+    simulateAgentEvent({
+      type: 'questions-requested',
+      requestId: 'req-stop',
+      questionSet: {
+        kind: 'questions',
+        preamble: 'Before proceeding:',
+        questions: [
+          {
+            index: 1,
+            title: 'Env',
+            body: 'Which environment?',
+            suggestions: ['Staging'],
+          },
+        ],
+      },
+    });
+    expect(screen.getByTestId('question-card-stack')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /stop talking/i })).toBeInTheDocument();
+
+    act(() => {
+      screen.getByRole('button', { name: /stop talking/i }).click();
+    });
+    expect(mockCancelAgent).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('question-card-stack')).not.toBeInTheDocument();
+
+    simulateAgentEvent({
+      type: 'confirm-request',
+      action: 'Bash',
+      description: 'Delete cache folder',
+    });
+    simulateAgentEvent({ type: 'thinking', summary: 'Waiting' });
+    expect(screen.getByText('Approve')).toBeInTheDocument();
+
+    act(() => {
+      screen.getByRole('button', { name: /stop talking/i }).click();
+    });
+    expect(mockCancelAgent).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText('Approve')).not.toBeInTheDocument();
+  });
+
+  it('does not let pending text or progress timers clobber prompt events 600ms later', () => {
+    vi.useFakeTimers();
+    render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
+
+    // 1. text + progress followed immediately by questions-requested
+    simulateAgentEvent({ type: 'progress', step: 'Stale progress step', status: 'in-progress' });
+    simulateAgentEvent({ type: 'text', content: 'Draft text before questions' });
+    simulateAgentEvent({
+      type: 'questions-requested',
+      requestId: 'req-timer',
+      questionSet: {
+        kind: 'questions',
+        preamble: 'Please clarify:',
+        questions: [
+          {
+            index: 1,
+            title: 'Scope',
+            body: 'Full or minimal?',
+            suggestions: ['Minimal'],
+          },
+        ],
+      },
+    });
+    mockTtsSpeak.mockClear();
+    act(() => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(screen.getByText('Please clarify:')).toBeInTheDocument();
+    expect(screen.queryByText('Stale progress step')).not.toBeInTheDocument();
+    expect(mockTtsSpeak).not.toHaveBeenCalledWith('Draft text before questions', undefined);
+
+    // 2. Document text arriving while native question is active does not clobber the stack
+    simulateAgentEvent({
+      type: 'text',
+      content: `# Unrelated Doc\n\n${'Background details that should not replace questions. '.repeat(15)}`,
+    });
+    act(() => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(screen.getByTestId('question-card-stack')).toBeInTheDocument();
+    expect(screen.queryByText(/# Unrelated Doc/)).not.toBeInTheDocument();
+
+    // Clear the active native question before testing plan-proposed
+    act(() => {
+      screen.getByRole('button', { name: /close questions/i }).click();
+    });
+
+    // 3. text + progress followed immediately by plan-proposed
+    simulateAgentEvent({ type: 'progress', step: 'Stale plan progress', status: 'in-progress' });
+    simulateAgentEvent({ type: 'text', content: 'Draft text before plan' });
+    simulateAgentEvent({
+      type: 'plan-proposed',
+      planMarkdown: '- [ ] Build feature\n- [ ] Verify behavior',
+    });
+    mockTtsSpeak.mockClear();
+    act(() => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(
+      screen.getByText("Here's my proposed plan — take a look before I begin."),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Build feature')).toBeInTheDocument();
+    expect(screen.queryByText('Stale plan progress')).not.toBeInTheDocument();
+    expect(mockTtsSpeak).not.toHaveBeenCalledWith('Draft text before plan', undefined);
+
+    // 4. Document text arriving while plan-preview is active does not clear plan-preview
+    simulateAgentEvent({
+      type: 'text',
+      content: `# Later Doc\n\n${'Extra content that should not clear the plan preview. '.repeat(15)}`,
+    });
+    act(() => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(screen.getByText('Build feature')).toBeInTheDocument();
+    expect(screen.queryByText(/# Later Doc/)).not.toBeInTheDocument();
+
+    // 5. text + progress followed immediately by confirm-request
+    simulateAgentEvent({ type: 'progress', step: 'Stale confirm progress', status: 'in-progress' });
+    simulateAgentEvent({ type: 'text', content: 'Draft text before confirm' });
+    simulateAgentEvent({
+      type: 'confirm-request',
+      action: 'Bash',
+      description: 'Apply migration',
+    });
+    mockTtsSpeak.mockClear();
+    act(() => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(screen.getByText('Apply migration — confirm?')).toBeInTheDocument();
+    expect(screen.queryByText('Stale confirm progress')).not.toBeInTheDocument();
+    expect(mockTtsSpeak).not.toHaveBeenCalledWith('Draft text before confirm', undefined);
+    vi.useRealTimers();
+  });
+
+  it('sets avatar to speaking and replaces stale tts.onEnd for questions-requested preamble', () => {
+    render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
+
+    const staleOnEnd = vi.fn();
+    mockTtsInstance.onEnd = staleOnEnd;
+
+    simulateAgentEvent({
+      type: 'questions-requested',
+      requestId: 'req-tts-1',
+      questionSet: {
+        kind: 'questions',
+        preamble: 'Before I start:',
+        questions: [
+          {
+            index: 1,
+            title: 'Env',
+            body: 'Which environment?',
+            suggestions: ['Prod'],
+          },
+        ],
+      },
+    });
+
+    expect(screen.getByLabelText(/avatar is speaking/i)).toBeInTheDocument();
+    expect(mockTtsSpeak).toHaveBeenCalledWith('Before I start:', undefined);
+    expect(mockTtsInstance.onEnd).not.toBe(staleOnEnd);
+
+    act(() => {
+      mockTtsInstance.onEnd?.();
+    });
+    expect(staleOnEnd).not.toHaveBeenCalled();
+    expect(screen.getByLabelText(/avatar is ready/i)).toBeInTheDocument();
+
+    // In live mode, finishing the preamble speaks the first question body
+    act(() => {
+      screen.getByRole('button', { name: /start recording/i }).click();
+    });
+    mockTtsSpeak.mockClear();
+    simulateAgentEvent({
+      type: 'questions-requested',
+      requestId: 'req-tts-2',
+      questionSet: {
+        kind: 'questions',
+        preamble: 'Quick check:',
+        questions: [
+          {
+            index: 1,
+            title: 'Env',
+            body: 'Which environment?',
+            suggestions: ['Prod'],
+          },
+        ],
+      },
+    });
+    expect(screen.getByLabelText(/avatar is speaking/i)).toBeInTheDocument();
+    expect(mockTtsSpeak).toHaveBeenLastCalledWith('Quick check:', undefined);
+
+    act(() => {
+      mockTtsInstance.onEnd?.();
+    });
+    expect(mockTtsSpeak).toHaveBeenLastCalledWith('Which environment?', undefined);
   });
 });

@@ -316,11 +316,22 @@ describe('SettingsIPCHandler', () => {
 
     expect(setTrust?.({}, '/tmp/ws', 'trust')).toEqual({ ...assessment, requiresPrompt: false });
     expect(trustScanner.recordDecision).toHaveBeenCalledWith('/tmp/ws', 'trust');
+    expect(setTrust?.({}, '/tmp/ws', 'trust', 'session-99')).toEqual({
+      ...assessment,
+      requiresPrompt: false,
+    });
+    expect(trustScanner.recordDecision).toHaveBeenCalledWith('/tmp/ws', 'trust', 'session-99');
     expect(setTrust?.({}, '/tmp/ws', 'ignore')).toEqual({ ...assessment, requiresPrompt: false });
     expect(trustScanner.recordDecision).toHaveBeenCalledWith('/tmp/ws', 'ignore');
     expect(() => setTrust?.({}, '', 'trust')).toThrow('Workspace path must be a non-empty string');
     expect(() => setTrust?.({}, '/tmp/ws', 'allow')).toThrow(
       'Trust decision must be either "ignore" or "trust"',
+    );
+    expect(() => setTrust?.({}, '/tmp/ws', 'trust', '')).toThrow(
+      'Session ID must be a non-empty string',
+    );
+    expect(() => setTrust?.({}, '/tmp/ws', 'trust', 123)).toThrow(
+      'Session ID must be a non-empty string',
     );
   });
 });

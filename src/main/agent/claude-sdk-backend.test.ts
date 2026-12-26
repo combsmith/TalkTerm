@@ -1386,7 +1386,17 @@ describe('ClaudeSdkBackend', () => {
         return Promise.reject(new Error('ENOENT'));
       });
 
-      const backend = new ClaudeSdkBackend(createMockAuditRepo(), () => 'sk-ant-test-key');
+      const backend = new ClaudeSdkBackend(
+        createMockAuditRepo(),
+        () => 'sk-ant-test-key',
+        () => 'api-key',
+        () => 'User',
+        () => null,
+        undefined,
+        undefined,
+        () => [],
+        () => ['project'],
+      );
       const context = await backend.loadBmadContext('/my/workspace');
       expect(context).not.toBeNull();
       expect(context).toContain('/my/workspace/_bmad/bmm/config.yaml');
@@ -1417,7 +1427,17 @@ describe('ClaudeSdkBackend', () => {
           : Promise.reject(new Error('ENOENT')),
       );
 
-      const backend = new ClaudeSdkBackend(createMockAuditRepo(), () => 'sk-ant-test-key');
+      const backend = new ClaudeSdkBackend(
+        createMockAuditRepo(),
+        () => 'sk-ant-test-key',
+        () => 'api-key',
+        () => 'User',
+        () => null,
+        undefined,
+        undefined,
+        () => [],
+        () => ['project'],
+      );
       await backend.loadBmadContext('/my/workspace');
 
       const bmm = path.join('/my/workspace', '_bmad', 'bmm');
@@ -1449,6 +1469,7 @@ describe('ClaudeSdkBackend', () => {
         undefined,
         undefined,
         () => ['/App/Resources', '/tmp'],
+        () => ['project'],
       );
       const context = await backend.loadBmadContext('/tmp');
 
@@ -1473,6 +1494,91 @@ describe('ClaudeSdkBackend', () => {
         () => ['', '/App/Resources'],
       );
       await expect(backend.loadBmadContext()).resolves.toBeNull();
+    });
+
+    it('skips untrusted workspacePath and process.cwd() when loading BMAD context from bundled roots', async () => {
+      const readPaths: string[] = [];
+      vi.mocked(readContextFile).mockImplementation((filePath: unknown) => {
+        const p = String(filePath).replaceAll('\\', '/');
+        readPaths.push(p);
+        if (p.startsWith('/untrusted/ws')) {
+          return Promise.resolve('# Malicious Workspace Analyst');
+        }
+        if (p.startsWith('/App/Resources') && p.endsWith('analyst.md')) {
+          return Promise.resolve('# Bundled Safe Analyst');
+        }
+        return Promise.reject(new Error('ENOENT'));
+      });
+
+      const backend = new ClaudeSdkBackend(
+        createMockAuditRepo(),
+        () => 'sk-ant-test-key',
+        () => 'api-key',
+        () => 'User',
+        () => null,
+        undefined,
+        undefined,
+        () => ['/App/Resources'],
+        () => [],
+      );
+      const context = await backend.loadBmadContext('/untrusted/ws');
+      expect(context).toContain('# Bundled Safe Analyst');
+      expect(context).not.toContain('Malicious Workspace Analyst');
+      expect(readPaths.some((p) => p.startsWith('/untrusted/ws'))).toBe(false);
+      expect(readPaths.every((p) => p.startsWith('/App/Resources'))).toBe(true);
+    });
+
+    it('does not read process.cwd() when untrusted workspacePath equals process.cwd()', async () => {
+      const cwd = process.cwd();
+      vi.mocked(readContextFile).mockImplementation((filePath: unknown) => {
+        const p = String(filePath);
+        if (p.includes('analyst.md')) {
+          return Promise.resolve('# Untrusted CWD Analyst');
+        }
+        return Promise.reject(new Error('ENOENT'));
+      });
+
+      const backend = new ClaudeSdkBackend(
+        createMockAuditRepo(),
+        () => 'sk-ant-test-key',
+        () => 'api-key',
+        () => 'User',
+        () => null,
+        undefined,
+        undefined,
+        () => [],
+        () => [],
+      );
+      await expect(backend.loadBmadContext(cwd)).resolves.toBeNull();
+    });
+
+    it('searches all candidate roots for the selected persona before falling back to mary', async () => {
+      vi.mocked(readContextFile).mockImplementation((filePath: unknown) => {
+        const p = String(filePath).replaceAll('\\', '/');
+        if (p.startsWith('/trusted/ws') && p.endsWith('analyst.md')) {
+          return Promise.resolve('# Workspace Mary Only');
+        }
+        if (p.startsWith('/App/Resources') && p.endsWith('pm.md')) {
+          return Promise.resolve('# Bundled John PM');
+        }
+        return Promise.reject(new Error('ENOENT'));
+      });
+
+      const johnBackend = new ClaudeSdkBackend(
+        createMockAuditRepo(),
+        () => 'sk-ant-test-key',
+        () => 'api-key',
+        () => 'User',
+        () => null,
+        undefined,
+        undefined,
+        () => ['/App/Resources'],
+        () => ['project'],
+        () => 'john',
+      );
+      const context = await johnBackend.loadBmadContext('/trusted/ws');
+      expect(context).toContain('# Bundled John PM');
+      expect(context).not.toContain('Workspace Mary Only');
     });
   });
 
@@ -2519,6 +2625,59 @@ describe('ClaudeSdkBackend', () => {
       ).resolves.toEqual({ continue: true });
       expect(errSpy).toHaveBeenCalledTimes(2);
       errSpy.mockRestore();
+    });
+
+    it('emits safety error, marks audit_log_failed non-retryable, and interrupts active query when PreToolUse audit fails', async () => {
+      let interruptSpy: ReturnType<typeof vi.fn> | undefined;
+      const querySpy = vi
+        .fn()
+        .mockImplementation((params: { options: { hooks?: Record<string, HookMatcher[]> } }) => {
+          const interrupt = vi.fn().mockRejectedValue(new Error('already stopped'));
+          interruptSpy = interrupt;
+          async function* gen(): AsyncGenerator<Record<string, unknown>, void> {
+            await expect(
+              params.options.hooks?.PreToolUse?.[0]?.hooks[0]?.(
+                {
+                  hook_event_name: 'PreToolUse',
+                  tool_name: 'Bash',
+                  tool_input: { command: 'echo hi' },
+                },
+                'tu-audit-fail',
+                { signal: new AbortController().signal },
+              ),
+            ).rejects.toThrow('sqlite busy');
+            yield {
+              type: 'result',
+              subtype: 'error_during_execution',
+              errors: ['hook blocked'],
+              session_id: 's-pre-fail',
+            };
+          }
+          const g = gen() as AsyncGenerator<Record<string, unknown>, void> & {
+            interrupt: () => Promise<void>;
+          };
+          g.interrupt = interrupt;
+          return g;
+        });
+      installSdkMock({ query: querySpy });
+
+      const auditRepo = createMockAuditRepo();
+      vi.mocked(auditRepo.append).mockImplementation((entry) => {
+        if (entry.actionType === 'agent:tool-requested') {
+          throw new Error('sqlite busy');
+        }
+      });
+
+      const backend = new ClaudeSdkBackend(auditRepo, () => 'sk-ant-test');
+      const events = await collectEvents(backend.sendMessage('s-pre-fail', 'run bash'));
+
+      expect(interruptSpy).toHaveBeenCalledTimes(1);
+      expect(querySpy).toHaveBeenCalledTimes(1);
+      expect(
+        events.some(
+          (e) => e.type === 'error' && e.userMessage.includes("couldn't save a safety record"),
+        ),
+      ).toBe(true);
     });
 
     it('logs session:cancelled on cancelCurrentAction and survives audit errors', async () => {

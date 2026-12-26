@@ -134,6 +134,12 @@ export function ConversationView({
     action: string;
     description: string;
   } | null>(null);
+  const pendingConfirmRef = useRef<{
+    action: string;
+    description: string;
+  } | null>(null);
+  pendingConfirmRef.current = pendingConfirm;
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const lastMessageRef = useRef<string | null>(null);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [showAuditLog, setShowAuditLog] = useState(false);
@@ -174,6 +180,17 @@ export function ConversationView({
     if (restartListeningTimerRef.current !== null) {
       clearTimeout(restartListeningTimerRef.current);
       restartListeningTimerRef.current = null;
+    }
+  }, []);
+
+  const clearPendingTimers = useCallback((): void => {
+    if (flushTimerRef.current !== null) {
+      clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    if (progressTimerRef.current !== null) {
+      clearTimeout(progressTimerRef.current);
+      progressTimerRef.current = null;
     }
   }, []);
 
@@ -340,6 +357,11 @@ export function ConversationView({
     const text = pendingTextRef.current;
     if (text === '') return;
 
+    if (pendingQuestionRequestIdRef.current !== null) {
+      pendingTextRef.current = '';
+      return;
+    }
+
     const parsed = parseQuestions(text);
     console.debug(
       '[ConversationView] flushing text, length=',
@@ -356,9 +378,11 @@ export function ConversationView({
 
       // If preamble is long enough for a document, show it in DocumentView
       if (isDocumentContent(parsed.preamble)) {
-        displayModeRef.current = 'none';
-        displayMode.clear();
-        setActiveDocument(parsed.preamble);
+        if (displayModeRef.current !== 'plan-preview') {
+          displayModeRef.current = 'none';
+          displayMode.clear();
+          setActiveDocument(parsed.preamble);
+        }
         if (liveModeRef.current && firstQuestion !== undefined) {
           speakActiveQuestion(firstQuestion.body);
         } else {
@@ -391,6 +415,7 @@ export function ConversationView({
       const contentType = detectContentType(text);
       if (contentType === 'document') {
         pendingTextRef.current = '';
+        if (displayModeRef.current === 'plan-preview') return;
         displayModeRef.current = 'none';
         displayMode.clear();
         setActiveDocument(text);
@@ -399,6 +424,7 @@ export function ConversationView({
         finishPlaybackOrStayBusy();
       } else if (contentType === 'comparison-table') {
         pendingTextRef.current = '';
+        if (displayModeRef.current === 'plan-preview') return;
         displayModeRef.current = 'comparison-table';
         displayMode.setContent({
           type: 'comparison-table',
@@ -409,6 +435,7 @@ export function ConversationView({
         finishPlaybackOrStayBusy();
       } else if (contentType === 'plan') {
         pendingTextRef.current = '';
+        if (displayModeRef.current === 'plan-preview') return;
         displayModeRef.current = 'plan-preview';
         // detectContentType only returns 'plan' when the conversion is lossless; the optional
         // intro line becomes the plan heading so it isn't dropped either.
@@ -425,6 +452,7 @@ export function ConversationView({
         finishPlaybackOrStayBusy();
       } else if (contentType === 'clustered-cards') {
         pendingTextRef.current = '';
+        if (displayModeRef.current === 'plan-preview') return;
         displayModeRef.current = 'clustered-cards';
         displayMode.setContent({
           type: 'clustered-cards',
@@ -533,14 +561,7 @@ export function ConversationView({
         }
         case 'error':
           turnActiveRef.current = false;
-          if (flushTimerRef.current !== null) {
-            clearTimeout(flushTimerRef.current);
-            flushTimerRef.current = null;
-          }
-          if (progressTimerRef.current !== null) {
-            clearTimeout(progressTimerRef.current);
-            progressTimerRef.current = null;
-          }
+          clearPendingTimers();
           pendingTextRef.current = '';
           setAvatarState('ready');
           setCaption(event.userMessage);
@@ -562,14 +583,7 @@ export function ConversationView({
           turnActiveRef.current = false;
           appendActivityEntry('complete', event.summary !== '' ? event.summary : 'Turn complete');
           // Flush any buffered text immediately on completion
-          if (flushTimerRef.current !== null) {
-            clearTimeout(flushTimerRef.current);
-            flushTimerRef.current = null;
-          }
-          if (progressTimerRef.current !== null) {
-            clearTimeout(progressTimerRef.current);
-            progressTimerRef.current = null;
-          }
+          clearPendingTimers();
           if (taskStepsRef.current.length > 0 && displayModeRef.current === 'task-progress') {
             const now = Date.now();
             const isCancelled = event.summary.toLowerCase().includes('cancelled') || !wasTurnActive;
@@ -637,29 +651,55 @@ export function ConversationView({
             setIsCaptionVisible(true);
           }, 300);
           break;
-        case 'confirm-request':
+        case 'confirm-request': {
+          clearPendingTimers();
+          pendingTextRef.current = '';
           turnActiveRef.current = false;
+          const confirmRequest = { action: event.action, description: event.description };
+          pendingConfirmRef.current = confirmRequest;
+          avatarStateRef.current = 'ready';
           setAvatarState('ready');
           setCaption(`${event.description} — confirm?`);
           setIsCaptionVisible(true);
-          setPendingConfirm({ action: event.action, description: event.description });
+          setPendingConfirm(confirmRequest);
           break;
+        }
         case 'questions-requested': {
+          clearPendingTimers();
+          pendingTextRef.current = '';
           turnActiveRef.current = false;
           pendingQuestionRequestIdRef.current = event.requestId;
+          activeQuestionSetRef.current = event.questionSet;
           setSpokenQuestionAnswer(null);
           setShowAuditLog(false);
           setActiveQuestionSet(event.questionSet);
-          setAvatarState('ready');
           const preamble = event.questionSet.preamble;
+          const firstQuestion =
+            event.questionSet.kind !== 'menu' ? event.questionSet.questions[0] : undefined;
           setCaption(preamble !== '' ? preamble : 'Please answer a few quick questions.');
           setIsCaptionVisible(true);
           if (ttsRef.current !== null && preamble !== '') {
+            avatarStateRef.current = 'speaking';
+            setAvatarState('speaking');
+            ttsRef.current.onEnd = (): void => {
+              if (liveModeRef.current && firstQuestion !== undefined) {
+                speakActiveQuestion(firstQuestion.body);
+                return;
+              }
+              finishPlaybackOrStayBusy();
+            };
             ttsRef.current.speak(preamble, voiceRef.current);
+          } else if (liveModeRef.current && firstQuestion !== undefined) {
+            speakActiveQuestion(firstQuestion.body);
+          } else {
+            avatarStateRef.current = 'ready';
+            setAvatarState('ready');
           }
           break;
         }
         case 'plan-proposed':
+          clearPendingTimers();
+          pendingTextRef.current = '';
           setShowAuditLog(false);
           displayModeRef.current = 'plan-preview';
           displayMode.setContent({
@@ -677,10 +717,8 @@ export function ConversationView({
           setSuggestions((prev) => [...new Set([...prev, ...event.suggestions])]);
           break;
         case 'auth-status':
-          turnActiveRef.current = true;
-          setAvatarState('thinking');
-          setCaption(event.message);
-          setIsCaptionVisible(true);
+          appendActivityEntry('auth-status', event.message);
+          setAuthNotice(event.message);
           break;
         /* c8 ignore next 3 */
         default:
@@ -691,14 +729,19 @@ export function ConversationView({
 
     return () => {
       unsubscribe();
-      if (flushTimerRef.current !== null) {
-        clearTimeout(flushTimerRef.current);
-      }
-      if (progressTimerRef.current !== null) {
-        clearTimeout(progressTimerRef.current);
-      }
+      clearPendingTimers();
     };
-  }, [appendActivityEntry, flushPendingText, displayMode.setContent, displayMode.clear]); // eslint-disable-line react-hooks/exhaustive-deps -- setContent/clear are stable (useCallback)
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- setContent/clear are stable (useCallback)
+  }, [
+    appendActivityEntry,
+    clearPendingTimers,
+    finishPlaybackOrStayBusy,
+    flushPendingText,
+    scheduleLiveModeRestart,
+    speakActiveQuestion,
+    displayMode.setContent,
+    displayMode.clear,
+  ]);
 
   const startListening = useCallback((): void => {
     const stt = sttRef.current;
@@ -772,11 +815,16 @@ export function ConversationView({
     clearRestartListeningTimer();
     turnActiveRef.current = false;
     pendingQuestionRequestIdRef.current = null;
+    activeQuestionSetRef.current = null;
+    pendingConfirmRef.current = null;
     ttsRef.current?.stop();
     sttRef.current?.stop();
     pendingTextRef.current = '';
     liveModeRef.current = false;
     setLiveMode(false);
+    setActiveQuestionSet(null);
+    setSpokenQuestionAnswer(null);
+    setPendingConfirm(null);
     setAvatarState('ready');
     setCaption(null);
     setIsCaptionVisible(false);
@@ -784,9 +832,12 @@ export function ConversationView({
   }
 
   function handleSendInternal(text: string): void {
+    const hadPendingPrompt =
+      pendingQuestionRequestIdRef.current !== null || pendingConfirmRef.current !== null;
     clearRestartListeningTimer();
     turnActiveRef.current = true;
     pendingQuestionRequestIdRef.current = null;
+    pendingConfirmRef.current = null;
     sttRef.current?.stop();
     ttsRef.current?.stop();
     pendingTextRef.current = '';
@@ -800,6 +851,7 @@ export function ConversationView({
     setAvatarState('thinking');
     setInputValue('');
     setActiveError(null);
+    setPendingConfirm(null);
     setShowAuditLog(false);
     // A new turn supersedes any open question stack — otherwise later voice input
     // would be routed into the obsolete questionnaire instead of the agent.
@@ -808,6 +860,10 @@ export function ConversationView({
     setSpokenQuestionAnswer(null);
     displayModeRef.current = 'none';
     displayMode.clear();
+
+    if (hadPendingPrompt) {
+      window.electronAPI.cancelAgent();
+    }
 
     window.electronAPI.sendAgentMessage(sessionId, text).catch(() => {
       turnActiveRef.current = false;
@@ -938,7 +994,7 @@ export function ConversationView({
     if (currentWorkspace === '' || typeof window.electronAPI.setWorkspaceTrust !== 'function') {
       return;
     }
-    void window.electronAPI.setWorkspaceTrust(currentWorkspace, decision).catch(() => {
+    void window.electronAPI.setWorkspaceTrust(currentWorkspace, decision, sessionId).catch(() => {
       setCaption("I couldn't save your folder preference right now.");
       setIsCaptionVisible(true);
     });
@@ -946,6 +1002,7 @@ export function ConversationView({
 
   /** Handle confirmation for destructive actions (ConfirmPlan) — resolves the pending SDK permission */
   function handleConfirmApprove(): void {
+    pendingConfirmRef.current = null;
     setPendingConfirm(null);
     turnActiveRef.current = true;
     window.electronAPI.respondToConfirmation(true);
@@ -954,12 +1011,14 @@ export function ConversationView({
     setIsCaptionVisible(false);
   }
   function handleConfirmModify(): void {
+    pendingConfirmRef.current = null;
     setPendingConfirm(null);
     window.electronAPI.respondToConfirmation(false);
     setCaption('What would you like to change?');
     setIsCaptionVisible(true);
   }
   function handleConfirmCancel(): void {
+    pendingConfirmRef.current = null;
     setPendingConfirm(null);
     window.electronAPI.respondToConfirmation(false);
     window.electronAPI.cancelAgent();
@@ -1128,6 +1187,16 @@ export function ConversationView({
         {!isOnline && (
           <p className="text-small text-danger" role="alert">
             Connection lost — waiting for network...
+          </p>
+        )}
+
+        {authNotice !== null && (
+          <p
+            className="rounded-lg border border-semantic-warning/40 bg-semantic-warning/10 px-3 py-1.5 text-small text-semantic-warning"
+            role="status"
+            aria-label="Authentication notice"
+          >
+            {authNotice}
           </p>
         )}
 
