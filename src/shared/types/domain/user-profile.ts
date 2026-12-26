@@ -1,6 +1,7 @@
 export interface UserProfile {
   readonly name: string;
   readonly avatarPersonaId: string | null;
+  readonly role?: string | null;
   readonly createdAt: Date;
   readonly updatedAt: Date;
 }

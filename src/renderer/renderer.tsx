@@ -7,6 +7,7 @@ import './styles/global.css';
 // Provide a standalone browser fallback when running outside Electron (e.g. Vite dev server / Playwright renderer E2E)
 if (typeof (window as { electronAPI?: unknown }).electronAPI === 'undefined') {
   const noopUnsubscribe = (): (() => void) => () => {};
+  const fallbackSettings = new Map<string, unknown>();
   window.electronAPI = {
     sendAgentMessage: () => Promise.resolve(),
     cancelAgent: () => {},
@@ -21,6 +22,11 @@ if (typeof (window as { electronAPI?: unknown }).electronAPI === 'undefined') {
     getKeyState: () => Promise.resolve('none'),
     setAuthMode: () => Promise.resolve(),
     getAuthMode: () => Promise.resolve('api-key'),
+    getSetting: (key) => Promise.resolve(fallbackSettings.get(key)),
+    setSetting: (key, value) => {
+      fallbackSettings.set(key, value);
+      return Promise.resolve();
+    },
     getProfile: () => Promise.resolve(null),
     setProfile: () => Promise.resolve(),
     getAvatarRoster: () => Promise.resolve(MVP_PERSONAS),

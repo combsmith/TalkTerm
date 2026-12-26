@@ -160,8 +160,12 @@ test.describe('FR1/FR5: Avatar Selection', () => {
     await expect(page.getByText(/friendly AI project partner/i)).toBeVisible();
   });
 
-  test('can select a persona and advance to session greeting', async ({ page }) => {
+  test('can select a persona and advance through guided tutorial to session greeting', async ({
+    page,
+  }) => {
     await page.getByRole('button', { name: /select mary/i }).click();
+    await expect(page.getByRole('button', { name: /skip tutorial/i })).toBeVisible();
+    await page.getByRole('button', { name: /skip tutorial/i }).click();
     await expect(page.getByRole('heading', { level: 1, name: /hey/i })).toBeVisible();
   });
 });
@@ -227,6 +231,7 @@ test.describe('FR33: Session Greeting', () => {
       page.getByRole('heading', { level: 1, name: /choose your team member/i }),
     ).toBeVisible();
     await page.getByRole('button', { name: /select mary/i }).click();
+    await page.getByRole('button', { name: /skip tutorial/i }).click();
   });
 
   test('greeting shows the user name', async ({ page }) => {
@@ -268,6 +273,10 @@ test.describe('Full Setup Flow Journey', () => {
       page.getByRole('heading', { level: 1, name: /choose your team member/i }),
     ).toBeVisible();
     await page.getByRole('button', { name: /select mary/i }).click();
+
+    // Step 4b: Guided Tutorial auto-launches -> Skip exits to Greeting
+    await expect(page.getByRole('button', { name: /skip tutorial/i })).toBeVisible();
+    await page.getByRole('button', { name: /skip tutorial/i }).click();
 
     // Step 5: Greeting
     await expect(page.getByRole('heading', { level: 1, name: /hey endtoenduser/i })).toBeVisible();
