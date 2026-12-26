@@ -13,10 +13,26 @@ interface ActionCardProps {
   selected: boolean;
   onSelect: (label: string) => void;
   tabIndex?: number;
+  isPreferred?: boolean;
 }
 
-export function ActionCard({ card, selected, onSelect, tabIndex }: ActionCardProps): ReactElement {
+export function ActionCard({
+  card,
+  selected,
+  onSelect,
+  tabIndex,
+  isPreferred,
+}: ActionCardProps): ReactElement {
   const isDisabled = card.disabled === true;
+  const showPreferred = isPreferred ?? card.preferred === true;
+  const stateClasses = isDisabled
+    ? 'cursor-not-allowed opacity-50'
+    : selected
+      ? 'border-primary shadow-[0_0_12px_rgba(235,140,0,0.3)]'
+      : showPreferred
+        ? 'border-primary ring-1 ring-primary-light hover:-translate-y-0.5 hover:shadow-md'
+        : 'border-[#E0E0E0] hover:-translate-y-0.5 hover:border-primary hover:shadow-md';
+
   return (
     <button
       type="button"
@@ -28,16 +44,13 @@ export function ActionCard({ card, selected, onSelect, tabIndex }: ActionCardPro
       onClick={() => {
         onSelect(card.label);
       }}
-      className={`relative flex w-full flex-col gap-1 rounded-xl border-2 p-4 text-left transition-all ${
-        isDisabled
-          ? 'cursor-not-allowed opacity-50'
-          : selected
-            ? 'border-primary shadow-[0_0_12px_rgba(235,140,0,0.3)]'
-            : 'border-[#E0E0E0] hover:-translate-y-0.5 hover:border-primary hover:shadow-md'
-      }`}
+      className={`relative flex w-full flex-col gap-1 rounded-xl border-2 p-4 text-left transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${stateClasses}`}
     >
-      {card.preferred === true && (
-        <span className="absolute -top-2 right-2 rounded-full bg-primary-light px-2 py-0.5 text-caption font-medium text-text-primary">
+      {showPreferred && (
+        <span
+          data-testid="usual-badge"
+          className="absolute -top-2 right-2 rounded-full bg-primary-light px-2 py-0.5 text-caption font-medium text-stage-bg"
+        >
           Your usual
         </span>
       )}
