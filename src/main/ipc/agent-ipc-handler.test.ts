@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createMockIpcMain, createMockWebContents } from '../../../test/support/fixtures/ipc';
 import type { AgentEvent } from '../../shared/types/domain/agent-event';
 import { IPC_CHANNELS } from '../../shared/types/domain/ipc-channels';
+import type { AuditRepository } from '../../shared/types/ports/audit-repository';
 import type { SessionRepository } from '../../shared/types/ports/session-repository';
 import type { AgentMessageRouter } from '../agent/agent-message-router';
 import { AgentIPCHandler } from './agent-ipc-handler';
@@ -15,8 +16,17 @@ function createMockRouter(): AgentMessageRouter {
     sendMessage: vi.fn().mockResolvedValue(undefined),
     cancel: vi.fn(),
     respondToConfirmation: vi.fn(),
+    respondToQuestions: vi.fn(),
     resumeSession: vi.fn().mockResolvedValue(undefined),
   } as unknown as AgentMessageRouter;
+}
+
+function createMockAuditRepo(): AuditRepository {
+  return {
+    append: vi.fn(),
+    findBySession: vi.fn().mockReturnValue([]),
+    findByDateRange: vi.fn().mockReturnValue([]),
+  };
 }
 
 function createMockSessionRepo(workspacePath: string = '/tmp'): SessionRepository {
@@ -388,5 +398,68 @@ describe('AgentIPCHandler', () => {
     await Promise.all([p1, p2]);
     expect(router.cancel).toHaveBeenCalledTimes(1);
     expect(callOrder).toEqual(['start-1', 'end-1']);
+  });
+
+  it('forwards valid agent:answer-questions payloads to router.respondToQuestions', () => {
+    const router = createMockRouter();
+    const handler = new AgentIPCHandler(router, () => createMockWebContents());
+    handler.register(ipcMain);
+
+    const answerHandler = listeners.get(IPC_CHANNELS.AGENT_ANSWER_QUESTIONS);
+    answerHandler?.({}, { 'What stack?': 'React', 'Auth?': 'API key' });
+
+    expect(router.respondToQuestions).toHaveBeenCalledWith({
+      'What stack?': 'React',
+      'Auth?': 'API key',
+    });
+  });
+
+  it('ignores invalid agent:answer-questions payloads', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const router = createMockRouter();
+    const handler = new AgentIPCHandler(router, () => createMockWebContents());
+    handler.register(ipcMain);
+
+    const answerHandler = listeners.get(IPC_CHANNELS.AGENT_ANSWER_QUESTIONS);
+    answerHandler?.({}, null);
+    answerHandler?.({}, ['not', 'an', 'object']);
+    answerHandler?.({}, 'string-payload');
+    answerHandler?.({}, { 'Bad value': 42 });
+    answerHandler?.({}, new Date());
+
+    expect(router.respondToQuestions).not.toHaveBeenCalled();
+    expect(warnSpy).toHaveBeenCalledTimes(5);
+    warnSpy.mockRestore();
+  });
+
+  it('registers audit:get-session-history when auditRepo is provided and validates sessionId', () => {
+    const router = createMockRouter();
+    const auditRepo = createMockAuditRepo();
+    const expected = [
+      {
+        id: 1,
+        sessionId: 'sess-1',
+        timestamp: '2026-12-26T00:00:00.000Z',
+        actionType: 'agent:tool-approved',
+        outcome: 'success' as const,
+        userIntent: 'Approved',
+        details: {},
+      },
+    ];
+    vi.mocked(auditRepo.findBySession).mockReturnValue(expected);
+
+    const handler = new AgentIPCHandler(
+      router,
+      () => createMockWebContents(),
+      undefined,
+      auditRepo,
+    );
+    handler.register(ipcMain);
+
+    const getHistory = handlers.get(IPC_CHANNELS.AUDIT_GET_SESSION_HISTORY);
+    expect(getHistory?.({}, 'sess-1')).toEqual(expected);
+    expect(auditRepo.findBySession).toHaveBeenCalledWith('sess-1');
+    expect(() => getHistory?.({}, '')).toThrow('Session ID must be a non-empty string');
+    expect(() => getHistory?.({}, 123)).toThrow('Session ID must be a non-empty string');
   });
 });

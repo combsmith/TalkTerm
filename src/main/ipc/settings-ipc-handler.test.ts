@@ -2,6 +2,7 @@
 import os from 'node:os';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { IPC_CHANNELS } from '../../shared/types/domain/ipc-channels';
+import type { WorkspaceTrustAssessment } from '../../shared/types/domain/workspace-trust';
 import type { KeyManager } from '../security/safe-storage-key-manager';
 import { InMemoryConfigStore } from '../storage/electron-config-store';
 import type { IPCMain } from './ipc-registrar';
@@ -257,5 +258,69 @@ describe('SettingsIPCHandler', () => {
     storeKey?.({}, 'ENV_KEY');
     expect(keyManager.deleteKey).toHaveBeenCalledTimes(1);
     expect(keyManager.storeKey).not.toHaveBeenCalled();
+  });
+
+  it('registers file:upload-dialog and delegates to openFilesDialog callback', async () => {
+    const openFilesDialog = vi.fn().mockResolvedValue(['/tmp/a.pdf', '/tmp/b.md']);
+    const handler = new SettingsIPCHandler(
+      createMockKeyManager(),
+      new InMemoryConfigStore(),
+      undefined,
+      undefined,
+      openFilesDialog,
+    );
+    handler.register(ipcMain);
+
+    const openDialog = handlers.get(IPC_CHANNELS.FILE_UPLOAD_DIALOG);
+    await expect(openDialog?.({})).resolves.toEqual(['/tmp/a.pdf', '/tmp/b.md']);
+    expect(openFilesDialog).toHaveBeenCalledOnce();
+  });
+
+  it('defaults file:upload-dialog to an empty list when no callback is provided', async () => {
+    const handler = new SettingsIPCHandler(createMockKeyManager(), new InMemoryConfigStore());
+    handler.register(ipcMain);
+
+    const openDialog = handlers.get(IPC_CHANNELS.FILE_UPLOAD_DIALOG);
+    await expect(openDialog?.({})).resolves.toEqual([]);
+  });
+
+  it('registers workspace trust channels and validates inputs', () => {
+    const assessment: WorkspaceTrustAssessment = {
+      workspacePath: '/tmp/ws',
+      requiresPrompt: true,
+      decision: 'ignore',
+      settingSources: [],
+      findings: [],
+    };
+    const trustScanner = {
+      assess: vi.fn().mockReturnValue(assessment),
+      recordDecision: vi.fn().mockReturnValue({ ...assessment, requiresPrompt: false }),
+    };
+
+    const handler = new SettingsIPCHandler(
+      createMockKeyManager(),
+      new InMemoryConfigStore(),
+      undefined,
+      undefined,
+      undefined,
+      trustScanner,
+    );
+    handler.register(ipcMain);
+
+    const assess = handlers.get(IPC_CHANNELS.WORKSPACE_ASSESS_TRUST);
+    const setTrust = handlers.get(IPC_CHANNELS.WORKSPACE_SET_TRUST);
+
+    expect(assess?.({}, '/tmp/ws')).toEqual(assessment);
+    expect(trustScanner.assess).toHaveBeenCalledWith('/tmp/ws');
+    expect(() => assess?.({}, '')).toThrow('Workspace path must be a non-empty string');
+
+    expect(setTrust?.({}, '/tmp/ws', 'trust')).toEqual({ ...assessment, requiresPrompt: false });
+    expect(trustScanner.recordDecision).toHaveBeenCalledWith('/tmp/ws', 'trust');
+    expect(setTrust?.({}, '/tmp/ws', 'ignore')).toEqual({ ...assessment, requiresPrompt: false });
+    expect(trustScanner.recordDecision).toHaveBeenCalledWith('/tmp/ws', 'ignore');
+    expect(() => setTrust?.({}, '', 'trust')).toThrow('Workspace path must be a non-empty string');
+    expect(() => setTrust?.({}, '/tmp/ws', 'allow')).toThrow(
+      'Trust decision must be either "ignore" or "trust"',
+    );
   });
 });

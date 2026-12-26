@@ -47,6 +47,16 @@ export class FakeAgentBackend implements AgentBackend {
     this._confirmations.push(approved);
   }
 
+  private readonly _questionAnswers: Array<Record<string, string>> = [];
+
+  get questionAnswers(): readonly Record<string, string>[] {
+    return this._questionAnswers;
+  }
+
+  respondToQuestions(answers: Record<string, string>): void {
+    this._questionAnswers.push({ ...answers });
+  }
+
   *resumeSession(_sessionId: string): Iterable<AgentEvent> {
     this._cancelled = false;
     for (const event of this.events) {

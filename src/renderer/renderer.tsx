@@ -11,6 +11,8 @@ if (typeof (window as { electronAPI?: unknown }).electronAPI === 'undefined') {
     sendAgentMessage: () => Promise.resolve(),
     cancelAgent: () => {},
     respondToConfirmation: () => {},
+    answerAgentQuestions: () => {},
+    getSessionAuditHistory: () => Promise.resolve([]),
     onAgentEvent: noopUnsubscribe,
     startSession: () => Promise.resolve('browser-session-id'),
     resumeSession: () => Promise.resolve(),
@@ -26,6 +28,23 @@ if (typeof (window as { electronAPI?: unknown }).electronAPI === 'undefined') {
     browseWorkspace: () => Promise.resolve(null),
     setWorkspace: () => Promise.resolve(),
     getWorkspace: () => Promise.resolve(null),
+    openFileUploadDialog: () => Promise.resolve([]),
+    assessWorkspaceTrust: (workspacePath) =>
+      Promise.resolve({
+        workspacePath,
+        requiresPrompt: false,
+        decision: 'ignore',
+        settingSources: [],
+        findings: [],
+      }),
+    setWorkspaceTrust: (workspacePath, decision) =>
+      Promise.resolve({
+        workspacePath,
+        requiresPrompt: false,
+        decision,
+        settingSources: [],
+        findings: [],
+      }),
     assessLaunchState: () =>
       Promise.resolve({
         apiKeyValid: false,

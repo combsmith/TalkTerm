@@ -53,6 +53,30 @@ describe('AgentMessageRouter', () => {
     expect(backend.confirmations).toEqual([true, false]);
   });
 
+  it('forwards question answers to the backend without queueing', () => {
+    const backend = new FakeAgentBackend();
+    const router = new AgentMessageRouter(backend);
+
+    router.respondToQuestions({ 'Preferred stack?': 'TypeScript' });
+
+    expect(backend.questionAnswers).toEqual([{ 'Preferred stack?': 'TypeScript' }]);
+  });
+
+  it('does not throw when backend does not implement respondToQuestions', () => {
+    const backend = {
+      startSession: () => [],
+      sendMessage: () => [],
+      cancelCurrentAction: vi.fn(),
+      respondToConfirmation: vi.fn(),
+      resumeSession: () => [],
+    };
+    const router = new AgentMessageRouter(backend);
+
+    expect(() => {
+      router.respondToQuestions({ 'Q?': 'A' });
+    }).not.toThrow();
+  });
+
   it('does not throw when no handler is set', async () => {
     const backend = new FakeAgentBackend();
     backend.queueEvents([{ type: 'text', content: 'Hello' }]);

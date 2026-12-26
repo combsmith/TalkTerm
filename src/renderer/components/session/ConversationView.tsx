@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
 import type { AgentEvent, RecoveryOption } from '../../../shared/types/domain/agent-event';
+import type { AuditEntry } from '../../../shared/types/domain/audit-entry';
+import { getPersonaById, getPersonaGreeting } from '../../../shared/types/domain/avatar-persona';
 import {
   parseQuestions,
   stripMarkdown,
@@ -13,15 +15,22 @@ import {
   parsePlanContent,
   splitLosslessPlan,
 } from '../../../shared/types/domain/render-markdown';
+import type {
+  WorkspaceTrustAssessment,
+  WorkspaceTrustDecision,
+} from '../../../shared/types/domain/workspace-trust';
 import type { AvatarAnimationState } from '../../hooks/useAvatarState';
 import { useDisplayMode } from '../../hooks/useDisplayMode';
+import { useLayoutState, type LayoutMode } from '../../hooks/useLayoutState';
 import { useNetworkStatus } from '../../hooks/useNetworkStatus';
 import { IpcSpeechStt } from '../../speech/ipc-speech-stt';
 import { WebSpeechTts } from '../../speech/web-speech-tts';
 import { AvatarCanvas } from '../avatar/AvatarCanvas';
 import { CaptionBar } from '../avatar/CaptionBar';
+import { FileDropZone } from '../avatar/FileDropZone';
 import { StatusIndicator } from '../avatar/StatusIndicator';
 import { TextInput } from '../avatar/TextInput';
+import type { FeedEntry } from '../display/ActivityFeed';
 import { DocumentView } from '../display/DocumentView';
 import {
   OutputPanel,
@@ -31,48 +40,62 @@ import {
 } from '../display/OutputPanel';
 import type { TaskStep } from '../display/TaskProgress';
 import { friendlyToolName } from '../display/TaskProgress';
+import { AppLayout } from '../layout/AppLayout';
 import type { ActionCardData } from '../overlay/ActionCard';
 import { ActionPanel } from '../overlay/ActionPanel';
 import { ConfirmPlan } from '../overlay/ConfirmPlan';
 import { ErrorRecovery } from '../overlay/ErrorRecovery';
+import { WorkspaceTrustDialog } from '../overlay/WorkspaceTrustDialog';
+import { AuditLog } from './AuditLog';
 import { QuestionCardStack } from './QuestionCardStack';
 import { SuggestionChips } from './SuggestionChips';
 
-/** Preferred TTS voices in priority order — first match wins */
-const PREFERRED_VOICES = [
-  'Google UK English Female',
-  'Samantha', // macOS
-  'Microsoft Zira', // Windows
-  'Karen', // macOS Australian
-  'Google US English',
-];
+const DEFAULT_PERSONA = getPersonaById('mary');
+const MAX_ACTIVITY_ENTRIES = 100;
 
-/* eslint-disable @typescript-eslint/no-unnecessary-condition -- typeof window checks needed for SSR/test safety */
-function selectBestVoice(): string | undefined {
-  if (typeof window === 'undefined' || window.speechSynthesis === undefined) {
-    return undefined;
+function formatFeedTimestamp(): string {
+  return new Date().toISOString().slice(11, 19);
+}
+
+function extractNativeQuestionAnswers(
+  aggregatedMessage: string,
+  questionSet: QuestionSet | null,
+): Record<string, string> {
+  const answers: Record<string, string> = {};
+  if (questionSet === null) {
+    return answers;
   }
-  const voices = window.speechSynthesis.getVoices();
-  for (const preferred of PREFERRED_VOICES) {
-    const match = voices.find(
-      (v) => v.name === preferred || v.name.includes(preferred.split(' ')[0] ?? ''),
-    );
-    if (match !== undefined) {
-      return match.name;
-    }
+  const markers = questionSet.questions.map((q) => ({
+    key: q.body !== '' ? q.body : q.title,
+    marker: `${String(q.index)}. **${q.title}** — ${q.body}\n   **Answer:** `,
+  }));
+  for (let i = 0; i < markers.length; i++) {
+    const current = markers[i];
+    if (current === undefined) continue;
+    const startIdx = aggregatedMessage.indexOf(current.marker);
+    if (startIdx === -1) continue;
+    const valueStart = startIdx + current.marker.length;
+    const next = markers[i + 1];
+    const nextMarkerIdx =
+      next !== undefined ? aggregatedMessage.indexOf(next.marker, valueStart) : -1;
+    const rawValue =
+      nextMarkerIdx === -1
+        ? aggregatedMessage.slice(valueStart)
+        : aggregatedMessage.slice(valueStart, nextMarkerIdx);
+    answers[current.key] = rawValue.trim();
   }
-  // Fallback: first female-sounding English voice
-  const englishVoice = voices.find((v) => v.lang.startsWith('en') && v.name.includes('Female'));
-  if (englishVoice !== undefined) {
-    return englishVoice.name;
-  }
-  return undefined;
+  return answers;
 }
 
 interface ConversationViewProps {
   userName: string;
   avatarName: string;
   sessionId: string;
+  riveAssetPath?: string;
+  accentColor?: string;
+  ttsVoiceName?: string;
+  greeting?: string;
+  workspacePath?: string;
   onSetupKey?: () => void;
 }
 
@@ -80,11 +103,16 @@ export function ConversationView({
   userName,
   avatarName,
   sessionId,
+  riveAssetPath = DEFAULT_PERSONA.riveAssetPath,
+  accentColor = DEFAULT_PERSONA.accentColor,
+  ttsVoiceName = DEFAULT_PERSONA.ttsVoiceName,
+  greeting,
+  workspacePath,
   onSetupKey,
 }: ConversationViewProps): ReactElement {
   const [avatarState, setAvatarState] = useState<AvatarAnimationState>('ready');
   const [caption, setCaption] = useState<string | null>(
-    `Hey ${userName}! I'm Mary, your BMAD Analyst. What are you working on today?`,
+    greeting ?? getPersonaGreeting(DEFAULT_PERSONA, userName),
   );
   const [isCaptionVisible, setIsCaptionVisible] = useState(true);
   const [inputValue, setInputValue] = useState('');
@@ -108,12 +136,24 @@ export function ConversationView({
   } | null>(null);
   const lastMessageRef = useRef<string | null>(null);
   const [suggestions, setSuggestions] = useState<string[]>([]);
+  const [showAuditLog, setShowAuditLog] = useState(false);
+  const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
+  const [trustAssessment, setTrustAssessment] = useState<WorkspaceTrustAssessment | null>(null);
   const displayMode = useDisplayMode();
+  const {
+    mode: layoutMode,
+    showBoth,
+    showDecision,
+    showOutput,
+    reset: resetLayout,
+  } = useLayoutState();
   const displayModeRef = useRef(displayMode.mode);
   displayModeRef.current = displayMode.mode;
   const { isOnline } = useNetworkStatus();
   const taskStepsRef = useRef<TaskStep[]>([]);
   const toolStartTimeRef = useRef(new Map<string, number>());
+  const activityEntriesRef = useRef<FeedEntry[]>([]);
+  const pendingQuestionRequestIdRef = useRef<string | null>(null);
   /** Debounce timer for progress caption — avoids flickering on transient events */
   const progressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -154,27 +194,74 @@ export function ConversationView({
     liveModeRef.current = liveMode;
   }, [liveMode]);
 
-  // Initialize STT and TTS instances + select voice
+  // Initialize STT and TTS instances
   useEffect(() => {
     const stt = new IpcSpeechStt();
     const tts = new WebSpeechTts();
     sttRef.current = stt;
     ttsRef.current = tts;
 
-    // Voice list may load async — try now and on voiceschanged
-    voiceRef.current = selectBestVoice();
-    const handleVoicesChanged = (): void => {
-      voiceRef.current = selectBestVoice();
-    };
-    window.speechSynthesis?.addEventListener('voiceschanged', handleVoicesChanged);
-
     return () => {
       clearRestartListeningTimer();
       stt.stop();
       tts.stop();
-      window.speechSynthesis?.removeEventListener('voiceschanged', handleVoicesChanged);
     };
   }, [clearRestartListeningTimer]);
+
+  // Voice list may load async — resolve via WebSpeechTts abstraction and listen for updates
+  useEffect(() => {
+    const tts = ttsRef.current;
+    if (tts === null) {
+      return;
+    }
+    voiceRef.current = tts.resolveVoice(ttsVoiceName);
+    return tts.onVoicesChanged(() => {
+      voiceRef.current = tts.resolveVoice(ttsVoiceName);
+    });
+  }, [ttsVoiceName]);
+
+  // Assess workspace trust before relying on folder-scoped AI config
+  useEffect(() => {
+    if (
+      workspacePath === undefined ||
+      workspacePath === '' ||
+      typeof window.electronAPI.assessWorkspaceTrust !== 'function'
+    ) {
+      setTrustAssessment(null);
+      return;
+    }
+    let cancelled = false;
+    void window.electronAPI
+      .assessWorkspaceTrust(workspacePath)
+      .then((assessment) => {
+        if (!cancelled && assessment.requiresPrompt) {
+          setTrustAssessment(assessment);
+        }
+      })
+      .catch(() => {
+        // Trust assessment failure must not block conversation view
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [workspacePath]);
+
+  const appendActivityEntry = useCallback(
+    (actionType: string, description: string): void => {
+      const nextEntries = [
+        ...activityEntriesRef.current,
+        { timestamp: formatFeedTimestamp(), actionType, description },
+      ].slice(-MAX_ACTIVITY_ENTRIES);
+      activityEntriesRef.current = nextEntries;
+      if (displayModeRef.current === 'activity-feed') {
+        displayMode.setContent({
+          type: 'activity-feed',
+          data: { entries: nextEntries },
+        });
+      }
+    },
+    [displayMode.setContent], // eslint-disable-line react-hooks/exhaustive-deps -- setContent is stable (useCallback)
+  );
 
   /** Ref to startListening so flushPendingText can access it without circular deps */
   const startListeningRef = useRef<(() => void) | null>(null);
@@ -395,6 +482,7 @@ export function ConversationView({
           setAvatarState('thinking');
           setCaption(`${friendlyToolName(event.toolName)}...`);
           setIsCaptionVisible(true);
+          appendActivityEntry('tool-call', `${friendlyToolName(event.toolName)} started`);
           // Track as TaskProgress step
           toolStartTimeRef.current.set(event.toolName, Date.now());
           const updatedSteps = [
@@ -402,20 +490,22 @@ export function ConversationView({
             { name: event.toolName, status: 'in-progress' as const },
           ];
           taskStepsRef.current = updatedSteps;
-          displayModeRef.current = 'task-progress';
-          displayMode.setContent({
-            type: 'task-progress',
-            data: { steps: updatedSteps },
-          });
+          if (displayModeRef.current !== 'activity-feed') {
+            displayModeRef.current = 'task-progress';
+            displayMode.setContent({
+              type: 'task-progress',
+              data: { steps: updatedSteps },
+            });
+          }
           break;
         }
         case 'tool-result': {
           turnActiveRef.current = true;
-          setCaption(
-            event.success
-              ? `${friendlyToolName(event.toolName)} done`
-              : `${friendlyToolName(event.toolName)} failed`,
-          );
+          const resultCaption = event.success
+            ? `${friendlyToolName(event.toolName)} done`
+            : `${friendlyToolName(event.toolName)} failed`;
+          setCaption(resultCaption);
+          appendActivityEntry('tool-result', resultCaption);
           const startTime = toolStartTimeRef.current.get(event.toolName);
           const elapsed = startTime !== undefined ? Date.now() - startTime : undefined;
           const resultSteps = taskStepsRef.current.map((s): TaskStep => {
@@ -432,11 +522,13 @@ export function ConversationView({
             return s;
           });
           taskStepsRef.current = resultSteps;
-          displayModeRef.current = 'task-progress';
-          displayMode.setContent({
-            type: 'task-progress',
-            data: { steps: resultSteps },
-          });
+          if (displayModeRef.current !== 'activity-feed') {
+            displayModeRef.current = 'task-progress';
+            displayMode.setContent({
+              type: 'task-progress',
+              data: { steps: resultSteps },
+            });
+          }
           break;
         }
         case 'error':
@@ -468,6 +560,7 @@ export function ConversationView({
           const hadPendingText = pendingTextRef.current !== '';
           const wasTurnActive = turnActiveRef.current;
           turnActiveRef.current = false;
+          appendActivityEntry('complete', event.summary !== '' ? event.summary : 'Turn complete');
           // Flush any buffered text immediately on completion
           if (flushTimerRef.current !== null) {
             clearTimeout(flushTimerRef.current);
@@ -508,6 +601,7 @@ export function ConversationView({
         }
         case 'progress':
           turnActiveRef.current = true;
+          appendActivityEntry('progress', event.step);
           if (
             (event.status === 'completed' || event.status === 'failed') &&
             taskStepsRef.current.some((s) => s.status === 'in-progress')
@@ -524,10 +618,12 @@ export function ConversationView({
               };
             });
             taskStepsRef.current = updatedSteps;
-            displayMode.setContent({
-              type: 'task-progress',
-              data: { steps: updatedSteps },
-            });
+            if (displayModeRef.current !== 'activity-feed') {
+              displayMode.setContent({
+                type: 'task-progress',
+                data: { steps: updatedSteps },
+              });
+            }
           }
           // Debounce progress captions — avoids flicker when rate_limit_event is immediately
           // followed by result:success (which happens on nearly every SDK turn per logs)
@@ -547,6 +643,31 @@ export function ConversationView({
           setCaption(`${event.description} — confirm?`);
           setIsCaptionVisible(true);
           setPendingConfirm({ action: event.action, description: event.description });
+          break;
+        case 'questions-requested': {
+          turnActiveRef.current = false;
+          pendingQuestionRequestIdRef.current = event.requestId;
+          setSpokenQuestionAnswer(null);
+          setShowAuditLog(false);
+          setActiveQuestionSet(event.questionSet);
+          setAvatarState('ready');
+          const preamble = event.questionSet.preamble;
+          setCaption(preamble !== '' ? preamble : 'Please answer a few quick questions.');
+          setIsCaptionVisible(true);
+          if (ttsRef.current !== null && preamble !== '') {
+            ttsRef.current.speak(preamble, voiceRef.current);
+          }
+          break;
+        }
+        case 'plan-proposed':
+          setShowAuditLog(false);
+          displayModeRef.current = 'plan-preview';
+          displayMode.setContent({
+            type: 'plan-preview',
+            data: normalizePlanData(parsePlanContent(event.planMarkdown)),
+          });
+          setCaption("Here's my proposed plan — take a look before I begin.");
+          setIsCaptionVisible(true);
           break;
         case 'thinking':
           turnActiveRef.current = true;
@@ -577,7 +698,7 @@ export function ConversationView({
         clearTimeout(progressTimerRef.current);
       }
     };
-  }, [flushPendingText, displayMode.setContent, displayMode.clear]); // eslint-disable-line react-hooks/exhaustive-deps -- setContent/clear are stable (useCallback)
+  }, [appendActivityEntry, flushPendingText, displayMode.setContent, displayMode.clear]); // eslint-disable-line react-hooks/exhaustive-deps -- setContent/clear are stable (useCallback)
 
   const startListening = useCallback((): void => {
     const stt = sttRef.current;
@@ -650,6 +771,7 @@ export function ConversationView({
   function handleStopTalking(): void {
     clearRestartListeningTimer();
     turnActiveRef.current = false;
+    pendingQuestionRequestIdRef.current = null;
     ttsRef.current?.stop();
     sttRef.current?.stop();
     pendingTextRef.current = '';
@@ -664,6 +786,7 @@ export function ConversationView({
   function handleSendInternal(text: string): void {
     clearRestartListeningTimer();
     turnActiveRef.current = true;
+    pendingQuestionRequestIdRef.current = null;
     sttRef.current?.stop();
     ttsRef.current?.stop();
     pendingTextRef.current = '';
@@ -677,11 +800,13 @@ export function ConversationView({
     setAvatarState('thinking');
     setInputValue('');
     setActiveError(null);
+    setShowAuditLog(false);
     // A new turn supersedes any open question stack — otherwise later voice input
     // would be routed into the obsolete questionnaire instead of the agent.
     activeQuestionSetRef.current = null;
     setActiveQuestionSet(null);
     setSpokenQuestionAnswer(null);
+    displayModeRef.current = 'none';
     displayMode.clear();
 
     window.electronAPI.sendAgentMessage(sessionId, text).catch(() => {
@@ -698,15 +823,125 @@ export function ConversationView({
 
   /** FR59 — Submit aggregated answers from question card stack */
   function handleQuestionSubmit(aggregatedMessage: string): void {
+    const pendingRequestId = pendingQuestionRequestIdRef.current;
+    const currentQuestionSet = activeQuestionSetRef.current;
     setSpokenQuestionAnswer(null);
+    activeQuestionSetRef.current = null;
     setActiveQuestionSet(null);
+
+    if (pendingRequestId !== null) {
+      pendingQuestionRequestIdRef.current = null;
+      const answers = extractNativeQuestionAnswers(aggregatedMessage, currentQuestionSet);
+      turnActiveRef.current = true;
+      setAvatarState('thinking');
+      setCaption(null);
+      setIsCaptionVisible(false);
+      window.electronAPI.answerAgentQuestions(answers);
+      return;
+    }
+
     handleSendInternal(aggregatedMessage);
   }
 
   /** Dismiss question card stack without submitting */
   function handleQuestionDismiss(): void {
+    const pendingRequestId = pendingQuestionRequestIdRef.current;
+    pendingQuestionRequestIdRef.current = null;
     setSpokenQuestionAnswer(null);
+    activeQuestionSetRef.current = null;
     setActiveQuestionSet(null);
+    if (pendingRequestId !== null) {
+      turnActiveRef.current = false;
+      setAvatarState('ready');
+      window.electronAPI.cancelAgent();
+    }
+  }
+
+  const refreshAuditHistory = useCallback((): void => {
+    if (typeof window.electronAPI.getSessionAuditHistory !== 'function') {
+      return;
+    }
+    void window.electronAPI
+      .getSessionAuditHistory(sessionId)
+      .then((entries) => {
+        setAuditEntries(entries);
+      })
+      .catch(() => {
+        setCaption("I couldn't load action history right now. Please try again.");
+        setIsCaptionVisible(true);
+      });
+  }, [sessionId]);
+
+  const handleToggleAuditLog = useCallback((): void => {
+    if (showAuditLog) {
+      setShowAuditLog(false);
+      return;
+    }
+    setShowAuditLog(true);
+    refreshAuditHistory();
+  }, [refreshAuditHistory, showAuditLog]);
+
+  const handleToggleActivityFeed = useCallback((): void => {
+    if (displayMode.mode === 'activity-feed' && !showAuditLog) {
+      displayModeRef.current = 'none';
+      displayMode.clear();
+      return;
+    }
+    setShowAuditLog(false);
+    displayModeRef.current = 'activity-feed';
+    displayMode.setContent({
+      type: 'activity-feed',
+      data: { entries: activityEntriesRef.current },
+    });
+  }, [displayMode.clear, displayMode.mode, displayMode.setContent, showAuditLog]); // eslint-disable-line react-hooks/exhaustive-deps -- setContent/clear are stable (useCallback)
+
+  const handleFilesAttached = useCallback((paths: string[]): void => {
+    const cleaned = paths.filter((p) => p.trim() !== '');
+    if (cleaned.length === 0) {
+      return;
+    }
+    const attachmentLine = `Attached files: ${cleaned.join(', ')}`;
+    setInputValue((prev) => (prev.trim() === '' ? attachmentLine : `${prev}\n${attachmentLine}`));
+    setCaption(
+      cleaned.length === 1
+        ? 'Attached 1 file. Ready to send when you are.'
+        : `Attached ${String(cleaned.length)} files. Ready to send when you are.`,
+    );
+    setIsCaptionVisible(true);
+  }, []);
+
+  const handleUnsupportedFiles = useCallback((fileNames: string[]): void => {
+    setCaption(
+      `Some files aren't supported yet (${fileNames.join(', ')}). Try PDF, TXT, MD, DOCX, CSV, or JSON.`,
+    );
+    setIsCaptionVisible(true);
+  }, []);
+
+  async function handleAttachFile(): Promise<void> {
+    if (typeof window.electronAPI.openFileUploadDialog !== 'function') {
+      return;
+    }
+    try {
+      const paths = await window.electronAPI.openFileUploadDialog();
+      if (paths.length > 0) {
+        handleFilesAttached(paths);
+      }
+    } catch {
+      setCaption("I couldn't open the file picker. Please try again.");
+      setIsCaptionVisible(true);
+    }
+  }
+
+  function handleTrustDecision(decision: WorkspaceTrustDecision): void {
+    const currentWorkspace = workspacePath ?? trustAssessment?.workspacePath ?? '';
+    setTrustAssessment(null);
+    if (currentWorkspace === '' || typeof window.electronAPI.setWorkspaceTrust !== 'function') {
+      return;
+    }
+    void window.electronAPI.setWorkspaceTrust(currentWorkspace, decision).catch(() => {
+      setCaption("I couldn't save your folder preference right now.");
+      setIsCaptionVisible(true);
+    });
   }
 
   /** Handle confirmation for destructive actions (ConfirmPlan) — resolves the pending SDK permission */
@@ -781,99 +1016,183 @@ export function ConversationView({
     startListening();
   }
 
+  const hasDecision = pendingConfirm !== null || activeError !== null;
+  const hasOutput =
+    activeQuestionSet !== null ||
+    displayMode.mode !== 'none' ||
+    activeDocument !== null ||
+    showAuditLog;
+  const targetLayoutMode: LayoutMode =
+    hasDecision && hasOutput
+      ? 'output-review'
+      : hasDecision
+        ? 'decision-point'
+        : hasOutput
+          ? 'output-only'
+          : 'conversation';
+
+  useEffect(() => {
+    if (layoutMode === targetLayoutMode) {
+      return;
+    }
+    if (targetLayoutMode === 'output-review') {
+      showBoth();
+    } else if (targetLayoutMode === 'decision-point') {
+      showDecision();
+    } else if (targetLayoutMode === 'output-only') {
+      showOutput();
+    } else {
+      resetLayout();
+    }
+  }, [layoutMode, resetLayout, showBoth, showDecision, showOutput, targetLayoutMode]);
+
   const isTalkingOrThinking =
     avatarState === 'speaking' || avatarState === 'thinking' || avatarState === 'deep-thinking';
+  const isActivityOpen = displayMode.mode === 'activity-feed' && !showAuditLog;
 
-  return (
-    <div className="flex h-screen w-screen bg-stage-bg">
-      {/* Center stage */}
-      <div className="flex flex-1 flex-col items-center justify-between">
-        <div className="flex flex-1 flex-col items-center justify-center gap-4">
-          <AvatarCanvas state={avatarState} />
-          <StatusIndicator state={avatarState} />
-          <CaptionBar text={caption} visible={isCaptionVisible} />
+  const leftPanel = hasDecision ? (
+    <div className="flex h-full flex-col gap-4 overflow-y-auto border-r border-stage-bg bg-surface-muted p-4">
+      {pendingConfirm !== null && (
+        <ConfirmPlan
+          actionDescription={pendingConfirm.description}
+          onApprove={handleConfirmApprove}
+          onModify={handleConfirmModify}
+          onCancel={handleConfirmCancel}
+        />
+      )}
+      {activeError !== null && (
+        <ErrorRecovery
+          userMessage={activeError.userMessage}
+          recoveryOptions={activeError.recoveryOptions}
+          onSelect={handleRecoveryAction}
+        />
+      )}
+    </div>
+  ) : null;
 
-          {/* FR37 — Stop talking button (visible when avatar is speaking or thinking) */}
-          {isTalkingOrThinking && (
-            <button
-              type="button"
-              onClick={handleStopTalking}
-              aria-label="Stop talking"
-              className="rounded-lg border border-danger bg-danger/20 px-4 py-2 text-small font-medium text-danger transition-colors hover:bg-danger/40"
-            >
-              ⏹ Stop
-            </button>
-          )}
-
-          {!sttSupported && (
-            <p className="text-small text-danger">
-              Speech recognition unavailable — check DevTools console for details
-            </p>
-          )}
-          {/* Confirm plan for destructive actions */}
-          {pendingConfirm !== null && (
-            <div className="w-full max-w-md">
-              <ConfirmPlan
-                actionDescription={pendingConfirm.description}
-                onApprove={handleConfirmApprove}
-                onModify={handleConfirmModify}
-                onCancel={handleConfirmCancel}
-              />
-            </div>
-          )}
-
-          {/* Error recovery panel with action cards */}
-          {activeError !== null && (
-            <div className="w-full max-w-md">
-              <ErrorRecovery
-                userMessage={activeError.userMessage}
-                recoveryOptions={activeError.recoveryOptions}
-                onSelect={handleRecoveryAction}
-              />
-            </div>
-          )}
-
-          {/* Network status warning */}
-          {!isOnline && (
-            <p className="text-small text-danger" role="alert">
-              Connection lost — waiting for network...
-            </p>
-          )}
-
-          {liveMode && avatarState !== 'speaking' && avatarState !== 'thinking' && (
-            <p className="animate-pulse text-caption text-primary">
-              Live mode — speak naturally, click mic to stop
-            </p>
-          )}
-        </div>
-
-        {/* Bottom: suggestion chips + text input + mic */}
-        <div className="w-full max-w-2xl pb-6">
-          {suggestions.length > 0 && (
-            <div className="px-4 pb-2">
-              <SuggestionChips
-                suggestions={suggestions}
-                selected={[]}
-                onToggle={(chip) => {
-                  handleSendInternal(chip);
-                }}
-              />
-            </div>
-          )}
-          <TextInput
-            avatarName={avatarName}
-            onSend={handleSend}
-            onMicClick={handleMicClick}
-            isListening={avatarState === 'listening' || liveMode}
-            value={inputValue}
-            onValueChange={setInputValue}
-          />
-        </div>
+  const centerStage = (
+    <div className="flex flex-1 flex-col items-center justify-between">
+      <div className="flex w-full items-center justify-end gap-2 px-4 pt-3">
+        <button
+          type="button"
+          onClick={handleToggleAuditLog}
+          aria-label="Action History"
+          aria-pressed={showAuditLog}
+          className={`min-h-8 min-w-8 rounded-lg border px-3 py-1.5 text-caption font-medium transition-colors ${
+            showAuditLog
+              ? 'border-primary bg-primary text-white'
+              : 'border-text-muted-on-dark/40 bg-surface-muted text-text-on-dark hover:border-primary'
+          }`}
+        >
+          Action History
+        </button>
+        <button
+          type="button"
+          onClick={handleToggleActivityFeed}
+          aria-label="Activity"
+          aria-pressed={isActivityOpen}
+          className={`min-h-8 min-w-8 rounded-lg border px-3 py-1.5 text-caption font-medium transition-colors ${
+            isActivityOpen
+              ? 'border-primary bg-primary text-white'
+              : 'border-text-muted-on-dark/40 bg-surface-muted text-text-on-dark hover:border-primary'
+          }`}
+        >
+          Activity
+        </button>
       </div>
 
-      {/* FR57-59 — Question Card Stack or Menu Panel (right panel) */}
+      <div className="flex flex-1 flex-col items-center justify-center gap-4">
+        <AvatarCanvas state={avatarState} riveAssetPath={riveAssetPath} accentColor={accentColor} />
+        <StatusIndicator state={avatarState} />
+        <CaptionBar text={caption} visible={isCaptionVisible} />
+
+        {/* FR37 — Stop talking button (visible when avatar is speaking or thinking) */}
+        {isTalkingOrThinking && (
+          <button
+            type="button"
+            onClick={handleStopTalking}
+            aria-label="Stop talking"
+            className="rounded-lg border border-danger bg-danger/20 px-4 py-2 text-small font-medium text-danger transition-colors hover:bg-danger/40"
+          >
+            ⏹ Stop
+          </button>
+        )}
+
+        {!sttSupported && (
+          <p className="text-small text-danger">
+            Speech recognition unavailable — check DevTools console for details
+          </p>
+        )}
+
+        {/* Network status warning */}
+        {!isOnline && (
+          <p className="text-small text-danger" role="alert">
+            Connection lost — waiting for network...
+          </p>
+        )}
+
+        {liveMode && avatarState !== 'speaking' && avatarState !== 'thinking' && (
+          <p className="animate-pulse text-caption text-primary">
+            Live mode — speak naturally, click mic to stop
+          </p>
+        )}
+      </div>
+
+      {/* Bottom: suggestion chips + attach button + text input + mic */}
+      <div className="w-full max-w-2xl pb-6">
+        {suggestions.length > 0 && (
+          <div className="px-4 pb-2">
+            <SuggestionChips
+              suggestions={suggestions}
+              selected={[]}
+              onToggle={(chip) => {
+                handleSendInternal(chip);
+              }}
+            />
+          </div>
+        )}
+        <div className="flex items-end gap-1">
+          <button
+            type="button"
+            onClick={() => {
+              void handleAttachFile();
+            }}
+            aria-label="Attach file"
+            title="Attach file"
+            className="mb-4 ml-4 flex h-10 min-h-8 w-10 min-w-8 shrink-0 items-center justify-center rounded-lg border border-text-muted-on-dark bg-surface-muted text-text-on-dark transition-colors hover:border-primary hover:text-primary"
+          >
+            📎
+          </button>
+          <div className="min-w-0 flex-1">
+            <TextInput
+              avatarName={avatarName}
+              onSend={handleSend}
+              onMicClick={handleMicClick}
+              isListening={avatarState === 'listening' || liveMode}
+              value={inputValue}
+              onValueChange={setInputValue}
+            />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+
+  const rightPanel = showAuditLog ? (
+    <div className="h-full w-full overflow-y-auto border-l border-stage-bg bg-surface-muted">
+      <AuditLog
+        entries={auditEntries}
+        onClose={() => {
+          setShowAuditLog(false);
+        }}
+        onRefresh={refreshAuditHistory}
+      />
+    </div>
+  ) : hasOutput ? (
+    <div className="flex h-full w-full flex-col overflow-hidden border-l border-stage-bg bg-surface-muted">
+      {/* FR57-59 — Question Card Stack or Menu Panel */}
       {activeQuestionSet !== null && (
-        <div className="h-full w-[380px] shrink-0 border-l border-stage-bg">
+        <div className="min-h-0 flex-1 overflow-y-auto">
           {activeQuestionSet.kind === 'menu' ? (
             <ActionPanel
               title={`${avatarName}'s Menu`}
@@ -912,20 +1231,23 @@ export function ConversationView({
         </div>
       )}
 
-      {/* OutputPanel for display modes (documents, task progress, etc.) */}
+      {/* OutputPanel for display modes (documents, task progress, plan preview, activity feed) */}
       {displayMode.mode !== 'none' && (
-        <div className="h-full shrink-0 border-l border-stage-bg">
+        <div className="min-h-0 flex-1 overflow-y-auto border-t border-stage-bg first:border-t-0">
           <OutputPanel
             mode={displayMode.mode}
             data={displayMode.data}
-            onClose={displayMode.clear}
+            onClose={() => {
+              displayModeRef.current = 'none';
+              displayMode.clear();
+            }}
           />
         </div>
       )}
 
       {/* Document panel for long markdown content (legacy — before OutputPanel routing) */}
       {activeDocument !== null && displayMode.mode === 'none' && (
-        <div className="h-full w-[480px] shrink-0 border-l border-stage-bg bg-surface-muted">
+        <div className="min-h-0 flex-1 overflow-y-auto border-t border-stage-bg first:border-t-0">
           <DocumentView
             markdown={activeDocument}
             onDismiss={() => {
@@ -935,5 +1257,24 @@ export function ConversationView({
         </div>
       )}
     </div>
+  ) : null;
+
+  return (
+    <>
+      <FileDropZone
+        onFilesDropped={handleFilesAttached}
+        onUnsupportedFiles={handleUnsupportedFiles}
+      >
+        <AppLayout
+          mode={layoutMode}
+          leftPanel={leftPanel}
+          centerStage={centerStage}
+          rightPanel={rightPanel}
+        />
+      </FileDropZone>
+      {trustAssessment !== null && (
+        <WorkspaceTrustDialog assessment={trustAssessment} onDecision={handleTrustDecision} />
+      )}
+    </>
   );
 }

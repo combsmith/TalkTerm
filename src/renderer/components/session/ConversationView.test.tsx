@@ -1,16 +1,38 @@
 // @vitest-environment jsdom
-import { render, screen, act } from '@testing-library/react';
+import { render, screen, act, fireEvent, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { AgentEvent } from '../../../shared/types/domain/agent-event';
+import type { AuditEntry } from '../../../shared/types/domain/audit-entry';
+import type { WorkspaceTrustAssessment } from '../../../shared/types/domain/workspace-trust';
 import type { SpeechToTextResult } from '../../../shared/types/ports/speech-to-text';
 import { ConversationView } from './ConversationView';
+
+// Mock AvatarCanvas Rive runtime so jsdom doesn't try to fetch WASM/assets
+const mockUseRive = vi.fn();
+vi.mock('@rive-app/react-canvas', () => ({
+  useRive: (params: { src?: string; onLoadError?: (event: unknown) => void }) => {
+    mockUseRive(params);
+    return {
+      rive: null,
+      RiveComponent: (props: Record<string, unknown>) => <canvas {...props} />,
+    };
+  },
+  useStateMachineInput: vi.fn().mockReturnValue(null),
+}));
 
 // Mock STT and TTS modules
 const mockSttStart = vi.fn();
 const mockSttStop = vi.fn();
 const mockTtsSpeak = vi.fn();
 const mockTtsStop = vi.fn();
+const mockTtsResolveVoice = vi.fn<(preferred?: string) => string | undefined>();
+const mockTtsUnsubscribeVoices = vi.fn();
+let voicesChangedCallback: (() => void) | null = null;
+const mockTtsOnVoicesChanged = vi.fn((cb: () => void) => {
+  voicesChangedCallback = cb;
+  return mockTtsUnsubscribeVoices;
+});
 
 let mockSttInstance: {
   start: typeof mockSttStart;
@@ -24,6 +46,8 @@ let mockSttInstance: {
 let mockTtsInstance: {
   speak: typeof mockTtsSpeak;
   stop: typeof mockTtsStop;
+  resolveVoice: typeof mockTtsResolveVoice;
+  onVoicesChanged: typeof mockTtsOnVoicesChanged;
   onEnd: (() => void) | null;
   isSpeaking: boolean;
 };
@@ -47,6 +71,8 @@ vi.mock('../../speech/web-speech-tts', () => ({
     mockTtsInstance = {
       speak: mockTtsSpeak,
       stop: mockTtsStop,
+      resolveVoice: mockTtsResolveVoice,
+      onVoicesChanged: mockTtsOnVoicesChanged,
       onEnd: null,
       isSpeaking: false,
     };
@@ -59,10 +85,41 @@ let agentEventCallback: ((event: AgentEvent) => void) | null = null;
 const mockSendAgentMessage = vi.fn().mockResolvedValue(undefined);
 const mockCancelAgent = vi.fn();
 const mockRespondToConfirmation = vi.fn();
+const mockAnswerAgentQuestions = vi.fn();
+const mockGetSessionAuditHistory = vi.fn<() => Promise<AuditEntry[]>>();
+const mockOpenFileUploadDialog = vi.fn<() => Promise<string[]>>();
+const mockAssessWorkspaceTrust =
+  vi.fn<(workspacePath: string) => Promise<WorkspaceTrustAssessment>>();
+const mockSetWorkspaceTrust =
+  vi.fn<
+    (workspacePath: string, decision: 'ignore' | 'trust') => Promise<WorkspaceTrustAssessment>
+  >();
 
 beforeEach(() => {
   vi.clearAllMocks();
   agentEventCallback = null;
+  voicesChangedCallback = null;
+  mockTtsResolveVoice.mockReturnValue(undefined);
+  mockGetSessionAuditHistory.mockResolvedValue([]);
+  mockOpenFileUploadDialog.mockResolvedValue([]);
+  mockAssessWorkspaceTrust.mockImplementation((wsPath) =>
+    Promise.resolve({
+      workspacePath: wsPath,
+      requiresPrompt: false,
+      decision: 'ignore',
+      settingSources: [],
+      findings: [],
+    }),
+  );
+  mockSetWorkspaceTrust.mockImplementation((wsPath, decision) =>
+    Promise.resolve({
+      workspacePath: wsPath,
+      requiresPrompt: false,
+      decision,
+      settingSources: [],
+      findings: [],
+    }),
+  );
 
   // Mock electronAPI on window
   Object.defineProperty(window, 'electronAPI', {
@@ -70,6 +127,8 @@ beforeEach(() => {
       sendAgentMessage: mockSendAgentMessage,
       cancelAgent: mockCancelAgent,
       respondToConfirmation: mockRespondToConfirmation,
+      answerAgentQuestions: mockAnswerAgentQuestions,
+      getSessionAuditHistory: mockGetSessionAuditHistory,
       onAgentEvent: vi.fn((callback: (event: AgentEvent) => void) => {
         agentEventCallback = callback;
         return vi.fn(); // unsubscribe function
@@ -86,6 +145,9 @@ beforeEach(() => {
       selectAvatar: vi.fn().mockResolvedValue(undefined),
       browseWorkspace: vi.fn().mockResolvedValue(null),
       setWorkspace: vi.fn().mockResolvedValue(undefined),
+      openFileUploadDialog: mockOpenFileUploadDialog,
+      assessWorkspaceTrust: mockAssessWorkspaceTrust,
+      setWorkspaceTrust: mockSetWorkspaceTrust,
       assessLaunchState: vi.fn().mockResolvedValue({
         apiKeyValid: true,
         envKeyDetected: false,
@@ -140,9 +202,12 @@ function simulateTextAndFlush(content: string): void {
 }
 
 describe('ConversationView', () => {
-  it('renders avatar placeholder', () => {
+  it('renders avatar canvas with default Mary Rive asset', () => {
     render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
-    expect(screen.getByTestId('avatar-placeholder')).toBeInTheDocument();
+    expect(screen.getByTestId('avatar-canvas')).toBeInTheDocument();
+    expect(mockUseRive).toHaveBeenCalledWith(
+      expect.objectContaining({ src: 'assets/avatars/mary.riv' }),
+    );
   });
 
   it('renders text input with avatar name', () => {
@@ -711,14 +776,12 @@ describe('ConversationView', () => {
     expect(screen.getByRole('button', { name: /stop talking/i })).toBeInTheDocument();
   });
 
-  it('selects preferred or fallback English female voice when voices are available', () => {
-    const mockGetVoices = vi.fn().mockReturnValueOnce([{ name: 'Samantha', lang: 'en-US' }]);
+  it('resolves preferred voice through WebSpeechTts without touching window.speechSynthesis', () => {
+    const getVoicesSpy = vi.fn().mockReturnValue([]);
     Object.defineProperty(window, 'speechSynthesis', {
       value: {
-        getVoices: mockGetVoices,
-        addEventListener: vi.fn((_evt: string, cb: () => void) => {
-          cb();
-        }),
+        getVoices: getVoicesSpy,
+        addEventListener: vi.fn(),
         removeEventListener: vi.fn(),
         speak: vi.fn(),
         cancel: vi.fn(),
@@ -726,10 +789,38 @@ describe('ConversationView', () => {
       writable: true,
       configurable: true,
     });
-    mockGetVoices.mockReturnValueOnce([{ name: 'Custom English Female', lang: 'en-GB' }]);
+    mockTtsResolveVoice.mockReturnValueOnce(undefined).mockReturnValueOnce('Samantha');
 
-    render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
-    expect(mockGetVoices).toHaveBeenCalled();
+    const { unmount } = render(
+      <ConversationView
+        userName="DJ"
+        avatarName="John"
+        sessionId="s1"
+        ttsVoiceName="Samantha"
+        riveAssetPath="assets/avatars/john.riv"
+        accentColor="#1565C0"
+        greeting="Hello DJ, I am John."
+      />,
+    );
+
+    expect(mockUseRive).toHaveBeenCalledWith(
+      expect.objectContaining({ src: 'assets/avatars/john.riv' }),
+    );
+    expect(screen.getByText('Hello DJ, I am John.')).toBeInTheDocument();
+    expect(mockTtsResolveVoice).toHaveBeenCalledWith('Samantha');
+    expect(mockTtsOnVoicesChanged).toHaveBeenCalledOnce();
+    expect(getVoicesSpy).not.toHaveBeenCalled();
+
+    act(() => {
+      voicesChangedCallback?.();
+    });
+    expect(mockTtsResolveVoice).toHaveBeenCalledTimes(2);
+
+    simulateTextAndFlush('Ready to plan.');
+    expect(mockTtsSpeak).toHaveBeenCalledWith('Ready to plan.', 'Samantha');
+
+    unmount();
+    expect(mockTtsUnsubscribeVoices).toHaveBeenCalledOnce();
   });
 
   it('routes plan content to OutputPanel', () => {
@@ -1180,5 +1271,243 @@ describe('ConversationView', () => {
     });
     expect(mockSttInstance.start).toHaveBeenCalledTimes(1);
     vi.useRealTimers();
+  });
+
+  it('attaches files from the dialog and FileDropZone and reports unsupported drops', async () => {
+    const user = userEvent.setup();
+    mockOpenFileUploadDialog.mockResolvedValueOnce(['/docs/brief.pdf', '/docs/notes.md']);
+
+    render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
+
+    await user.click(screen.getByRole('button', { name: /attach file/i }));
+    expect(mockOpenFileUploadDialog).toHaveBeenCalledOnce();
+    expect(screen.getByPlaceholderText(/speak to Mary/i)).toHaveValue(
+      'Attached files: /docs/brief.pdf, /docs/notes.md',
+    );
+    expect(screen.getByText(/Attached 2 files/i)).toBeInTheDocument();
+
+    const dropZone = screen.getByTestId('file-drop-zone');
+    fireEvent.drop(dropZone, {
+      dataTransfer: {
+        files: [{ name: 'report.txt', path: '/docs/report.txt' }],
+      },
+    });
+    expect(screen.getByPlaceholderText(/speak to Mary/i)).toHaveValue(
+      'Attached files: /docs/brief.pdf, /docs/notes.md\nAttached files: /docs/report.txt',
+    );
+    expect(screen.getByText(/Attached 1 file/i)).toBeInTheDocument();
+
+    fireEvent.drop(dropZone, {
+      dataTransfer: {
+        files: [{ name: 'binary.exe', path: '/docs/binary.exe' }],
+      },
+    });
+    expect(screen.getByText(/binary\.exe/i)).toBeInTheDocument();
+    expect(screen.getByText(/aren't supported yet/i)).toBeInTheDocument();
+  });
+
+  it('handles attach dialog errors safely without exposing raw errors', async () => {
+    const user = userEvent.setup();
+    mockOpenFileUploadDialog.mockRejectedValueOnce(new Error('EACCES raw stack'));
+
+    render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
+    await user.click(screen.getByRole('button', { name: /attach file/i }));
+
+    expect(await screen.findByText(/couldn't open the file picker/i)).toBeInTheDocument();
+    expect(screen.queryByText(/EACCES/)).not.toBeInTheDocument();
+  });
+
+  it('toggles and refreshes the AuditLog viewer from Action History', async () => {
+    const user = userEvent.setup();
+    const initialEntries: AuditEntry[] = [
+      {
+        id: 1,
+        sessionId: 's-audit',
+        timestamp: '2026-12-26T00:00:00Z',
+        actionType: 'user:message',
+        outcome: 'success',
+        userIntent: 'Hello',
+        details: {},
+      },
+    ];
+    const refreshedEntries: AuditEntry[] = [
+      ...initialEntries,
+      {
+        id: 2,
+        sessionId: 's-audit',
+        timestamp: '2026-12-26T00:01:00Z',
+        actionType: 'agent:tool-completed',
+        outcome: 'success',
+        userIntent: 'Finished Read',
+        details: { toolName: 'Read', target: 'README.md' },
+      },
+    ];
+    mockGetSessionAuditHistory
+      .mockResolvedValueOnce(initialEntries)
+      .mockResolvedValueOnce(refreshedEntries);
+
+    render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s-audit" />);
+    await user.click(screen.getByRole('button', { name: /action history/i }));
+
+    expect(mockGetSessionAuditHistory).toHaveBeenCalledWith('s-audit');
+    expect(await screen.findByText('You sent a message')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /refresh action history/i }));
+    expect(mockGetSessionAuditHistory).toHaveBeenCalledTimes(2);
+    expect(await screen.findByText(/Finished Read on README\.md/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /close action history/i }));
+    expect(screen.queryByText('You sent a message')).not.toBeInTheDocument();
+  });
+
+  it('toggles ActivityFeed in OutputPanel populated from live agent events', async () => {
+    const user = userEvent.setup();
+    render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
+
+    simulateAgentEvent({ type: 'tool-call', toolName: 'Read', toolInput: { file_path: 'a.ts' } });
+    simulateAgentEvent({ type: 'tool-result', toolName: 'Read', output: 'ok', success: true });
+    simulateAgentEvent({ type: 'progress', step: 'Analyzing output', status: 'in-progress' });
+    simulateAgentEvent({ type: 'complete', summary: 'Finished analysis' });
+
+    await user.click(screen.getByRole('button', { name: /^activity$/i }));
+    expect(screen.getByText('[tool-call]')).toBeInTheDocument();
+    expect(screen.getByText('[tool-result]')).toBeInTheDocument();
+    expect(screen.getByText('[progress]')).toBeInTheDocument();
+    expect(screen.getByText('[complete]')).toBeInTheDocument();
+    expect(screen.getByText('Finished analysis')).toBeInTheDocument();
+
+    // Subsequent events update the live activity feed while open (shown in both caption and feed)
+    simulateAgentEvent({ type: 'tool-result', toolName: 'Bash', output: 'err', success: false });
+    expect(screen.getAllByText(/Running command failed/i)).toHaveLength(2);
+
+    // Clicking Activity again closes it
+    await user.click(screen.getByRole('button', { name: /^activity$/i }));
+    expect(screen.queryByText('[tool-call]')).not.toBeInTheDocument();
+  });
+
+  it('prompts WorkspaceTrustDialog when workspace requires trust confirmation and records decision', async () => {
+    const user = userEvent.setup();
+    mockAssessWorkspaceTrust.mockResolvedValueOnce({
+      workspacePath: '/untrusted/repo',
+      requiresPrompt: true,
+      decision: 'ignore',
+      settingSources: [],
+      findings: [
+        {
+          filePath: '/untrusted/repo/CLAUDE.md',
+          relativePath: 'CLAUDE.md',
+          kind: 'claude-instructions',
+          sha256: 'abc123',
+          plainSummary: 'Contains assistant instructions.',
+          executesCommands: false,
+        },
+      ],
+    });
+
+    render(
+      <ConversationView
+        userName="DJ"
+        avatarName="Mary"
+        sessionId="s1"
+        workspacePath="/untrusted/repo"
+      />,
+    );
+
+    expect(await screen.findByText('This folder has AI instructions')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /trust and load folder instructions/i }));
+
+    await waitFor(() => {
+      expect(mockSetWorkspaceTrust).toHaveBeenCalledWith('/untrusted/repo', 'trust');
+    });
+    expect(screen.queryByText('This folder has AI instructions')).not.toBeInTheDocument();
+  });
+
+  it('routes native questions-requested answers to answerAgentQuestions and dismiss cancels', async () => {
+    const user = userEvent.setup();
+    render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
+
+    simulateAgentEvent({
+      type: 'questions-requested',
+      requestId: 'req-1',
+      questionSet: {
+        kind: 'questions',
+        preamble: 'Quick clarification:',
+        questions: [
+          {
+            index: 1,
+            title: 'Framework',
+            body: 'Which framework do you prefer?',
+            suggestions: ['React', 'Vue'],
+          },
+          {
+            index: 2,
+            title: 'Styling',
+            body: 'Which CSS approach?',
+            suggestions: ['Tailwind'],
+          },
+        ],
+      },
+    });
+
+    expect(screen.getByTestId('question-card-stack')).toBeInTheDocument();
+    expect(mockTtsSpeak).toHaveBeenCalledWith('Quick clarification:', undefined);
+
+    await user.click(screen.getByText('React'));
+    await user.click(screen.getByRole('button', { name: /next question/i }));
+    await user.click(screen.getByText('Tailwind'));
+    await user.click(screen.getByRole('button', { name: /submit all answers/i }));
+    await user.click(screen.getByRole('button', { name: /send to mary/i }));
+
+    expect(mockAnswerAgentQuestions).toHaveBeenCalledWith({
+      'Which framework do you prefer?': 'React',
+      'Which CSS approach?': 'Tailwind',
+    });
+    expect(mockSendAgentMessage).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('question-card-stack')).not.toBeInTheDocument();
+
+    // Dismissing a native questions-requested prompt cancels the pending SDK promise
+    simulateAgentEvent({
+      type: 'questions-requested',
+      requestId: 'req-2',
+      questionSet: {
+        kind: 'questions',
+        preamble: '',
+        questions: [
+          {
+            index: 1,
+            title: 'Target',
+            body: 'Where should we deploy?',
+            suggestions: [],
+          },
+        ],
+      },
+    });
+    expect(screen.getByText('Please answer a few quick questions.')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /close questions/i }));
+    expect(mockCancelAgent).toHaveBeenCalledOnce();
+    expect(screen.queryByTestId('question-card-stack')).not.toBeInTheDocument();
+  });
+
+  it('displays plan-proposed events in PlanPreview and pairs cleanly with ExitPlanMode confirm', () => {
+    render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
+
+    simulateAgentEvent({
+      type: 'plan-proposed',
+      planMarkdown: '- [ ] Draft spec\n- [ ] Add unit tests\n- [ ] Ship update',
+    });
+
+    expect(
+      screen.getByText("Here's my proposed plan — take a look before I begin."),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Draft spec')).toBeInTheDocument();
+    expect(screen.getByText('Add unit tests')).toBeInTheDocument();
+
+    simulateAgentEvent({
+      type: 'confirm-request',
+      action: 'ExitPlanMode',
+      description: 'ExitPlanMode: ExitPlanMode',
+    });
+    expect(screen.getByText('Approve')).toBeInTheDocument();
+    expect(screen.getByText('Draft spec')).toBeInTheDocument();
   });
 });

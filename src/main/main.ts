@@ -12,6 +12,7 @@ import { SettingsIPCHandler } from './ipc/settings-ipc-handler';
 import { SpeechIPCHandler } from './ipc/speech-ipc-handler';
 import { checkAdminPrivileges, type AdminCheckResult } from './security/admin-check';
 import { SafeStorageKeyManager } from './security/safe-storage-key-manager';
+import { WorkspaceTrustScanner } from './security/workspace-trust-scanner';
 import { SherpaOnnxStt } from './speech/sherpa-onnx-stt';
 import { initializeDatabase, type Database } from './storage/database-initializer';
 import { ElectronConfigStore } from './storage/electron-config-store';
@@ -177,6 +178,7 @@ function bootstrap(): void {
   const auditRepo = new SqliteAuditRepository(db);
   const memoryStore = new MemoryIndexStore(db);
   const configStore = new ElectronConfigStore(path.join(userDataDir, 'config.json'));
+  const trustScanner = new WorkspaceTrustScanner(configStore, auditRepo);
 
   // 3. Security — use Electron's safeStorage for API key encryption, persisted in configStore
   const keyManager = new SafeStorageKeyManager(
@@ -219,13 +221,32 @@ function bootstrap(): void {
     },
     // Bundled BMAD assets: shipped via forge `extraResource` when packaged; the checkout root in dev
     (): readonly string[] => [app.isPackaged ? process.resourcesPath : app.getAppPath()],
+    (workspacePath?: string): readonly ('user' | 'project' | 'local')[] =>
+      workspacePath !== undefined && workspacePath !== ''
+        ? trustScanner.assess(workspacePath).settingSources
+        : [],
+    (): string => {
+      const profile = configStore.get('userProfile') as
+        | { avatarPersonaId?: string | null }
+        | undefined;
+      return profile?.avatarPersonaId !== undefined &&
+        profile.avatarPersonaId !== null &&
+        profile.avatarPersonaId !== ''
+        ? profile.avatarPersonaId
+        : 'mary';
+    },
   );
   const agentRouter = new AgentMessageRouter(agentBackend);
 
   // 5. IPC handlers — register with ipcMain
   // eslint-disable-next-line @typescript-eslint/no-require-imports -- dynamic require for ipcMain in composition root
   const { ipcMain } = require('electron') as typeof import('electron');
-  const agentHandler = new AgentIPCHandler(agentRouter, getActiveWebContents, sessionRepo);
+  const agentHandler = new AgentIPCHandler(
+    agentRouter,
+    getActiveWebContents,
+    sessionRepo,
+    auditRepo,
+  );
   const settingsHandler = new SettingsIPCHandler(
     keyManager,
     configStore,
@@ -251,6 +272,14 @@ function bootstrap(): void {
         return { valid: true };
       }
     },
+    async () => {
+      const result = await dialog.showOpenDialog({
+        properties: ['openFile', 'multiSelections'],
+        filters: [{ name: 'Documents', extensions: ['pdf', 'txt', 'md', 'docx', 'csv', 'json'] }],
+      });
+      return result.canceled ? [] : result.filePaths;
+    },
+    trustScanner,
   );
   const sessionHandler = new SessionIPCHandler(sessionRepo, configStore, keyManager, agentRouter);
   const sherpaOnnxStt = new SherpaOnnxStt();
