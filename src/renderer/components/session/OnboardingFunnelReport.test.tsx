@@ -140,4 +140,57 @@ describe('OnboardingFunnelReport', () => {
     await user.keyboard('{Escape}');
     expect(onClose).toHaveBeenCalledTimes(2);
   });
+
+  it('focuses Close on mount, traps Tab and Shift+Tab inside the dialog, and restores focus on unmount', async () => {
+    const user = userEvent.setup();
+    const trigger = document.createElement('button');
+    trigger.textContent = 'Open metrics';
+    document.body.appendChild(trigger);
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+
+    const { unmount } = render(<OnboardingFunnelReport events={[]} onClose={vi.fn()} />);
+
+    const closeButton = screen.getByRole<HTMLButtonElement>('button', { name: /close/i });
+    expect(document.activeElement).toBe(closeButton);
+
+    // Single focusable element wraps Tab and Shift+Tab back to Close.
+    await user.tab();
+    expect(document.activeElement).toBe(closeButton);
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(closeButton);
+
+    // If focus escapes outside the dialog, Tab/Shift+Tab pull it back in.
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+    await user.tab();
+    expect(document.activeElement).toBe(closeButton);
+
+    trigger.focus();
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(closeButton);
+
+    // With multiple focusable elements, Tab wraps last->first and Shift+Tab wraps first->last.
+    const dialog = screen.getByRole('dialog');
+    const secondButton = document.createElement('button');
+    secondButton.textContent = 'Secondary action';
+    dialog.appendChild(secondButton);
+
+    closeButton.focus();
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(secondButton);
+    await user.tab();
+    expect(document.activeElement).toBe(closeButton);
+
+    // When no enabled focusable elements remain, Tab is prevented from escaping.
+    secondButton.remove();
+    closeButton.disabled = true;
+    const tabEvent = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    document.dispatchEvent(tabEvent);
+    expect(tabEvent.defaultPrevented).toBe(true);
+
+    unmount();
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
+  });
 });

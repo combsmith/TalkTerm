@@ -66,7 +66,13 @@ async function getCurrentScreen(p: Page): Promise<string> {
     )
       return 'avatar';
     if (text.includes('project') || text.includes('Connect')) return 'workspace';
-    if (text.includes('Loading') || text.includes('Welcome')) return 'greeting';
+    if (text.includes('Loading') || text.includes('Welcome') || text.includes('Hey'))
+      return 'greeting';
+  }
+  // Check for guided tutorial before text input (TutorialSessionView also renders a textarea)
+  const skipTutorialBtn = p.getByRole('button', { name: /skip tutorial/i });
+  if (await skipTutorialBtn.isVisible().catch(() => false)) {
+    return 'tutorial';
   }
   // Check for conversation view — has the text input
   const input = p.locator('textarea, input[type="text"]').first();
@@ -88,6 +94,14 @@ async function completeSetupFlow(p: Page): Promise<void> {
     const screen = await getCurrentScreen(p);
 
     if (screen === 'conversation') return;
+    if (screen === 'tutorial') {
+      const skipTutorialBtn = p.getByRole('button', { name: /skip tutorial/i });
+      if (await skipTutorialBtn.isVisible().catch(() => false)) {
+        await skipTutorialBtn.click();
+      }
+      await skipTutorialBtn.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
+      continue;
+    }
     if (screen === 'greeting') {
       await p
         .locator('h1')

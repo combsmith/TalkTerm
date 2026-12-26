@@ -373,6 +373,14 @@ async function completeSetupToConversation(p: Page): Promise<void> {
     const heading = p.locator('h1').first();
     const headingText = await heading.textContent().catch(() => '');
 
+    // Skip guided tutorial before checking textarea (TutorialSessionView also renders a textarea)
+    const skipTutorialBtn = p.getByRole('button', { name: /skip tutorial/i });
+    if (await skipTutorialBtn.isVisible().catch(() => false)) {
+      await skipTutorialBtn.click();
+      await skipTutorialBtn.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
+      continue;
+    }
+
     // Already in conversation?
     const textarea = p.locator(SEL.textInput).first();
     if (await textarea.isVisible().catch(() => false)) return;

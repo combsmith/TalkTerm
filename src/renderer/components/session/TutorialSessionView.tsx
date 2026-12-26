@@ -59,7 +59,10 @@ export function TutorialSessionView({
   const userId = userName.trim() !== '' ? userName.trim() : 'anonymous';
   const firstLaunchAtRef = useRef(firstLaunchAt ?? new Date().toISOString());
   const brainstormInputRef = useRef('');
+  const currentStepIndexRef = useRef<number | null>(null);
   const latestArtifactRef = useRef<TutorialArtifact | null>(null);
+  const stepHeadingRef = useRef<HTMLHeadingElement>(null);
+  const previousStepIndexRef = useRef<number | null>(null);
   const sttRef = useRef<IpcSpeechStt | null>(null);
   const ttsRef = useRef<WebSpeechTts | null>(null);
   const voiceRef = useRef<string | undefined>(undefined);
@@ -103,6 +106,7 @@ export function TutorialSessionView({
     return () => {
       stt.stop();
       tts.stop();
+      setAvatarState('ready');
     };
   }, []);
 
@@ -176,6 +180,26 @@ export function TutorialSessionView({
     onSpeakPrompt: handleSpeakPrompt,
   });
 
+  currentStepIndexRef.current = currentStep?.index ?? null;
+
+  useEffect(() => {
+    sttRef.current?.stop();
+    setIsListening(false);
+    setAvatarState((prev) => (prev === 'listening' ? 'ready' : prev));
+    setCaption((prev) => (prev === 'Listening...' ? null : prev));
+  }, [state.currentStepIndex]);
+
+  useEffect(() => {
+    if (previousStepIndexRef.current === null) {
+      previousStepIndexRef.current = state.currentStepIndex;
+      return;
+    }
+    if (previousStepIndexRef.current !== state.currentStepIndex) {
+      previousStepIndexRef.current = state.currentStepIndex;
+      stepHeadingRef.current?.focus();
+    }
+  }, [state.currentStepIndex]);
+
   const handleMicUnavailable = useCallback((): void => {
     sttRef.current?.stop();
     setIsListening(false);
@@ -220,6 +244,7 @@ export function TutorialSessionView({
       stt.stop();
       setIsListening(false);
       setAvatarState('ready');
+      setCaption(null);
       return;
     }
 
@@ -245,7 +270,8 @@ export function TutorialSessionView({
         stt.stop();
         setIsListening(false);
         setAvatarState('ready');
-        if (currentStep?.index === 3) {
+        setCaption(null);
+        if (currentStepIndexRef.current === 3) {
           brainstormInputRef.current = transcript;
         }
         submitInteraction({ mode: 'voice', value: transcript });
@@ -259,19 +285,14 @@ export function TutorialSessionView({
     stt.onEnd = (): void => {
       setIsListening(false);
       setAvatarState('ready');
+      setCaption((prev) => (prev === 'Listening...' ? null : prev));
     };
 
     stt.start();
     setIsListening(true);
     setAvatarState('listening');
     setCaption('Listening...');
-  }, [
-    currentStep?.index,
-    handleMicUnavailable,
-    isListening,
-    state.micAvailable,
-    submitInteraction,
-  ]);
+  }, [handleMicUnavailable, isListening, state.micAvailable, submitInteraction]);
 
   const showActionCards =
     currentStep?.expectedInteraction === 'action-card' && currentStep.actionCards !== undefined;
@@ -344,7 +365,11 @@ export function TutorialSessionView({
               Back
             </button>
           )}
-          <span className="text-caption font-medium text-text-muted-on-dark">
+          <span
+            role="status"
+            aria-live="polite"
+            className="text-caption font-medium text-text-muted-on-dark"
+          >
             Step {String(stepNumber)} of {String(totalSteps)}
             {currentStep !== null ? ` · ${currentStep.title}` : ''}
           </span>
@@ -359,12 +384,21 @@ export function TutorialSessionView({
       </div>
 
       <div className="flex flex-1 flex-col items-center justify-center gap-4 px-4">
+        <h1
+          ref={stepHeadingRef}
+          tabIndex={-1}
+          className="text-title font-semibold text-text-on-dark outline-none"
+        >
+          {currentStep !== null ? currentStep.title : 'Tutorial complete'}
+        </h1>
         <AvatarCanvas
           state={avatarState}
           accentColor={accentColor}
           {...(riveAssetPath !== undefined ? { riveAssetPath } : {})}
         />
-        <CaptionBar text={caption ?? currentStep?.avatarPrompt ?? null} visible={true} />
+        <div aria-live="polite" aria-atomic="true">
+          <CaptionBar text={caption ?? currentStep?.avatarPrompt ?? null} visible={true} />
+        </div>
 
         {showContinueButton && (
           <button

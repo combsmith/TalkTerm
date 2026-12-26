@@ -1869,17 +1869,11 @@ describe('ConversationView', () => {
       .mockResolvedValueOnce(unverifiedAssessment);
     mockSetWorkspaceTrust.mockResolvedValueOnce(unverifiedAssessment);
 
-=======
-  it('displays initialArtifact in OutputPanel, supports Replay tutorial, and toggles Onboarding metrics', async () => {
-    const user = userEvent.setup();
-    const onReplayTutorial = vi.fn();
->>>>>>> bde72a3 (feat(onboarding): implement 5-step guided tutorial UI, persistence, and telemetry (#336, #333))
     render(
       <ConversationView
         userName="DJ"
         avatarName="Mary"
         sessionId="s1"
-<<<<<<< HEAD
         workspacePath="/unverified/repo"
       />,
     );
@@ -2016,5 +2010,113 @@ describe('ConversationView', () => {
     expect(screen.getByRole('dialog')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /^close$/i }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('cancels active speech, agent turn, live mode, confirm, and questions before invoking onReplayTutorial', async () => {
+    const user = userEvent.setup();
+    const onReplayTutorial = vi.fn();
+
+    // 1. Idle state — does not call cancelAgent
+    const first = render(
+      <ConversationView
+        userName="DJ"
+        avatarName="Mary"
+        sessionId="s1"
+        onReplayTutorial={onReplayTutorial}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: /replay tutorial/i }));
+    expect(mockCancelAgent).not.toHaveBeenCalled();
+    expect(onReplayTutorial).toHaveBeenCalledTimes(1);
+    first.unmount();
+
+    // 2. Active turn + speaking state
+    mockCancelAgent.mockClear();
+    mockTtsStop.mockClear();
+    mockSttStop.mockClear();
+    onReplayTutorial.mockClear();
+    const second = render(
+      <ConversationView
+        userName="DJ"
+        avatarName="Mary"
+        sessionId="s1"
+        onReplayTutorial={onReplayTutorial}
+      />,
+    );
+    simulateTextAndFlush('Still speaking');
+    expect(screen.getByLabelText(/avatar is speaking/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /replay tutorial/i }));
+    expect(mockTtsStop).toHaveBeenCalled();
+    expect(mockSttStop).toHaveBeenCalled();
+    expect(mockCancelAgent).toHaveBeenCalledOnce();
+    expect(onReplayTutorial).toHaveBeenCalledOnce();
+    expect(mockCancelAgent.mock.invocationCallOrder[0]).toBeLessThan(
+      onReplayTutorial.mock.invocationCallOrder[0] ?? 0,
+    );
+    second.unmount();
+
+    // 3. Pending confirmation
+    mockCancelAgent.mockClear();
+    onReplayTutorial.mockClear();
+    const third = render(
+      <ConversationView
+        userName="DJ"
+        avatarName="Mary"
+        sessionId="s1"
+        onReplayTutorial={onReplayTutorial}
+      />,
+    );
+    simulateAgentEvent({
+      type: 'confirm-request',
+      action: 'Bash',
+      description: 'Run destructive command',
+    });
+    await user.click(screen.getByRole('button', { name: /replay tutorial/i }));
+    expect(mockCancelAgent).toHaveBeenCalledOnce();
+    expect(onReplayTutorial).toHaveBeenCalledOnce();
+    third.unmount();
+
+    // 4. Pending native question request
+    mockCancelAgent.mockClear();
+    onReplayTutorial.mockClear();
+    const fourth = render(
+      <ConversationView
+        userName="DJ"
+        avatarName="Mary"
+        sessionId="s1"
+        onReplayTutorial={onReplayTutorial}
+      />,
+    );
+    simulateAgentEvent({
+      type: 'questions-requested',
+      requestId: 'req-replay',
+      questionSet: {
+        kind: 'questions',
+        preamble: '',
+        questions: [{ index: 1, title: 'Scope', body: 'MVP or full?', suggestions: [] }],
+      },
+    });
+    await user.click(screen.getByRole('button', { name: /replay tutorial/i }));
+    expect(mockCancelAgent).toHaveBeenCalledOnce();
+    expect(onReplayTutorial).toHaveBeenCalledOnce();
+    fourth.unmount();
+
+    // 5. Active live mode
+    mockCancelAgent.mockClear();
+    mockSttStop.mockClear();
+    onReplayTutorial.mockClear();
+    render(
+      <ConversationView
+        userName="DJ"
+        avatarName="Mary"
+        sessionId="s1"
+        onReplayTutorial={onReplayTutorial}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: /start recording/i }));
+    await user.click(screen.getByRole('button', { name: /replay tutorial/i }));
+    expect(mockSttStop).toHaveBeenCalled();
+    expect(mockCancelAgent).toHaveBeenCalledOnce();
+    expect(onReplayTutorial).toHaveBeenCalledOnce();
   });
 });

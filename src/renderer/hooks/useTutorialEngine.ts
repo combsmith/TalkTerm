@@ -59,7 +59,96 @@ type TutorialEngineAction =
   | { readonly type: 'tutorial:submit'; readonly event: TutorialInteractionEvent }
   | { readonly type: 'tutorial:back' }
   | { readonly type: 'tutorial:skip' }
-  | { readonly type: 'tutorial:set-mic-available'; readonly micAvailable: boolean };
+  | { readonly type: 'tutorial:set-mic-available'; readonly micAvailable: boolean }
+  | { readonly type: 'tutorial:set-steps'; readonly steps: readonly TutorialStepDefinition[] };
+
+function areActionCardsEqual(
+  left: TutorialStepDefinition['actionCards'],
+  right: TutorialStepDefinition['actionCards'],
+): boolean {
+  if (left === right) {
+    return true;
+  }
+  if (left === undefined || right === undefined || left.length !== right.length) {
+    return false;
+  }
+  for (let i = 0; i < left.length; i += 1) {
+    const leftCard = left[i];
+    const rightCard = right[i];
+    if (
+      leftCard === undefined ||
+      rightCard === undefined ||
+      leftCard.label !== rightCard.label ||
+      leftCard.title !== rightCard.title ||
+      leftCard.description !== rightCard.description
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areStepsEquivalent(
+  current: readonly TutorialStepDefinition[],
+  next: readonly TutorialStepDefinition[],
+): boolean {
+  if (current === next) {
+    return true;
+  }
+  if (current.length !== next.length) {
+    return false;
+  }
+  for (let i = 0; i < current.length; i += 1) {
+    const left = current[i];
+    const right = next[i];
+    if (
+      left === undefined ||
+      right === undefined ||
+      left.id !== right.id ||
+      left.index !== right.index ||
+      left.title !== right.title ||
+      left.avatarPrompt !== right.avatarPrompt ||
+      left.expectedInteraction !== right.expectedInteraction ||
+      left.requiresGeneration !== right.requiresGeneration ||
+      !areActionCardsEqual(left.actionCards, right.actionCards)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function updateTutorialSteps(
+  state: TutorialEngineState,
+  steps: readonly TutorialStepDefinition[],
+): TutorialEngineState {
+  if (areStepsEquivalent(state.steps, steps)) {
+    return state;
+  }
+  const nextSteps = [...steps];
+  if (nextSteps.length === 0) {
+    return {
+      ...state,
+      steps: nextSteps,
+      currentStepIndex: 0,
+      status: 'completed',
+      completedStepIndices: [],
+    };
+  }
+  const maxIndex = nextSteps.length - 1;
+  const nextCurrentStepIndex =
+    state.status === 'idle' ? 0 : Math.min(state.currentStepIndex, maxIndex);
+  const nextCompletedStepIndices =
+    nextSteps.length === state.steps.length
+      ? state.completedStepIndices
+      : state.completedStepIndices.filter((index) => index < nextSteps.length);
+  return {
+    ...state,
+    steps: nextSteps,
+    currentStepIndex: nextCurrentStepIndex,
+    completedStepIndices: nextCompletedStepIndices,
+  };
+}
 
 function initTutorialReducerState(options: UseTutorialEngineOptions): TutorialReducerState {
   const initialEngine = createTutorialEngineState(
@@ -149,6 +238,16 @@ function tutorialEngineReducer(
         engine: nextEngine,
       };
     }
+    case 'tutorial:set-steps': {
+      const nextEngine = updateTutorialSteps(state.engine, action.steps);
+      if (nextEngine === state.engine) {
+        return state;
+      }
+      return {
+        ...state,
+        engine: nextEngine,
+      };
+    }
   }
 }
 
@@ -161,10 +260,19 @@ export function useTutorialEngine(options: UseTutorialEngineOptions): UseTutoria
   const callbacksRef = useRef(options);
   const handledSeqRef = useRef(0);
   const lastSpokenStepKeyRef = useRef<string | null>(null);
+  const prevStepsRef = useRef(options.steps);
 
   useEffect(() => {
     callbacksRef.current = options;
   });
+
+  useEffect(() => {
+    if (prevStepsRef.current === options.steps) {
+      return;
+    }
+    prevStepsRef.current = options.steps;
+    dispatch({ type: 'tutorial:set-steps', steps: options.steps });
+  }, [options.steps]);
 
   useEffect(() => {
     if (options.micAvailable === undefined) {
@@ -196,18 +304,24 @@ export function useTutorialEngine(options: UseTutorialEngineOptions): UseTutoria
   }, [reducerState.lastEvent]);
 
   const currentStep = getCurrentTutorialStep(reducerState.engine);
+  const currentStepId = currentStep?.id ?? null;
+  const currentStepPrompt = currentStep?.avatarPrompt ?? null;
+  const currentStepIndex = reducerState.engine.currentStepIndex;
 
   useEffect(() => {
-    if (currentStep === null) {
+    if (currentStepId === null || currentStepPrompt === null) {
       return;
     }
-    const stepKey = `${String(reducerState.engine.currentStepIndex)}:${currentStep.id}`;
+    const stepKey = `${String(currentStepIndex)}:${currentStepId}`;
     if (lastSpokenStepKeyRef.current === stepKey) {
       return;
     }
     lastSpokenStepKeyRef.current = stepKey;
-    callbacksRef.current.onSpeakPrompt?.(currentStep.avatarPrompt);
-  }, [currentStep, reducerState.engine.currentStepIndex]);
+    callbacksRef.current.onSpeakPrompt?.(currentStepPrompt);
+    return () => {
+      lastSpokenStepKeyRef.current = null;
+    };
+  }, [currentStepId, currentStepIndex, currentStepPrompt]);
 
   const effectiveInteraction =
     currentStep === null
