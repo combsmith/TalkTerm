@@ -849,10 +849,11 @@ export class ClaudeSdkBackend implements AgentBackend {
         workspacePath !== undefined
           ? path.relative(path.resolve(workspacePath), path.resolve(appRoot))
           : '..';
-      const aliasesUntrustedWorkspace =
-        workspacePath !== undefined &&
-        (relToWorkspace === '' ||
-          (!relToWorkspace.startsWith('..') && !path.isAbsolute(relToWorkspace)));
+      const escapesWorkspace =
+        relToWorkspace === '..' ||
+        relToWorkspace.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(relToWorkspace);
+      const aliasesUntrustedWorkspace = workspacePath !== undefined && !escapesWorkspace;
       if (!aliasesUntrustedWorkspace) {
         addCandidate(appRoot);
       }
