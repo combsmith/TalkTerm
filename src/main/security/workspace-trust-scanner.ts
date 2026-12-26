@@ -11,12 +11,15 @@ import type {
 } from '../../shared/types/domain/workspace-trust';
 import type { AuditRepository } from '../../shared/types/ports/audit-repository';
 import type { ConfigStore } from '../storage/electron-config-store';
+import { extractPulledInReferences, isExecutableScriptPath } from './workspace-config-references';
 
 const TRUST_STORE_KEY = 'trustedWorkspaceConfigs';
 const MAX_CONFIG_FILE_BYTES = 256 * 1024;
 const MAX_SCAN_DEPTH = 8;
-const MAX_BMAD_DEPTH = 4;
+const MAX_BMAD_DEPTH = 5;
 const MAX_SCAN_ENTRIES = 1000;
+const MAX_REFERENCE_DEPTH = 5;
+const MAX_REFERENCE_BUDGET = 256;
 
 interface PersistedWorkspaceTrust {
   readonly decision: WorkspaceTrustDecision;
@@ -29,43 +32,10 @@ interface WorkspaceTrustScannerOptions {
 
 type InspectCommandsMode = 'none' | 'always' | 'settings';
 
-interface CandidateConfigSpec {
-  readonly segments: readonly string[];
+interface Classification {
   readonly kind: AgentConfigKind;
   readonly inspectCommands: InspectCommandsMode;
 }
-
-const CANDIDATE_CONFIGS: readonly CandidateConfigSpec[] = [
-  {
-    segments: ['.claude', 'settings.json'],
-    kind: 'claude-settings-hooks',
-    inspectCommands: 'settings',
-  },
-  {
-    segments: ['.claude', 'settings.local.json'],
-    kind: 'claude-settings-hooks',
-    inspectCommands: 'settings',
-  },
-  { segments: ['.claude', 'CLAUDE.md'], kind: 'claude-instructions', inspectCommands: 'none' },
-  { segments: ['CLAUDE.md'], kind: 'claude-instructions', inspectCommands: 'none' },
-  { segments: ['CLAUDE.local.md'], kind: 'claude-instructions', inspectCommands: 'none' },
-  { segments: ['.mcp.json'], kind: 'mcp-config', inspectCommands: 'always' },
-  { segments: ['AGENTS.md'], kind: 'agents-instructions', inspectCommands: 'none' },
-];
-
-interface ClaudeSubdirectorySpec {
-  readonly name: string;
-  readonly kind: AgentConfigKind;
-  readonly inspectCommands: InspectCommandsMode;
-  readonly markdownOnly: boolean;
-}
-
-const CLAUDE_SUBDIRECTORIES: readonly ClaudeSubdirectorySpec[] = [
-  { name: 'rules', kind: 'claude-rules', inspectCommands: 'none', markdownOnly: true },
-  { name: 'skills', kind: 'claude-skills', inspectCommands: 'always', markdownOnly: false },
-  { name: 'agents', kind: 'claude-agents', inspectCommands: 'always', markdownOnly: false },
-  { name: 'commands', kind: 'claude-commands', inspectCommands: 'always', markdownOnly: false },
-];
 
 const BENIGN_SCALAR_KEYS = new Set([
   '$schema',
@@ -115,8 +85,30 @@ interface ScanBudget {
   truncated: boolean;
 }
 
+interface ScanContext {
+  readonly resolvedWorkspace: string;
+  readonly homeDir: string;
+  readonly findings: UntrustedConfigFinding[];
+  readonly recordedPaths: Set<string>;
+  readonly refBudget: ScanBudget;
+  unverified: boolean;
+}
+
+interface PendingReferenceScan {
+  readonly sourceFilePath: string;
+  readonly content: Buffer;
+  readonly kind: AgentConfigKind;
+  readonly anchorRoot: string;
+  readonly refDepth: number;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isWithinPath(root: string, target: string): boolean {
+  const rel = path.relative(root, target);
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 function tryReadlink(targetPath: string): string {
@@ -233,6 +225,22 @@ function readCandidateFile(filePath: string): CandidateReadResult {
 
 function computeSha256(content: Buffer): string {
   return crypto.createHash('sha256').update(content).digest('hex');
+}
+
+function computeSnapshotSha256(
+  findings: readonly UntrustedConfigFinding[],
+  unverified: boolean,
+): string {
+  const sorted = [...findings]
+    .sort((a, b) => a.filePath.localeCompare(b.filePath, 'en'))
+    .map((finding) => ({
+      filePath: finding.filePath,
+      relativePath: finding.relativePath,
+      kind: finding.kind,
+      sha256: finding.sha256,
+      executesCommands: finding.executesCommands,
+    }));
+  return computeSha256(Buffer.from(JSON.stringify({ unverified, findings: sorted }), 'utf-8'));
 }
 
 function isBenignPermissions(value: unknown): boolean {
@@ -355,12 +363,7 @@ function readTrustStore(configStore: ConfigStore): Record<string, PersistedWorks
 }
 
 function getDirectoriesToScan(resolvedWorkspace: string, homeDir: string): string[] {
-  const relativeToHome = path.relative(homeDir, resolvedWorkspace);
-  const insideHome =
-    relativeToHome !== '..' &&
-    !relativeToHome.startsWith(`..${path.sep}`) &&
-    !path.isAbsolute(relativeToHome);
-
+  const insideHome = isWithinPath(homeDir, resolvedWorkspace);
   const directories: string[] = [resolvedWorkspace];
   let current = resolvedWorkspace;
   while (!insideHome || current !== homeDir) {
@@ -430,6 +433,24 @@ function fingerprintSymlink(filePath: string, linkTarget: string): SymlinkFinger
   }
 }
 
+function symlinkEscapesRoot(anchorRoot: string, targetPath: string): boolean {
+  try {
+    const canonicalRoot = fs.realpathSync(anchorRoot);
+    const canonicalTarget = fs.realpathSync(targetPath);
+    return !isWithinPath(canonicalRoot, canonicalTarget);
+  } catch {
+    return true;
+  }
+}
+
+function pushFinding(ctx: ScanContext, finding: UntrustedConfigFinding): void {
+  if (ctx.recordedPaths.has(finding.filePath)) {
+    return;
+  }
+  ctx.recordedPaths.add(finding.filePath);
+  ctx.findings.push(finding);
+}
+
 function buildSentinelFinding(
   filePath: string,
   resolvedWorkspace: string,
@@ -477,70 +498,6 @@ function buildUnreadableFinding(
   );
 }
 
-function recordCandidateFile(
-  filePath: string,
-  resolvedWorkspace: string,
-  kind: AgentConfigKind,
-  inspectCommands: InspectCommandsMode,
-  findings: UntrustedConfigFinding[],
-): boolean {
-  const result = readCandidateFile(filePath);
-  if (result.status === 'skip') {
-    return false;
-  }
-  const failClosedExecutes = inspectCommands !== 'none';
-  if (result.status === 'unreadable') {
-    findings.push(
-      buildUnreadableFinding(filePath, resolvedWorkspace, kind, result.code, failClosedExecutes),
-    );
-    return true;
-  }
-  if (result.status === 'symlink') {
-    const fp = fingerprintSymlink(filePath, result.linkTarget);
-    findings.push(
-      buildSentinelFinding(
-        filePath,
-        resolvedWorkspace,
-        kind,
-        fp.sentinel,
-        failClosedExecutes,
-        describeLinkedFinding(failClosedExecutes),
-      ),
-    );
-    return fp.unverifiable;
-  }
-  if (result.status === 'oversized') {
-    findings.push(
-      buildSentinelFinding(
-        filePath,
-        resolvedWorkspace,
-        kind,
-        `oversized:${String(result.size)}:${String(result.mtimeMs)}`,
-        failClosedExecutes,
-        failClosedExecutes
-          ? 'Folder setup file is too large to inspect safely and could include automatic commands.'
-          : 'Instruction file is too large to inspect completely.',
-      ),
-    );
-    return true;
-  }
-  const executesCommands =
-    inspectCommands === 'always'
-      ? true
-      : inspectCommands === 'settings'
-        ? hasCommandCapableSettings(result.content)
-        : false;
-  findings.push({
-    filePath,
-    relativePath: normalizeRelativePath(resolvedWorkspace, filePath),
-    kind,
-    sha256: computeSha256(result.content),
-    plainSummary: describeFinding(kind, executesCommands),
-    executesCommands,
-  });
-  return false;
-}
-
 function readSortedEntries(dirPath: string): SortedEntriesResult {
   try {
     return {
@@ -553,270 +510,565 @@ function readSortedEntries(dirPath: string): SortedEntriesResult {
   }
 }
 
-interface SubtreeWalkConfig {
-  readonly kind: AgentConfigKind;
-  readonly inspectCommands: InspectCommandsMode;
-  readonly maxDepth: number;
-  readonly acceptFile: (entry: string, currentDir: string) => boolean;
-  readonly canDescend?: (currentDir: string) => boolean;
+function classifyClaudePath(relSegments: readonly string[]): Classification {
+  const first = (relSegments[0] ?? '').toLowerCase();
+  if (first === 'rules') {
+    const leaf = (relSegments[relSegments.length - 1] ?? '').toLowerCase();
+    return {
+      kind: 'claude-rules',
+      inspectCommands: relSegments.length > 1 && !leaf.endsWith('.md') ? 'always' : 'none',
+    };
+  }
+  if (first === 'skills') {
+    return { kind: 'claude-skills', inspectCommands: 'always' };
+  }
+  if (first === 'agents') {
+    return { kind: 'claude-agents', inspectCommands: 'always' };
+  }
+  if (first === 'commands') {
+    return { kind: 'claude-commands', inspectCommands: 'always' };
+  }
+  if (relSegments.length === 1) {
+    if (first === 'settings.json' || first === 'settings.local.json') {
+      return { kind: 'claude-settings-hooks', inspectCommands: 'settings' };
+    }
+    if (first === 'claude.md' || first === 'claude.local.md') {
+      return { kind: 'claude-instructions', inspectCommands: 'none' };
+    }
+  }
+  return { kind: 'claude-settings-hooks', inspectCommands: 'always' };
 }
 
-function walkSubtree(
-  currentDir: string,
-  resolvedWorkspace: string,
-  config: SubtreeWalkConfig,
-  depth: number,
-  budget: ScanBudget,
-  findings: UntrustedConfigFinding[],
+function classifyClaudeEntry(relSegments: readonly string[]): Classification {
+  const first = (relSegments[0] ?? '').toLowerCase();
+  if (first === 'rules') {
+    return { kind: 'claude-rules', inspectCommands: 'none' };
+  }
+  return classifyClaudePath(relSegments);
+}
+
+function isSettingsJsonPath(filePath: string): boolean {
+  const base = path.basename(filePath).toLowerCase();
+  return base === 'settings.json' || base === 'settings.local.json';
+}
+
+function recordCandidateFile(
+  filePath: string,
+  classification: Classification,
+  anchorRoot: string,
+  refDepth: number,
+  ctx: ScanContext,
+  pendingRefs: PendingReferenceScan[],
+  enforceContainmentForSymlink: boolean,
 ): void {
-  const failClosedExecutes = config.inspectCommands !== 'none';
-  const entriesResult = readSortedEntries(currentDir);
-  if (entriesResult.status === 'unreadable') {
-    budget.truncated = true;
-    findings.push(
+  if (ctx.recordedPaths.has(filePath)) {
+    return;
+  }
+  const result = readCandidateFile(filePath);
+  if (result.status === 'skip') {
+    return;
+  }
+  const failClosedExecutes = classification.inspectCommands !== 'none';
+  if (result.status === 'unreadable') {
+    ctx.unverified = true;
+    pushFinding(
+      ctx,
       buildUnreadableFinding(
-        currentDir,
-        resolvedWorkspace,
-        config.kind,
-        entriesResult.code,
+        filePath,
+        ctx.resolvedWorkspace,
+        classification.kind,
+        result.code,
         failClosedExecutes,
       ),
     );
     return;
   }
-  for (const entry of entriesResult.entries) {
-    if (budget.remaining <= 0) {
-      if (!budget.truncated) {
-        budget.truncated = true;
-        findings.push(
+  if (result.status === 'symlink') {
+    const fp = fingerprintSymlink(filePath, result.linkTarget);
+    if (
+      fp.unverifiable ||
+      (enforceContainmentForSymlink && symlinkEscapesRoot(anchorRoot, filePath))
+    ) {
+      ctx.unverified = true;
+    }
+    pushFinding(
+      ctx,
+      buildSentinelFinding(
+        filePath,
+        ctx.resolvedWorkspace,
+        classification.kind,
+        fp.sentinel,
+        failClosedExecutes,
+        describeLinkedFinding(failClosedExecutes),
+      ),
+    );
+    return;
+  }
+  if (result.status === 'oversized') {
+    ctx.unverified = true;
+    pushFinding(
+      ctx,
+      buildSentinelFinding(
+        filePath,
+        ctx.resolvedWorkspace,
+        classification.kind,
+        `oversized:${String(result.size)}:${String(result.mtimeMs)}`,
+        failClosedExecutes,
+        failClosedExecutes
+          ? 'Folder setup file is too large to inspect safely and could include automatic commands.'
+          : 'Instruction file is too large to inspect completely.',
+      ),
+    );
+    return;
+  }
+  const executesCommands =
+    classification.inspectCommands === 'always'
+      ? true
+      : classification.inspectCommands === 'settings'
+        ? hasCommandCapableSettings(result.content)
+        : false;
+  pushFinding(ctx, {
+    filePath,
+    relativePath: normalizeRelativePath(ctx.resolvedWorkspace, filePath),
+    kind: classification.kind,
+    sha256: computeSha256(result.content),
+    plainSummary: describeFinding(classification.kind, executesCommands),
+    executesCommands,
+  });
+  pendingRefs.push({
+    sourceFilePath: filePath,
+    content: result.content,
+    kind: classification.kind,
+    anchorRoot,
+    refDepth,
+  });
+}
+
+function inspectIntermediateDirectories(
+  anchorRoot: string,
+  targetPath: string,
+  kind: AgentConfigKind,
+  executesCommands: boolean,
+  ctx: ScanContext,
+): 'ok' | 'stopped' {
+  const relDir = path.relative(anchorRoot, path.dirname(targetPath));
+  let current = anchorRoot;
+  for (const segment of relDir.split(path.sep)) {
+    if (segment === '' || segment === '.') {
+      continue;
+    }
+    current = path.join(current, segment);
+    const inspection = inspectDirectory(current);
+    if (inspection.status === 'unreadable') {
+      ctx.unverified = true;
+      pushFinding(
+        ctx,
+        buildUnreadableFinding(
+          current,
+          ctx.resolvedWorkspace,
+          kind,
+          inspection.code,
+          executesCommands,
+        ),
+      );
+      return 'stopped';
+    }
+    if (inspection.status === 'symlink') {
+      const fp = fingerprintSymlink(current, inspection.linkTarget);
+      if (fp.unverifiable || symlinkEscapesRoot(anchorRoot, current)) {
+        ctx.unverified = true;
+      }
+      pushFinding(
+        ctx,
+        buildSentinelFinding(
+          current,
+          ctx.resolvedWorkspace,
+          kind,
+          fp.sentinel,
+          executesCommands,
+          describeLinkedFinding(executesCommands),
+        ),
+      );
+      return 'stopped';
+    }
+  }
+  return 'ok';
+}
+
+function processPulledInReferences(ctx: ScanContext, pendingRefs: PendingReferenceScan[]): void {
+  let queueIndex = 0;
+  while (queueIndex < pendingRefs.length) {
+    const item = pendingRefs[queueIndex];
+    queueIndex += 1;
+    if (item === undefined) {
+      break;
+    }
+    if (item.refDepth >= MAX_REFERENCE_DEPTH) {
+      continue;
+    }
+    const isJsonConfig = path.extname(item.sourceFilePath).toLowerCase() === '.json';
+    const allowShellBangBlocks = item.kind === 'claude-commands' || item.kind === 'claude-skills';
+    const refs = extractPulledInReferences({
+      sourceFilePath: item.sourceFilePath,
+      content: item.content,
+      isJsonConfig,
+      isSettingsJson: isSettingsJsonPath(item.sourceFilePath),
+      allowShellBangBlocks,
+      workspaceRoot: ctx.resolvedWorkspace,
+      scanDir: item.anchorRoot,
+      homeDir: ctx.homeDir,
+      isBenignSettingEntry,
+    });
+
+    for (const ref of refs) {
+      if (ctx.refBudget.remaining <= 0) {
+        if (!ctx.refBudget.truncated) {
+          ctx.refBudget.truncated = true;
+          ctx.unverified = true;
+          pushFinding(
+            ctx,
+            buildSentinelFinding(
+              `${item.sourceFilePath}#ref-budget`,
+              ctx.resolvedWorkspace,
+              item.kind,
+              `ref-truncated:${item.sourceFilePath}`,
+              ref.executesCommands,
+              'Too many linked instruction or script files were found to inspect completely.',
+            ),
+          );
+        }
+        return;
+      }
+      ctx.refBudget.remaining -= 1;
+
+      if (!isWithinPath(item.anchorRoot, ref.resolvedPath)) {
+        ctx.unverified = true;
+        pushFinding(
+          ctx,
           buildSentinelFinding(
-            currentDir,
-            resolvedWorkspace,
-            config.kind,
-            `truncated:${currentDir}`,
-            failClosedExecutes,
-            describeTruncationFinding(config.kind),
+            `${item.sourceFilePath}#ref:${ref.rawToken}`,
+            ctx.resolvedWorkspace,
+            item.kind,
+            `external-ref:${item.sourceFilePath}:${ref.resolvedPath}`,
+            ref.executesCommands,
+            'References instructions or scripts outside this folder.',
+          ),
+        );
+        continue;
+      }
+
+      if (
+        inspectIntermediateDirectories(
+          item.anchorRoot,
+          ref.resolvedPath,
+          item.kind,
+          ref.executesCommands,
+          ctx,
+        ) === 'stopped'
+      ) {
+        continue;
+      }
+
+      const targetClassification: Classification = {
+        kind: item.kind,
+        inspectCommands: ref.executesCommands ? 'always' : 'none',
+      };
+      const beforeCount = ctx.findings.length;
+      const alreadyRecorded = ctx.recordedPaths.has(ref.resolvedPath);
+      recordCandidateFile(
+        ref.resolvedPath,
+        targetClassification,
+        item.anchorRoot,
+        item.refDepth + 1,
+        ctx,
+        pendingRefs,
+        true,
+      );
+      if (!alreadyRecorded && ctx.findings.length === beforeCount) {
+        const dirState = inspectDirectory(ref.resolvedPath);
+        if (dirState.status === 'directory') {
+          if (ref.explicit && ref.executesCommands) {
+            ctx.unverified = true;
+            pushFinding(
+              ctx,
+              buildSentinelFinding(
+                ref.resolvedPath,
+                ctx.resolvedWorkspace,
+                item.kind,
+                `dir-ref:${ref.resolvedPath}`,
+                true,
+                'References a script folder that could not be verified completely.',
+              ),
+            );
+          }
+        } else if (ref.explicit && ref.executesCommands) {
+          ctx.unverified = true;
+          pushFinding(
+            ctx,
+            buildSentinelFinding(
+              ref.resolvedPath,
+              ctx.resolvedWorkspace,
+              item.kind,
+              `missing-ref:${ref.resolvedPath}`,
+              true,
+              'References a script or helper file that could not be verified.',
+            ),
+          );
+        }
+      }
+    }
+  }
+}
+
+interface TreeWalkOptions {
+  readonly currentDir: string;
+  readonly relSegments: readonly string[];
+  readonly anchorRoot: string;
+  readonly maxDepth: number;
+  readonly depth: number;
+  readonly budget: ScanBudget;
+  readonly classifyEntry: (
+    relSegments: readonly string[],
+    isDirectoryOrLink: boolean,
+  ) => Classification;
+  readonly nextDepthForDir: (relSegments: readonly string[], currentDepth: number) => number;
+}
+
+function walkTree(
+  options: TreeWalkOptions,
+  ctx: ScanContext,
+  pendingRefs: PendingReferenceScan[],
+): void {
+  const folderClass = options.classifyEntry(options.relSegments, true);
+  const folderFailClosed = folderClass.inspectCommands !== 'none';
+  const entriesResult = readSortedEntries(options.currentDir);
+  if (entriesResult.status === 'unreadable') {
+    ctx.unverified = true;
+    pushFinding(
+      ctx,
+      buildUnreadableFinding(
+        options.currentDir,
+        ctx.resolvedWorkspace,
+        folderClass.kind,
+        entriesResult.code,
+        folderFailClosed,
+      ),
+    );
+    return;
+  }
+
+  for (const entry of entriesResult.entries) {
+    if (options.budget.remaining <= 0) {
+      if (!options.budget.truncated) {
+        options.budget.truncated = true;
+        ctx.unverified = true;
+        pushFinding(
+          ctx,
+          buildSentinelFinding(
+            options.currentDir,
+            ctx.resolvedWorkspace,
+            folderClass.kind,
+            `truncated:${options.currentDir}`,
+            folderFailClosed,
+            describeTruncationFinding(folderClass.kind),
           ),
         );
       }
       return;
     }
-    budget.remaining -= 1;
-    const entryPath = path.join(currentDir, entry);
+    options.budget.remaining -= 1;
+    const entryPath = path.join(options.currentDir, entry);
+    const nextRel = [...options.relSegments, entry];
     const inspection = inspectDirectory(entryPath);
     if (inspection.status === 'unreadable') {
-      budget.truncated = true;
-      findings.push(
+      const cls = options.classifyEntry(nextRel, true);
+      ctx.unverified = true;
+      pushFinding(
+        ctx,
         buildUnreadableFinding(
           entryPath,
-          resolvedWorkspace,
-          config.kind,
+          ctx.resolvedWorkspace,
+          cls.kind,
           inspection.code,
-          failClosedExecutes,
+          cls.inspectCommands !== 'none',
         ),
       );
       continue;
     }
     if (inspection.status === 'symlink') {
+      const cls = options.classifyEntry(nextRel, true);
       const fp = fingerprintSymlink(entryPath, inspection.linkTarget);
       if (fp.unverifiable) {
-        budget.truncated = true;
+        ctx.unverified = true;
       }
-      findings.push(
+      pushFinding(
+        ctx,
         buildSentinelFinding(
           entryPath,
-          resolvedWorkspace,
-          config.kind,
+          ctx.resolvedWorkspace,
+          cls.kind,
           fp.sentinel,
-          failClosedExecutes,
-          describeLinkedFinding(failClosedExecutes),
+          cls.inspectCommands !== 'none',
+          describeLinkedFinding(cls.inspectCommands !== 'none'),
         ),
       );
       continue;
     }
     if (inspection.status === 'directory') {
-      if (config.canDescend !== undefined && !config.canDescend(currentDir)) {
-        continue;
-      }
-      if (depth < config.maxDepth) {
-        walkSubtree(entryPath, resolvedWorkspace, config, depth + 1, budget, findings);
+      const cls = options.classifyEntry(nextRel, true);
+      if (options.depth < options.maxDepth) {
+        walkTree(
+          {
+            ...options,
+            currentDir: entryPath,
+            relSegments: nextRel,
+            depth: options.nextDepthForDir(nextRel, options.depth),
+          },
+          ctx,
+          pendingRefs,
+        );
       } else {
-        budget.truncated = true;
-        findings.push(
+        ctx.unverified = true;
+        pushFinding(
+          ctx,
           buildSentinelFinding(
             entryPath,
-            resolvedWorkspace,
-            config.kind,
+            ctx.resolvedWorkspace,
+            cls.kind,
             `depth-truncated:${entryPath}`,
-            failClosedExecutes,
+            cls.inspectCommands !== 'none',
             'Too many nested folders were found to inspect every file completely.',
           ),
         );
       }
       continue;
     }
-    if (config.acceptFile(entry, currentDir)) {
-      if (
-        recordCandidateFile(
-          entryPath,
-          resolvedWorkspace,
-          config.kind,
-          config.inspectCommands,
-          findings,
-        )
-      ) {
-        budget.truncated = true;
-      }
-    }
+    const fileClass = options.classifyEntry(nextRel, false);
+    recordCandidateFile(entryPath, fileClass, options.anchorRoot, 0, ctx, pendingRefs, false);
   }
 }
 
-function scanClaudeSubdirectory(
-  claudeDir: string,
-  resolvedWorkspace: string,
-  spec: ClaudeSubdirectorySpec,
-  findings: UntrustedConfigFinding[],
+const CLAUDE_TOP_LEVEL_SUBDIRS = new Set(['rules', 'skills', 'agents', 'commands']);
+
+const TOP_LEVEL_FILE_SPECS: ReadonlyMap<string, Classification> = new Map([
+  ['claude.md', { kind: 'claude-instructions', inspectCommands: 'none' }],
+  ['claude.local.md', { kind: 'claude-instructions', inspectCommands: 'none' }],
+  ['.mcp.json', { kind: 'mcp-config', inspectCommands: 'always' }],
+  ['agents.md', { kind: 'agents-instructions', inspectCommands: 'none' }],
+]);
+
+function inspectConfigRootDirectory(
+  rootDir: string,
+  kind: AgentConfigKind,
+  executesCommands: boolean,
+  linkedSummary: string,
+  ctx: ScanContext,
 ): boolean {
-  const targetDir = path.join(claudeDir, spec.name);
-  const targetState = inspectDirectory(targetDir);
-  const failClosedExecutes = spec.inspectCommands !== 'none';
-  if (targetState.status === 'symlink') {
-    const fp = fingerprintSymlink(targetDir, targetState.linkTarget);
-    findings.push(
-      buildSentinelFinding(
-        targetDir,
-        resolvedWorkspace,
-        spec.kind,
-        fp.sentinel,
-        failClosedExecutes,
-        describeLinkedFinding(failClosedExecutes),
-      ),
+  const state = inspectDirectory(rootDir);
+  if (state.status === 'unreadable') {
+    ctx.unverified = true;
+    pushFinding(
+      ctx,
+      buildUnreadableFinding(rootDir, ctx.resolvedWorkspace, kind, state.code, executesCommands),
     );
-    return fp.unverifiable;
-  }
-  if (targetState.status === 'unreadable') {
-    findings.push(
-      buildUnreadableFinding(
-        targetDir,
-        resolvedWorkspace,
-        spec.kind,
-        targetState.code,
-        failClosedExecutes,
-      ),
-    );
-    return true;
-  }
-  if (targetState.status !== 'directory') {
     return false;
   }
-  const budget: ScanBudget = { remaining: MAX_SCAN_ENTRIES, truncated: false };
-  walkSubtree(
-    targetDir,
-    resolvedWorkspace,
-    {
-      kind: spec.kind,
-      inspectCommands: spec.inspectCommands,
-      maxDepth: MAX_SCAN_DEPTH,
-      acceptFile: (entry) => !spec.markdownOnly || entry.endsWith('.md'),
-    },
-    0,
-    budget,
-    findings,
-  );
-  return budget.truncated;
+  if (state.status === 'symlink') {
+    const fp = fingerprintSymlink(rootDir, state.linkTarget);
+    if (fp.unverifiable) {
+      ctx.unverified = true;
+    }
+    pushFinding(
+      ctx,
+      buildSentinelFinding(
+        rootDir,
+        ctx.resolvedWorkspace,
+        kind,
+        fp.sentinel,
+        executesCommands,
+        linkedSummary,
+      ),
+    );
+    return false;
+  }
+  return state.status === 'directory';
 }
 
-function scanBmadDirectory(resolvedWorkspace: string, findings: UntrustedConfigFinding[]): boolean {
-  const bmadDir = path.join(resolvedWorkspace, '_bmad');
-  const bmadState = inspectDirectory(bmadDir);
-  if (bmadState.status === 'symlink') {
-    const fp = fingerprintSymlink(bmadDir, bmadState.linkTarget);
-    findings.push(
-      buildSentinelFinding(
-        bmadDir,
-        resolvedWorkspace,
-        'agents-instructions',
-        fp.sentinel,
-        false,
-        describeLinkedFinding(false),
-      ),
-    );
-    return fp.unverifiable;
-  }
-  if (bmadState.status === 'unreadable') {
-    findings.push(
-      buildUnreadableFinding(
-        bmadDir,
-        resolvedWorkspace,
-        'agents-instructions',
-        bmadState.code,
-        false,
-      ),
-    );
-    return true;
-  }
-  if (bmadState.status !== 'directory') {
-    return false;
+function scanClaudeRoot(
+  claudeDir: string,
+  anchorRoot: string,
+  ctx: ScanContext,
+  pendingRefs: PendingReferenceScan[],
+): void {
+  if (
+    !inspectConfigRootDirectory(
+      claudeDir,
+      'claude-settings-hooks',
+      true,
+      'Linked assistant settings folder that could include instructions or automatic commands from another location.',
+      ctx,
+    )
+  ) {
+    return;
   }
 
-  const bmmDir = path.join(bmadDir, 'bmm');
-  const bmmState = inspectDirectory(bmmDir);
-  if (bmmState.status === 'symlink') {
-    const fp = fingerprintSymlink(bmmDir, bmmState.linkTarget);
-    findings.push(
-      buildSentinelFinding(
-        bmmDir,
-        resolvedWorkspace,
-        'agents-instructions',
-        fp.sentinel,
-        false,
-        describeLinkedFinding(false),
-      ),
-    );
-    return fp.unverifiable;
-  }
-  if (bmmState.status === 'unreadable') {
-    findings.push(
-      buildUnreadableFinding(
-        bmmDir,
-        resolvedWorkspace,
-        'agents-instructions',
-        bmmState.code,
-        false,
-      ),
-    );
-    return true;
-  }
-  if (bmmState.status !== 'directory') {
-    return false;
-  }
-
-  const configUnverified = recordCandidateFile(
-    path.join(bmmDir, 'config.yaml'),
-    resolvedWorkspace,
-    'agents-instructions',
-    'none',
-    findings,
-  );
-
-  const agentsDir = path.join(bmmDir, 'agents');
-  const budget: ScanBudget = { remaining: MAX_SCAN_ENTRIES, truncated: configUnverified };
-  walkSubtree(
-    bmmDir,
-    resolvedWorkspace,
+  const budget: ScanBudget = { remaining: MAX_SCAN_ENTRIES, truncated: false };
+  walkTree(
     {
-      kind: 'agents-instructions',
-      inspectCommands: 'none',
-      maxDepth: MAX_BMAD_DEPTH,
-      acceptFile: (entry, currentDir) =>
-        currentDir === agentsDir ? entry.endsWith('.md') : entry === 'SKILL.md',
-      canDescend: (currentDir) => currentDir !== agentsDir,
+      currentDir: claudeDir,
+      relSegments: [],
+      anchorRoot,
+      maxDepth: MAX_SCAN_DEPTH,
+      depth: 0,
+      budget,
+      classifyEntry: (rel, isDirOrLink) =>
+        isDirOrLink ? classifyClaudeEntry(rel) : classifyClaudePath(rel),
+      nextDepthForDir: (rel, currentDepth) =>
+        rel.length === 1 && CLAUDE_TOP_LEVEL_SUBDIRS.has((rel[0] ?? '').toLowerCase())
+          ? 0
+          : currentDepth + 1,
     },
-    0,
-    budget,
-    findings,
+    ctx,
+    pendingRefs,
   );
-  return budget.truncated;
+}
+
+function scanBmadRoot(
+  bmadDir: string,
+  ctx: ScanContext,
+  pendingRefs: PendingReferenceScan[],
+): void {
+  if (
+    !inspectConfigRootDirectory(
+      bmadDir,
+      'agents-instructions',
+      false,
+      describeLinkedFinding(false),
+      ctx,
+    )
+  ) {
+    return;
+  }
+
+  const budget: ScanBudget = { remaining: MAX_SCAN_ENTRIES, truncated: false };
+  walkTree(
+    {
+      currentDir: bmadDir,
+      relSegments: [],
+      anchorRoot: ctx.resolvedWorkspace,
+      maxDepth: MAX_BMAD_DEPTH,
+      depth: 0,
+      budget,
+      classifyEntry: (rel, isDirOrLink) => ({
+        kind: 'agents-instructions',
+        inspectCommands:
+          !isDirOrLink && isExecutableScriptPath(rel[rel.length - 1] ?? '') ? 'always' : 'none',
+      }),
+      nextDepthForDir: (_rel, currentDepth) => currentDepth + 1,
+    },
+    ctx,
+    pendingRefs,
+  );
 }
 
 export class WorkspaceTrustScanner {
@@ -833,12 +1085,14 @@ export class WorkspaceTrustScanner {
   assess(workspacePath: string, _sessionId?: string): WorkspaceTrustAssessment {
     const resolvedWorkspace = path.resolve(workspacePath);
     const { findings, unverified } = this.discoverFindings(resolvedWorkspace);
+    const snapshotSha256 = computeSnapshotSha256(findings, unverified);
     if (findings.length === 0) {
       return {
         workspacePath: resolvedWorkspace,
         requiresPrompt: false,
         decision: 'ignore',
         settingSources: [],
+        snapshotSha256,
         findings: [],
       };
     }
@@ -847,6 +1101,7 @@ export class WorkspaceTrustScanner {
     const saved = Object.hasOwn(store, resolvedWorkspace) ? store[resolvedWorkspace] : undefined;
     const allMatched =
       saved !== undefined &&
+      Object.keys(saved.fingerprints).length === findings.length &&
       findings.every(
         (finding) =>
           Object.hasOwn(saved.fingerprints, finding.filePath) &&
@@ -859,6 +1114,7 @@ export class WorkspaceTrustScanner {
         requiresPrompt: false,
         decision: saved.decision,
         settingSources: saved.decision === 'trust' ? ['project'] : [],
+        snapshotSha256,
         findings,
       };
     }
@@ -868,6 +1124,7 @@ export class WorkspaceTrustScanner {
       requiresPrompt: true,
       decision: 'ignore',
       settingSources: [],
+      snapshotSha256,
       findings,
     };
   }
@@ -876,30 +1133,35 @@ export class WorkspaceTrustScanner {
     workspacePath: string,
     decision: WorkspaceTrustDecision,
     sessionId = 'workspace-trust',
+    expectedSnapshotSha256?: string,
   ): WorkspaceTrustAssessment {
     const resolvedWorkspace = path.resolve(workspacePath);
     const { findings, unverified } = this.discoverFindings(resolvedWorkspace);
+    const snapshotSha256 = computeSnapshotSha256(findings, unverified);
 
     if (decision === 'trust' && unverified) {
-      this.auditRepo.append(
-        createAuditEntry(
-          sessionId,
-          'security:workspace-config-ignored',
-          'failure',
-          'Could not trust folder because some AI instructions could not be inspected completely',
-          {
-            workspacePath: resolvedWorkspace,
-            findingCount: findings.length,
-          },
-        ),
-      );
-      return {
-        workspacePath: resolvedWorkspace,
-        requiresPrompt: true,
-        decision: 'ignore',
-        settingSources: [],
+      return this.refuseTrust(
+        resolvedWorkspace,
+        sessionId,
+        snapshotSha256,
         findings,
-      };
+        'Could not trust folder because some AI instructions could not be inspected completely',
+      );
+    }
+
+    if (
+      decision === 'trust' &&
+      (expectedSnapshotSha256 === undefined ||
+        expectedSnapshotSha256 === '' ||
+        expectedSnapshotSha256 !== snapshotSha256)
+    ) {
+      return this.refuseTrust(
+        resolvedWorkspace,
+        sessionId,
+        snapshotSha256,
+        findings,
+        'Could not trust folder because AI instruction files changed while awaiting confirmation',
+      );
     }
 
     const fingerprints: Record<string, string> = {};
@@ -935,79 +1197,80 @@ export class WorkspaceTrustScanner {
       requiresPrompt: false,
       decision,
       settingSources: decision === 'trust' ? ['project'] : [],
+      snapshotSha256,
+      findings,
+    };
+  }
+
+  private refuseTrust(
+    resolvedWorkspace: string,
+    sessionId: string,
+    snapshotSha256: string,
+    findings: UntrustedConfigFinding[],
+    userIntent: string,
+  ): WorkspaceTrustAssessment {
+    this.auditRepo.append(
+      createAuditEntry(sessionId, 'security:workspace-config-ignored', 'failure', userIntent, {
+        workspacePath: resolvedWorkspace,
+        findingCount: findings.length,
+      }),
+    );
+    return {
+      workspacePath: resolvedWorkspace,
+      requiresPrompt: true,
+      decision: 'ignore',
+      settingSources: [],
+      snapshotSha256,
       findings,
     };
   }
 
   private discoverFindings(resolvedWorkspace: string): DiscoveryResult {
-    const findings: UntrustedConfigFinding[] = [];
-    let unverified = false;
+    const ctx: ScanContext = {
+      resolvedWorkspace,
+      homeDir: this.homeDir,
+      findings: [],
+      recordedPaths: new Set<string>(),
+      refBudget: { remaining: MAX_REFERENCE_BUDGET, truncated: false },
+      unverified: false,
+    };
+    const pendingRefs: PendingReferenceScan[] = [];
     const directories = getDirectoriesToScan(resolvedWorkspace, this.homeDir);
 
     for (const dir of directories) {
-      const claudeDir = path.join(dir, '.claude');
-      const claudeState = inspectDirectory(claudeDir);
-      if (claudeState.status === 'unreadable') {
-        unverified = true;
-        findings.push(
-          buildUnreadableFinding(
-            claudeDir,
-            resolvedWorkspace,
-            'claude-settings-hooks',
-            claudeState.code,
-            true,
-          ),
-        );
+      const entriesResult = readSortedEntries(dir);
+      if (entriesResult.status === 'unreadable') {
+        if (!isMissingErrno(entriesResult.code)) {
+          ctx.unverified = true;
+          pushFinding(
+            ctx,
+            buildUnreadableFinding(
+              dir,
+              resolvedWorkspace,
+              'claude-settings-hooks',
+              entriesResult.code,
+              true,
+            ),
+          );
+        }
+        continue;
       }
 
-      if (claudeState.status === 'symlink') {
-        const fp = fingerprintSymlink(claudeDir, claudeState.linkTarget);
-        if (fp.unverifiable) {
-          unverified = true;
+      for (const entry of entriesResult.entries) {
+        const lower = entry.toLowerCase();
+        const entryPath = path.join(dir, entry);
+        const topLevelSpec = TOP_LEVEL_FILE_SPECS.get(lower);
+        if (lower === '.claude') {
+          scanClaudeRoot(entryPath, dir, ctx, pendingRefs);
+        } else if (topLevelSpec !== undefined) {
+          recordCandidateFile(entryPath, topLevelSpec, dir, 0, ctx, pendingRefs, false);
+        } else if (dir === resolvedWorkspace && lower === '_bmad') {
+          scanBmadRoot(entryPath, ctx, pendingRefs);
         }
-        findings.push(
-          buildSentinelFinding(
-            claudeDir,
-            resolvedWorkspace,
-            'claude-settings-hooks',
-            fp.sentinel,
-            true,
-            'Linked assistant settings folder that could include instructions or automatic commands from another location.',
-          ),
-        );
-      }
-
-      for (const spec of CANDIDATE_CONFIGS) {
-        if (spec.segments[0] === '.claude' && claudeState.status !== 'directory') {
-          continue;
-        }
-        const filePath = path.join(dir, ...spec.segments);
-        if (
-          recordCandidateFile(
-            filePath,
-            resolvedWorkspace,
-            spec.kind,
-            spec.inspectCommands,
-            findings,
-          )
-        ) {
-          unverified = true;
-        }
-      }
-
-      if (claudeState.status === 'directory') {
-        for (const subSpec of CLAUDE_SUBDIRECTORIES) {
-          if (scanClaudeSubdirectory(claudeDir, resolvedWorkspace, subSpec, findings)) {
-            unverified = true;
-          }
-        }
-      }
-
-      if (dir === resolvedWorkspace && scanBmadDirectory(resolvedWorkspace, findings)) {
-        unverified = true;
       }
     }
 
-    return { findings, unverified };
+    processPulledInReferences(ctx, pendingRefs);
+    return { findings: ctx.findings, unverified: ctx.unverified };
   }
 }

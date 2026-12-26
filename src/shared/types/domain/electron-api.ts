@@ -45,6 +45,7 @@ export interface ElectronAPI {
     workspacePath: string,
     decision: WorkspaceTrustDecision,
     sessionId?: string,
+    expectedSnapshotSha256?: string,
   ) => Promise<WorkspaceTrustAssessment>;
 
   // Launch

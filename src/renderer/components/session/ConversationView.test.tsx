@@ -112,6 +112,7 @@ beforeEach(() => {
       requiresPrompt: false,
       decision: 'ignore',
       settingSources: [],
+      snapshotSha256: 'snap-default',
       findings: [],
     }),
   );
@@ -121,6 +122,7 @@ beforeEach(() => {
       requiresPrompt: false,
       decision,
       settingSources: [],
+      snapshotSha256: 'snap-default',
       findings: [],
     }),
   );
@@ -1436,6 +1438,7 @@ describe('ConversationView', () => {
       requiresPrompt: true,
       decision: 'ignore',
       settingSources: [],
+      snapshotSha256: 'snap-initial',
       findings: [
         {
           filePath: '/untrusted/repo/CLAUDE.md',
@@ -1461,7 +1464,12 @@ describe('ConversationView', () => {
     await user.click(screen.getByRole('button', { name: /trust and load folder instructions/i }));
 
     await waitFor(() => {
-      expect(mockSetWorkspaceTrust).toHaveBeenCalledWith('/untrusted/repo', 'trust', 's1');
+      expect(mockSetWorkspaceTrust).toHaveBeenCalledWith(
+        '/untrusted/repo',
+        'trust',
+        's1',
+        'snap-initial',
+      );
       expect(screen.queryByText('This folder has AI instructions')).not.toBeInTheDocument();
     });
   });
@@ -1852,6 +1860,7 @@ describe('ConversationView', () => {
       requiresPrompt: true,
       decision: 'ignore' as const,
       settingSources: [] as const,
+      snapshotSha256: 'snap-unverified',
       findings: [
         {
           filePath: '/unverified/repo/.claude/rules',
@@ -1863,11 +1872,17 @@ describe('ConversationView', () => {
         },
       ],
     };
+    const changedAssessment = {
+      ...unverifiedAssessment,
+      snapshotSha256: 'snap-changed',
+    };
 
     mockAssessWorkspaceTrust
       .mockRejectedValueOnce(new Error('disk error'))
       .mockResolvedValueOnce(unverifiedAssessment);
-    mockSetWorkspaceTrust.mockResolvedValueOnce(unverifiedAssessment);
+    mockSetWorkspaceTrust
+      .mockResolvedValueOnce(changedAssessment)
+      .mockResolvedValueOnce(changedAssessment);
 
     render(
       <ConversationView
@@ -1884,8 +1899,20 @@ describe('ConversationView', () => {
 
     await user.click(screen.getByRole('button', { name: /trust and load folder instructions/i }));
     expect(
+      await screen.findByText(/instruction files changed before confirmation/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText('This folder has AI instructions')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /trust and load folder instructions/i }));
+    expect(
       await screen.findByText(/couldn't be trusted because some files couldn't be inspected/i),
     ).toBeInTheDocument();
+    expect(mockSetWorkspaceTrust).toHaveBeenLastCalledWith(
+      '/unverified/repo',
+      'trust',
+      's1',
+      'snap-changed',
+    );
     expect(screen.getByText('This folder has AI instructions')).toBeInTheDocument();
   });
 

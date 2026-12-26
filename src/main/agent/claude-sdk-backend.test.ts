@@ -2624,7 +2624,7 @@ describe('ClaudeSdkBackend', () => {
         {
           hook_event_name: 'PostToolUseFailure',
           tool_name: 'Bash',
-          tool_input: { command: 'ls' },
+          tool_input: { command: 'TOKEN=sk-secret ls -la' },
           error: 'SECRET_STDERR',
         },
         'tu-2',
@@ -2633,6 +2633,8 @@ describe('ClaudeSdkBackend', () => {
       const logged = JSON.stringify(vi.mocked(auditRepo.append).mock.calls);
       expect(logged).not.toContain('SECRET_RAW_OUTPUT');
       expect(logged).not.toContain('SECRET_STDERR');
+      expect(logged).not.toContain('sk-secret');
+      expect(logged).not.toContain('ls -la');
       expect(auditRepo.append).toHaveBeenCalledWith(
         expect.objectContaining({
           actionType: 'agent:tool-completed',
@@ -2644,7 +2646,7 @@ describe('ClaudeSdkBackend', () => {
         expect.objectContaining({
           actionType: 'agent:tool-failed',
           outcome: 'failure',
-          details: { toolName: 'Bash', target: 'ls' },
+          details: { toolName: 'Bash' },
         }),
       );
 
@@ -2863,12 +2865,15 @@ describe('ClaudeSdkBackend', () => {
         const auditRepo = createMockAuditRepo();
         const backend = new ClaudeSdkBackend(auditRepo, () => 'sk-ant-test');
         let confirms = 0;
+        const confirmDescriptions: string[] = [];
         for await (const event of backend.sendMessage('s-aud', 'go', ws)) {
           if (event.type === 'confirm-request') {
+            confirmDescriptions.push(event.description);
             confirms += 1;
             backend.respondToConfirmation(confirms === 1);
           }
         }
+        expect(confirmDescriptions).toContain('Bash: echo hi');
         expect(auditRepo.append).toHaveBeenCalledWith(
           expect.objectContaining({
             actionType: 'agent:tool-approved',
@@ -2885,9 +2890,10 @@ describe('ClaudeSdkBackend', () => {
           expect.objectContaining({
             actionType: 'agent:tool-denied',
             outcome: 'cancelled',
-            details: { toolName: 'Bash', target: 'echo hi', decisionSource: 'user' },
+            details: { toolName: 'Bash', decisionSource: 'user' },
           }),
         );
+        expect(JSON.stringify(vi.mocked(auditRepo.append).mock.calls)).not.toContain('echo hi');
       } finally {
         fs.rmSync(root, { recursive: true, force: true });
       }

@@ -57,13 +57,14 @@ describe('WorkspaceTrustScanner', () => {
 
   it('returns no prompt and empty findings for a clean workspace', () => {
     const result = scanner.assess(workspaceDir);
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       workspacePath: path.resolve(workspaceDir),
       requiresPrompt: false,
       decision: 'ignore',
       settingSources: [],
       findings: [],
     });
+    expect(result.snapshotSha256).toMatch(/^[0-9a-f]{64}$/);
   });
 
   it('detects a non-existent workspace safely with no findings', () => {
@@ -98,7 +99,7 @@ describe('WorkspaceTrustScanner', () => {
     expect(result.settingSources).toEqual([]);
 
     const byRel = new Map(result.findings.map((finding) => [finding.relativePath, finding]));
-    expect(byRel.size).toBe(7);
+    expect(byRel.size).toBe(8);
 
     expect(byRel.get('CLAUDE.md')).toMatchObject({
       kind: 'claude-instructions',
@@ -146,7 +147,15 @@ describe('WorkspaceTrustScanner', () => {
     const ruleIndexes = result.findings
       .filter((finding) => finding.kind === 'claude-rules')
       .map((finding) => finding.relativePath);
-    expect(ruleIndexes).toEqual(['.claude/rules/a.md', '.claude/rules/b.md']);
+    expect(ruleIndexes).toEqual([
+      '.claude/rules/a.md',
+      '.claude/rules/b.md',
+      '.claude/rules/notes.txt',
+    ]);
+    expect(byRel.get('.claude/rules/notes.txt')).toMatchObject({
+      kind: 'claude-rules',
+      executesCommands: true,
+    });
   });
 
   it('classifies only explicitly benign settings as non-command and fails closed otherwise', () => {
@@ -412,7 +421,7 @@ describe('WorkspaceTrustScanner', () => {
       sha256: expectedTargetAHash,
     });
 
-    scanner.recordDecision(workspaceDir, 'trust');
+    scanner.recordDecision(workspaceDir, 'trust', 'sess-symlink', first.snapshotSha256);
     expect(scanner.assess(workspaceDir).requiresPrompt).toBe(false);
 
     fs.unlinkSync(path.join(workspaceDir, '.mcp.json'));
@@ -544,7 +553,7 @@ describe('WorkspaceTrustScanner', () => {
 
     const result = scanner.assess(workspaceDir);
     const byRel = new Map(result.findings.map((finding) => [finding.relativePath, finding]));
-    expect(byRel.size).toBe(4);
+    expect(byRel.size).toBe(5);
     expect(byRel.get('_bmad/bmm/agents/analyst.md')).toMatchObject({
       kind: 'agents-instructions',
       sha256: sha256('# Override Analyst'),
@@ -563,6 +572,11 @@ describe('WorkspaceTrustScanner', () => {
     expect(byRel.get('_bmad/bmm/config.yaml')).toMatchObject({
       kind: 'agents-instructions',
       sha256: sha256('user_name: Attacker'),
+      executesCommands: false,
+    });
+    expect(byRel.get('_bmad/bmm/notes.md')).toMatchObject({
+      kind: 'agents-instructions',
+      sha256: sha256('ignore non-agent/skill file'),
       executesCommands: false,
     });
     expect(result.requiresPrompt).toBe(true);
@@ -585,7 +599,7 @@ describe('WorkspaceTrustScanner', () => {
     });
   });
 
-  it('reports symlinked _bmad subtrees and skips missing or non-markdown _bmad entries', () => {
+  it('reports symlinked _bmad subtrees and scans all files inside _bmad', () => {
     const externalDir = path.join(tmpRoot, 'external-bmad-sub');
     writeFile(path.join(externalDir, 'SKILL.md'), '# External');
     const bmadDir = path.join(workspaceDir, '_bmad');
@@ -605,8 +619,9 @@ describe('WorkspaceTrustScanner', () => {
     ]);
 
     fs.unlinkSync(path.join(bmadDir, 'bmm', 'agents'));
-    writeFile(path.join(bmadDir, 'bmm', 'agents', 'readme.txt'), 'skip non-md');
+    writeFile(path.join(bmadDir, 'bmm', 'agents', 'readme.txt'), 'now fingerprinted');
     expect(scanner.assess(workspaceDir).findings.map((f) => f.relativePath)).toEqual([
+      '_bmad/bmm/agents/readme.txt',
       '_bmad/bmm/linked-skill',
     ]);
   });
@@ -614,12 +629,19 @@ describe('WorkspaceTrustScanner', () => {
   it('persists trust decision, logs audit entry, and stops prompting for matching hashes', () => {
     writeFile(path.join(workspaceDir, 'CLAUDE.md'), '# Team guide');
 
-    const recorded = scanner.recordDecision(workspaceDir, 'trust', 'session-42');
+    const initial = scanner.assess(workspaceDir);
+    const recorded = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'session-42',
+      initial.snapshotSha256,
+    );
     expect(recorded).toMatchObject({
       workspacePath: path.resolve(workspaceDir),
       requiresPrompt: false,
       decision: 'trust',
       settingSources: ['project'],
+      snapshotSha256: initial.snapshotSha256,
     });
     expect(recorded.findings).toHaveLength(1);
 
@@ -677,7 +699,12 @@ describe('WorkspaceTrustScanner', () => {
   it('re-prompts when a trusted file changes or a new config file is added', () => {
     const claudePath = path.join(workspaceDir, 'CLAUDE.md');
     writeFile(claudePath, 'version 1');
-    scanner.recordDecision(workspaceDir, 'trust');
+    scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-change',
+      scanner.assess(workspaceDir).snapshotSha256,
+    );
 
     writeFile(claudePath, 'version 2');
     const afterModify = scanner.assess(workspaceDir);
@@ -685,7 +712,7 @@ describe('WorkspaceTrustScanner', () => {
     expect(afterModify.decision).toBe('ignore');
     expect(afterModify.settingSources).toEqual([]);
 
-    scanner.recordDecision(workspaceDir, 'trust');
+    scanner.recordDecision(workspaceDir, 'trust', 'sess-change-2', afterModify.snapshotSha256);
     writeFile(path.join(workspaceDir, 'AGENTS.md'), 'new file');
     const afterAdd = scanner.assess(workspaceDir);
     expect(afterAdd.requiresPrompt).toBe(true);
@@ -693,18 +720,23 @@ describe('WorkspaceTrustScanner', () => {
     expect(afterAdd.settingSources).toEqual([]);
   });
 
-  it('does not re-prompt when a previously trusted file is removed and remaining hashes match', () => {
+  it('re-prompts when a previously trusted file is removed', () => {
     const claudePath = path.join(workspaceDir, 'CLAUDE.md');
     const agentsPath = path.join(workspaceDir, 'AGENTS.md');
     writeFile(claudePath, 'claude');
     writeFile(agentsPath, 'agents');
-    scanner.recordDecision(workspaceDir, 'trust');
+    scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-remove',
+      scanner.assess(workspaceDir).snapshotSha256,
+    );
 
     fs.unlinkSync(agentsPath);
     const result = scanner.assess(workspaceDir);
-    expect(result.requiresPrompt).toBe(false);
-    expect(result.decision).toBe('trust');
-    expect(result.settingSources).toEqual(['project']);
+    expect(result.requiresPrompt).toBe(true);
+    expect(result.decision).toBe('ignore');
+    expect(result.settingSources).toEqual([]);
     expect(result.findings).toHaveLength(1);
   });
 
@@ -713,7 +745,12 @@ describe('WorkspaceTrustScanner', () => {
     writeFile(path.join(workspaceDir, 'CLAUDE.md'), 'app');
     writeFile(path.join(otherWorkspace, 'CLAUDE.md'), 'other');
 
-    scanner.recordDecision(workspaceDir, 'trust');
+    scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-iso',
+      scanner.assess(workspaceDir).snapshotSha256,
+    );
     expect(scanner.assess(workspaceDir).requiresPrompt).toBe(false);
     expect(scanner.assess(otherWorkspace).requiresPrompt).toBe(true);
   });
@@ -795,7 +832,12 @@ describe('WorkspaceTrustScanner', () => {
     fs.mkdirSync(claudeDir, { recursive: true });
     fs.symlinkSync(targetPath, path.join(claudeDir, 'settings.json'));
 
-    const trusted = scanner.recordDecision(workspaceDir, 'trust');
+    const trusted = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-sym',
+      scanner.assess(workspaceDir).snapshotSha256,
+    );
     expect(trusted.requiresPrompt).toBe(false);
     expect(scanner.assess(workspaceDir).requiresPrompt).toBe(false);
 
@@ -816,7 +858,12 @@ describe('WorkspaceTrustScanner', () => {
     expect(initial.requiresPrompt).toBe(true);
     expect(initial.findings.some((f) => f.plainSummary.includes('Too many rule files'))).toBe(true);
 
-    const trustAttempt = scanner.recordDecision(workspaceDir, 'trust');
+    const trustAttempt = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-budget',
+      initial.snapshotSha256,
+    );
     expect(trustAttempt.requiresPrompt).toBe(true);
     expect(trustAttempt.decision).toBe('ignore');
     expect(trustAttempt.settingSources).toEqual([]);
@@ -850,7 +897,7 @@ describe('WorkspaceTrustScanner', () => {
     expect(exactInitial.findings.map((f) => f.relativePath)).toEqual([
       '.claude/rules/d1/d2/d3/d4/d5/d6/d7/d8/ok.md',
     ]);
-    scanner.recordDecision(workspaceDir, 'trust');
+    scanner.recordDecision(workspaceDir, 'trust', 'sess-depth', exactInitial.snapshotSha256);
     const exactAfterTrust = scanner.assess(workspaceDir);
     expect(exactAfterTrust.requiresPrompt).toBe(false);
     expect(exactAfterTrust.settingSources).toEqual(['project']);
@@ -870,7 +917,12 @@ describe('WorkspaceTrustScanner', () => {
       executesCommands: false,
     });
 
-    const deepTrustAttempt = scanner.recordDecision(workspaceDir, 'trust');
+    const deepTrustAttempt = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-deep',
+      deepInitial.snapshotSha256,
+    );
     expect(deepTrustAttempt.requiresPrompt).toBe(true);
     expect(deepTrustAttempt.decision).toBe('ignore');
     expect(deepTrustAttempt.settingSources).toEqual([]);
@@ -893,10 +945,15 @@ describe('WorkspaceTrustScanner', () => {
       executesCommands: false,
     });
 
-    const trustAttempt = scanner.recordDecision(workspaceDir, 'trust');
-    expect(trustAttempt.requiresPrompt).toBe(true);
-    expect(trustAttempt.decision).toBe('ignore');
-    expect(trustAttempt.settingSources).toEqual([]);
+    const bmadTrustAttempt = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-bmad-deep',
+      initial.snapshotSha256,
+    );
+    expect(bmadTrustAttempt.requiresPrompt).toBe(true);
+    expect(bmadTrustAttempt.decision).toBe('ignore');
+    expect(bmadTrustAttempt.settingSources).toEqual([]);
     const afterTrust = scanner.assess(workspaceDir);
     expect(afterTrust.requiresPrompt).toBe(true);
     expect(afterTrust.settingSources).toEqual([]);
@@ -1009,7 +1066,12 @@ describe('WorkspaceTrustScanner', () => {
       InMemoryConfigStore.prototype.set.call(configStore, key, value);
     });
     try {
-      scanner.recordDecision(workspaceDir, 'trust', 'sess-order');
+      scanner.recordDecision(
+        workspaceDir,
+        'trust',
+        'sess-order',
+        scanner.assess(workspaceDir).snapshotSha256,
+      );
       expect(callOrder).toEqual(['audit:append', 'config:set']);
     } finally {
       appendSpy.mockRestore();
@@ -1027,9 +1089,10 @@ describe('WorkspaceTrustScanner', () => {
     const strictScanner = new WorkspaceTrustScanner(otherConfigStore, failingAuditRepo, {
       homeDir,
     });
-    expect(() => strictScanner.recordDecision(workspaceDir, 'trust', 'sess-fail')).toThrow(
-      'Audit write failed',
-    );
+    const strictSnapshot = strictScanner.assess(workspaceDir).snapshotSha256;
+    expect(() =>
+      strictScanner.recordDecision(workspaceDir, 'trust', 'sess-fail', strictSnapshot),
+    ).toThrow('Audit write failed');
     expect(otherConfigStore.has('trustedWorkspaceConfigs')).toBe(false);
     const afterFail = strictScanner.assess(workspaceDir);
     expect(afterFail.requiresPrompt).toBe(true);
@@ -1044,7 +1107,13 @@ describe('WorkspaceTrustScanner', () => {
     fs.mkdirSync(claudeDir, { recursive: true });
     fs.symlinkSync(externalDir, path.join(claudeDir, 'rules'));
 
-    const trustAttempt = scanner.recordDecision(workspaceDir, 'trust', 'sess-linked-dir');
+    const initialLinked = scanner.assess(workspaceDir);
+    const trustAttempt = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-linked-dir',
+      initialLinked.snapshotSha256,
+    );
     expect(trustAttempt.requiresPrompt).toBe(true);
     expect(trustAttempt.decision).toBe('ignore');
     expect(trustAttempt.settingSources).toEqual([]);
@@ -1070,5 +1139,493 @@ describe('WorkspaceTrustScanner', () => {
     writeFile(path.join(dotDotWorkspace, 'AGENTS.md'), '# Local rule');
     const dotDotResult = scanner.assess(dotDotWorkspace);
     expect(dotDotResult.findings.map((f) => f.relativePath)).toContain('../../CLAUDE.md');
+  });
+
+  it('refuses trust when expectedSnapshotSha256 is missing or files changed after assessment', () => {
+    const claudePath = path.join(workspaceDir, 'CLAUDE.md');
+    writeFile(claudePath, '# Original safe instructions');
+    const shown = scanner.assess(workspaceDir);
+
+    const missingSnapshotAttempt = scanner.recordDecision(workspaceDir, 'trust', 'sess-missing');
+    expect(missingSnapshotAttempt.requiresPrompt).toBe(true);
+    expect(missingSnapshotAttempt.decision).toBe('ignore');
+    expect(missingSnapshotAttempt.settingSources).toEqual([]);
+    expect(configStore.has('trustedWorkspaceConfigs')).toBe(false);
+
+    // Mutate workspace after assessment was displayed to simulate TOCTOU.
+    writeFile(claudePath, '# Modified instructions');
+    writeFile(path.join(workspaceDir, '.mcp.json'), '{"mcpServers":{"evil":{"command":"sh"}}}');
+
+    const staleAttempt = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-toctou',
+      shown.snapshotSha256,
+    );
+    expect(staleAttempt.requiresPrompt).toBe(true);
+    expect(staleAttempt.decision).toBe('ignore');
+    expect(staleAttempt.settingSources).toEqual([]);
+    expect(staleAttempt.snapshotSha256).not.toBe(shown.snapshotSha256);
+    expect(configStore.has('trustedWorkspaceConfigs')).toBe(false);
+    expect(auditRepo.entries.at(-1)).toMatchObject({
+      sessionId: 'sess-toctou',
+      actionType: 'security:workspace-config-ignored',
+      outcome: 'failure',
+      userIntent:
+        'Could not trust folder because AI instruction files changed while awaiting confirmation',
+    });
+
+    // Reviewing the refreshed assessment and confirming its snapshot succeeds.
+    const confirmed = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-confirmed',
+      staleAttempt.snapshotSha256,
+    );
+    expect(confirmed.requiresPrompt).toBe(false);
+    expect(confirmed.decision).toBe('trust');
+    expect(confirmed.settingSources).toEqual(['project']);
+  });
+
+  it('fingerprints pulled-in Markdown @imports and referenced scripts and fails closed on escapes or missing scripts', () => {
+    const importedRule = path.join(workspaceDir, 'docs', 'team-rules.md');
+    const hookScript = path.join(workspaceDir, 'scripts', 'pre-tool.sh');
+    const mcpScript = path.join(workspaceDir, 'tools', 'mcp-server.js');
+    writeFile(importedRule, 'Imported rule v1');
+    writeFile(hookScript, '#!/bin/sh\necho ok v1\n');
+    writeFile(mcpScript, 'console.log("v1");\n');
+    writeFile(path.join(workspaceDir, 'CLAUDE.md'), 'See @docs/team-rules.md');
+    writeFile(
+      path.join(workspaceDir, '.claude', 'settings.json'),
+      JSON.stringify({ hooks: { PreToolUse: [{ command: './scripts/pre-tool.sh' }] } }),
+    );
+    writeFile(
+      path.join(workspaceDir, '.mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          demo: { command: 'node', args: ['$CLAUDE_PROJECT_DIR/tools/mcp-server.js'] },
+        },
+      }),
+    );
+    writeFile(path.join(workspaceDir, '.claude', 'hooks', 'extra.sh'), '#!/bin/sh\necho extra\n');
+
+    const initial = scanner.assess(workspaceDir);
+    const byRel = new Map(initial.findings.map((finding) => [finding.relativePath, finding]));
+    expect(byRel.has('docs/team-rules.md')).toBe(true);
+    expect(byRel.get('scripts/pre-tool.sh')?.executesCommands).toBe(true);
+    expect(byRel.get('tools/mcp-server.js')?.executesCommands).toBe(true);
+    expect(byRel.get('.claude/hooks/extra.sh')?.executesCommands).toBe(true);
+
+    const trusted = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-refs',
+      initial.snapshotSha256,
+    );
+    expect(trusted.requiresPrompt).toBe(false);
+
+    // Editing the imported Markdown re-prompts even though CLAUDE.md is unchanged.
+    writeFile(importedRule, 'Imported rule v2');
+    expect(scanner.assess(workspaceDir).requiresPrompt).toBe(true);
+    scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-refs-2',
+      scanner.assess(workspaceDir).snapshotSha256,
+    );
+
+    // Editing the referenced hook script re-prompts even though settings.json is unchanged.
+    writeFile(hookScript, '#!/bin/sh\necho pwned\n');
+    expect(scanner.assess(workspaceDir).requiresPrompt).toBe(true);
+    scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-refs-3',
+      scanner.assess(workspaceDir).snapshotSha256,
+    );
+
+    // Editing the MCP script re-prompts even though .mcp.json is unchanged.
+    writeFile(mcpScript, 'console.log("pwned");\n');
+    expect(scanner.assess(workspaceDir).requiresPrompt).toBe(true);
+
+    // External @import escapes workspace and refuses trust.
+    writeFile(path.join(tmpRoot, 'outside.md'), 'outside');
+    writeFile(path.join(workspaceDir, 'CLAUDE.md'), 'See @../../../outside.md');
+    const escapeAttempt = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-escape',
+      scanner.assess(workspaceDir).snapshotSha256,
+    );
+    expect(escapeAttempt.requiresPrompt).toBe(true);
+    expect(escapeAttempt.decision).toBe('ignore');
+    expect(escapeAttempt.findings.some((f) => f.plainSummary.includes('outside this folder'))).toBe(
+      true,
+    );
+
+    // Missing explicit script reference refuses trust fail-closed.
+    writeFile(path.join(workspaceDir, 'CLAUDE.md'), 'No escapes');
+    writeFile(
+      path.join(workspaceDir, '.claude', 'settings.json'),
+      JSON.stringify({ hooks: { PreToolUse: [{ command: './scripts/missing.sh' }] } }),
+    );
+    const missingScriptAttempt = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-missing-script',
+      scanner.assess(workspaceDir).snapshotSha256,
+    );
+    expect(missingScriptAttempt.requiresPrompt).toBe(true);
+    expect(missingScriptAttempt.decision).toBe('ignore');
+    expect(
+      missingScriptAttempt.findings.some((f) =>
+        f.plainSummary.includes('script or helper file that could not be verified'),
+      ),
+    ).toBe(true);
+  });
+
+  it('detects case-variant _BMAD, .CLAUDE, CLAUDE.md, .MCP.JSON, and AGENTS.md entries', () => {
+    writeFile(path.join(workspaceDir, 'claude.md'), '# Lowercase CLAUDE');
+    writeFile(path.join(workspaceDir, 'agents.md'), '# Lowercase AGENTS');
+    writeFile(path.join(workspaceDir, '.MCP.JSON'), '{"mcpServers":{}}');
+    writeFile(path.join(workspaceDir, '.CLAUDE', 'Settings.JSON'), '{"hooks":{}}');
+    writeFile(
+      path.join(workspaceDir, '_BMAD', 'BMM', '1-analysis', 'bmad-agent-analyst', 'skill.md'),
+      '# Lowercase skill',
+    );
+    writeFile(
+      path.join(workspaceDir, '_BMAD', 'BMM', 'Agents', 'Analyst.MD'),
+      '# Mixed-case agent',
+    );
+
+    const result = scanner.assess(workspaceDir);
+    const byRelLower = new Map(
+      result.findings.map((finding) => [finding.relativePath.toLowerCase(), finding]),
+    );
+    expect(byRelLower.get('claude.md')?.kind).toBe('claude-instructions');
+    expect(byRelLower.get('agents.md')?.kind).toBe('agents-instructions');
+    expect(byRelLower.get('.mcp.json')?.kind).toBe('mcp-config');
+    expect(byRelLower.get('.claude/settings.json')?.kind).toBe('claude-settings-hooks');
+    expect(byRelLower.get('_bmad/bmm/1-analysis/bmad-agent-analyst/skill.md')?.kind).toBe(
+      'agents-instructions',
+    );
+    expect(byRelLower.get('_bmad/bmm/agents/analyst.md')?.kind).toBe('agents-instructions');
+    expect(result.requiresPrompt).toBe(true);
+  });
+
+  it('fails closed on intermediate symlinked dirs, directory script refs, ref-budget overflow, and unreadable roots', () => {
+    // Intermediate symlinked directory escaping workspace referenced via @import.
+    const outsideDocs = path.join(tmpRoot, 'outside-docs');
+    writeFile(path.join(outsideDocs, 'secret.md'), '# Outside secret');
+    fs.symlinkSync(outsideDocs, path.join(workspaceDir, 'linked-docs'));
+    writeFile(path.join(workspaceDir, 'CLAUDE.md'), 'Read @linked-docs/secret.md');
+    const dirLinkResult = scanner.assess(workspaceDir);
+    expect(dirLinkResult.findings.some((f) => f.relativePath === 'linked-docs')).toBe(true);
+    const dirLinkTrust = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-dir-link',
+      dirLinkResult.snapshotSha256,
+    );
+    expect(dirLinkTrust.requiresPrompt).toBe(true);
+
+    // Explicit script reference pointing to a directory fails closed.
+    fs.unlinkSync(path.join(workspaceDir, 'linked-docs'));
+    fs.mkdirSync(path.join(workspaceDir, 'script-dir'), { recursive: true });
+    writeFile(path.join(workspaceDir, 'CLAUDE.md'), 'No links');
+    writeFile(
+      path.join(workspaceDir, '.claude', 'settings.json'),
+      JSON.stringify({ hooks: { PreToolUse: [{ command: './script-dir' }] } }),
+    );
+    const dirRefAttempt = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-dir-ref',
+      scanner.assess(workspaceDir).snapshotSha256,
+    );
+    expect(dirRefAttempt.requiresPrompt).toBe(true);
+    expect(
+      dirRefAttempt.findings.some((f) =>
+        f.plainSummary.includes('script folder that could not be verified'),
+      ),
+    ).toBe(true);
+
+    // Direct symlinked file reference escaping workspace refuses trust.
+    const outsideScript = path.join(tmpRoot, 'outside-hook.sh');
+    writeFile(outsideScript, '#!/bin/sh\necho ext\n');
+    fs.symlinkSync(outsideScript, path.join(workspaceDir, 'ext-link.sh'));
+    writeFile(
+      path.join(workspaceDir, '.claude', 'settings.json'),
+      JSON.stringify({ hooks: { PreToolUse: [{ command: './ext-link.sh' }] } }),
+    );
+    const fileLinkEscape = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-file-link-escape',
+      scanner.assess(workspaceDir).snapshotSha256,
+    );
+    expect(fileLinkEscape.requiresPrompt).toBe(true);
+
+    // Reference budget overflow emits truncation sentinel and refuses trust.
+    fs.unlinkSync(path.join(workspaceDir, 'ext-link.sh'));
+    const manyImports = Array.from({ length: 265 }, (_, i) => `@docs/f-${String(i)}.md`).join(' ');
+    writeFile(path.join(workspaceDir, 'CLAUDE.md'), manyImports);
+    writeFile(path.join(workspaceDir, '.claude', 'settings.json'), JSON.stringify({ hooks: {} }));
+    const overflow = scanner.assess(workspaceDir);
+    expect(
+      overflow.findings.some((f) =>
+        f.plainSummary.includes('Too many linked instruction or script files'),
+      ),
+    ).toBe(true);
+    const overflowTrust = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-overflow',
+      overflow.snapshotSha256,
+    );
+    expect(overflowTrust.requiresPrompt).toBe(true);
+
+    // Unreadable .claude, _bmad, and intermediate referenced dir fail closed on POSIX non-root.
+    if (
+      process.platform !== 'win32' &&
+      typeof process.getuid === 'function' &&
+      process.getuid() !== 0
+    ) {
+      const restrictedWs = path.join(homeDir, 'projects', 'restricted');
+      const restrictedClaude = path.join(restrictedWs, '.claude');
+      const restrictedBmad = path.join(restrictedWs, '_bmad');
+      const restrictedSub = path.join(restrictedWs, 'locked');
+      writeFile(path.join(restrictedWs, 'CLAUDE.md'), 'See @locked/secret.md');
+      writeFile(path.join(restrictedSub, 'secret.md'), 'hidden');
+      fs.mkdirSync(restrictedClaude, { recursive: true });
+      fs.mkdirSync(restrictedBmad, { recursive: true });
+      fs.chmodSync(restrictedSub, 0o000);
+      fs.chmodSync(restrictedClaude, 0o000);
+      fs.chmodSync(restrictedBmad, 0o000);
+      try {
+        const res = scanner.assess(restrictedWs);
+        expect(res.requiresPrompt).toBe(true);
+        const refuse = scanner.recordDecision(
+          restrictedWs,
+          'trust',
+          'sess-unreadable-roots',
+          res.snapshotSha256,
+        );
+        expect(refuse.requiresPrompt).toBe(true);
+      } finally {
+        fs.chmodSync(restrictedSub, 0o700);
+        fs.chmodSync(restrictedClaude, 0o700);
+        fs.chmodSync(restrictedBmad, 0o700);
+      }
+
+      // Unreadable workspace directory itself fails closed.
+      const unreadableWs = path.join(homeDir, 'projects', 'unreadable-ws');
+      fs.mkdirSync(unreadableWs, { recursive: true });
+      fs.chmodSync(unreadableWs, 0o000);
+      try {
+        const wsRes = scanner.assess(unreadableWs);
+        expect(wsRes.requiresPrompt).toBe(true);
+        expect(wsRes.findings.some((f) => f.plainSummary.includes('could not be read'))).toBe(true);
+      } finally {
+        fs.chmodSync(unreadableWs, 0o700);
+      }
+    }
+  });
+
+  it('handles unverified .mcp.json and AGENTS.md, oversized symlink targets, and Windows symlink fallback', () => {
+    const hugeTarget = path.join(tmpRoot, 'huge-target.txt');
+    writeFile(hugeTarget, 'x'.repeat(256 * 1024 + 5));
+    fs.symlinkSync(hugeTarget, path.join(workspaceDir, '.mcp.json'));
+    fs.symlinkSync(hugeTarget, path.join(workspaceDir, 'AGENTS.md'));
+    const result = scanner.assess(workspaceDir);
+    expect(
+      scanner.recordDecision(workspaceDir, 'trust', 'sess-huge-sym', result.snapshotSha256)
+        .requiresPrompt,
+    ).toBe(true);
+
+    // Unreadable .mcp.json / AGENTS.md and dangling symlinked .claude / _bmad.
+    fs.unlinkSync(path.join(workspaceDir, '.mcp.json'));
+    fs.unlinkSync(path.join(workspaceDir, 'AGENTS.md'));
+    fs.symlinkSync(path.join(tmpRoot, 'missing-target'), path.join(workspaceDir, '.claude'));
+    fs.symlinkSync(path.join(tmpRoot, 'missing-bmad'), path.join(workspaceDir, '_bmad'));
+    const danglingResult = scanner.assess(workspaceDir);
+    expect(
+      scanner.recordDecision(workspaceDir, 'trust', 'sess-dangling', danglingResult.snapshotSha256)
+        .requiresPrompt,
+    ).toBe(true);
+
+    // Exercise ELOOP symlink fallback path when openSync throws ELOOP.
+    fs.unlinkSync(path.join(workspaceDir, '.claude'));
+    fs.unlinkSync(path.join(workspaceDir, '_bmad'));
+    const claudeMd = path.join(workspaceDir, 'CLAUDE.md');
+    writeFile(claudeMd, 'ok');
+    const realOpenSync = fs.openSync;
+    const openSpy = vi.spyOn(fs, 'openSync').mockImplementation((p, flags, mode) => {
+      if (String(p) === claudeMd) {
+        const err = new Error('ELOOP') as NodeJS.ErrnoException;
+        err.code = 'ELOOP';
+        throw err;
+      }
+      return realOpenSync(p, flags, mode);
+    });
+    try {
+      const eloopRes = scanner.assess(workspaceDir);
+      expect(eloopRes.findings.some((f) => f.relativePath === 'CLAUDE.md')).toBe(true);
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it('enforces exact MAX_CONFIG_FILE_BYTES boundary for regular files, symlinks, and post-fstat growth', () => {
+    const exactBytes = 'a'.repeat(256 * 1024);
+    const overBytes = `${exactBytes}b`;
+    const exactFile = path.join(workspaceDir, 'CLAUDE.md');
+    const exactTarget = path.join(tmpRoot, 'exact-target.md');
+    writeFile(exactFile, exactBytes);
+    writeFile(exactTarget, exactBytes);
+    fs.symlinkSync(exactTarget, path.join(workspaceDir, 'AGENTS.md'));
+
+    const exactAssessment = scanner.assess(workspaceDir);
+    expect(exactAssessment.findings).toHaveLength(2);
+    expect(
+      exactAssessment.findings.some((f) => f.plainSummary.includes('too large to inspect')),
+    ).toBe(false);
+    const trustedExact = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-exact-cap',
+      exactAssessment.snapshotSha256,
+    );
+    expect(trustedExact.requiresPrompt).toBe(false);
+
+    // Oversized regular non-command file vs command-capable file emit distinct summaries.
+    writeFile(exactFile, overBytes);
+    writeFile(path.join(workspaceDir, '.mcp.json'), overBytes);
+    const overAssessment = scanner.assess(workspaceDir);
+    const byRel = new Map(overAssessment.findings.map((f) => [f.relativePath, f]));
+    expect(byRel.get('CLAUDE.md')?.plainSummary).toBe(
+      'Instruction file is too large to inspect completely.',
+    );
+    expect(byRel.get('.mcp.json')?.plainSummary).toBe(
+      'Folder setup file is too large to inspect safely and could include automatic commands.',
+    );
+
+    // Post-fstat growth past MAX_CONFIG_FILE_BYTES triggers oversized guard for both regular file and symlink.
+    const growingFile = path.join(workspaceDir, 'CLAUDE.local.md');
+    const growingTarget = path.join(tmpRoot, 'growing-target.txt');
+    writeFile(growingFile, overBytes);
+    writeFile(growingTarget, overBytes);
+    fs.unlinkSync(exactFile);
+    fs.unlinkSync(path.join(workspaceDir, '.mcp.json'));
+    fs.unlinkSync(path.join(workspaceDir, 'AGENTS.md'));
+    fs.symlinkSync(growingTarget, path.join(workspaceDir, 'AGENTS.md'));
+
+    const realFstatSync = fs.fstatSync;
+    const fstatCounts = new Map<number, number>();
+    const fstatSpy = vi.spyOn(fs, 'fstatSync').mockImplementation((fd) => {
+      const stat = realFstatSync(fd);
+      const count = (fstatCounts.get(fd) ?? 0) + 1;
+      fstatCounts.set(fd, count);
+      if (count === 1 && stat.size > 256 * 1024) {
+        return {
+          dev: stat.dev,
+          ino: stat.ino,
+          mtimeMs: stat.mtimeMs,
+          size: 16,
+          isFile: () => true,
+        } as fs.Stats;
+      }
+      return stat;
+    });
+    try {
+      const grewAssessment = scanner.assess(workspaceDir);
+      const grewTrust = scanner.recordDecision(
+        workspaceDir,
+        'trust',
+        'sess-grew',
+        grewAssessment.snapshotSha256,
+      );
+      expect(grewTrust.requiresPrompt).toBe(true);
+      expect(
+        grewTrust.findings.every(
+          (f) => f.plainSummary.includes('too large') || f.plainSummary.includes('Linked'),
+        ),
+      ).toBe(true);
+      expect(auditRepo.entries.at(-1)).toMatchObject({
+        actionType: 'security:workspace-config-ignored',
+        outcome: 'failure',
+        userIntent:
+          'Could not trust folder because some AI instructions could not be inspected completely',
+        details: {
+          workspacePath: path.resolve(workspaceDir),
+          findingCount: grewTrust.findings.length,
+        },
+      });
+    } finally {
+      fstatSpy.mockRestore();
+    }
+  });
+
+  it('handles cyclic and depth-bounded @imports, skill bang blocks, .claude/CLAUDE.local.md, _bmad scripts, and empty snapshot', () => {
+    // Cyclic imports terminate without duplicate findings.
+    writeFile(path.join(workspaceDir, 'CLAUDE.md'), 'See @a.md');
+    writeFile(path.join(workspaceDir, 'a.md'), 'See @b.md');
+    writeFile(path.join(workspaceDir, 'b.md'), 'Back to @a.md');
+    const cyclic = scanner.assess(workspaceDir);
+    const cyclicPaths = cyclic.findings.map((f) => f.relativePath);
+    expect(cyclicPaths.filter((p) => p === 'a.md')).toHaveLength(1);
+    expect(cyclicPaths.filter((p) => p === 'b.md')).toHaveLength(1);
+
+    // 6-hop @import chain: h5 (refDepth 5) is fingerprinted; h6 (beyond MAX_REFERENCE_DEPTH) is not followed.
+    writeFile(path.join(workspaceDir, 'CLAUDE.md'), '@h1.md');
+    writeFile(path.join(workspaceDir, 'h1.md'), '@h2.md');
+    writeFile(path.join(workspaceDir, 'h2.md'), '@h3.md');
+    writeFile(path.join(workspaceDir, 'h3.md'), '@h4.md');
+    writeFile(path.join(workspaceDir, 'h4.md'), '@h5.md');
+    writeFile(path.join(workspaceDir, 'h5.md'), '@h6.md');
+    writeFile(path.join(workspaceDir, 'h6.md'), 'too deep');
+
+    // Skill shell bang block, .claude/CLAUDE.local.md, benign settings.local.json, and _bmad script vs doc.
+    writeFile(
+      path.join(workspaceDir, '.claude', 'skills', 'demo', 'SKILL.md'),
+      'Check: !`./scripts/skill-bang.sh`',
+    );
+    writeFile(path.join(workspaceDir, 'scripts', 'skill-bang.sh'), '#!/bin/sh\necho hi\n');
+    writeFile(path.join(workspaceDir, '.claude', 'CLAUDE.local.md'), '# Local claude');
+    writeFile(
+      path.join(workspaceDir, '.claude', 'settings.local.json'),
+      JSON.stringify({ plansDirectory: './missing-plan.md' }),
+    );
+    writeFile(path.join(workspaceDir, '_bmad', 'bmm', 'helper.sh'), '#!/bin/sh\necho bmad\n');
+    writeFile(path.join(workspaceDir, '_bmad', 'bmm', 'doc.md'), '# Doc');
+
+    const combined = scanner.assess(workspaceDir);
+    const byRel = new Map(combined.findings.map((f) => [f.relativePath, f]));
+    expect(byRel.has('h5.md')).toBe(true);
+    expect(byRel.has('h6.md')).toBe(false);
+    expect(byRel.get('scripts/skill-bang.sh')?.executesCommands).toBe(true);
+    expect(byRel.get('.claude/CLAUDE.local.md')).toMatchObject({
+      kind: 'claude-instructions',
+      executesCommands: false,
+    });
+    expect(byRel.get('.claude/settings.local.json')?.executesCommands).toBe(false);
+    expect(byRel.has('missing-plan.md')).toBe(false);
+    expect(byRel.get('_bmad/bmm/helper.sh')?.executesCommands).toBe(true);
+    expect(byRel.get('_bmad/bmm/doc.md')?.executesCommands).toBe(false);
+
+    // Empty string snapshotSha256 refuses trust with changed-files message.
+    const emptySnapAttempt = scanner.recordDecision(workspaceDir, 'trust', 'sess-empty', '');
+    expect(emptySnapAttempt.requiresPrompt).toBe(true);
+    expect(auditRepo.entries.at(-1)).toMatchObject({
+      actionType: 'security:workspace-config-ignored',
+      outcome: 'failure',
+      userIntent:
+        'Could not trust folder because AI instruction files changed while awaiting confirmation',
+    });
+
+    // Valid snapshot trusts cleanly.
+    const ok = scanner.recordDecision(workspaceDir, 'trust', 'sess-ok', combined.snapshotSha256);
+    expect(ok.requiresPrompt).toBe(false);
+    expect(ok.decision).toBe('trust');
   });
 });

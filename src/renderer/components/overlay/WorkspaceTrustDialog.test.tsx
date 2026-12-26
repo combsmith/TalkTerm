@@ -10,6 +10,7 @@ const baseAssessment: WorkspaceTrustAssessment = {
   requiresPrompt: true,
   decision: 'ignore',
   settingSources: [],
+  snapshotSha256: 'snapshot-digest-001',
   findings: [
     {
       filePath: '/Users/demo/project/CLAUDE.md',

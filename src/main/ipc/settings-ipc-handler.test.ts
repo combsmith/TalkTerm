@@ -290,6 +290,7 @@ describe('SettingsIPCHandler', () => {
       requiresPrompt: true,
       decision: 'ignore',
       settingSources: [],
+      snapshotSha256: 'snap-123',
       findings: [],
     };
     const trustScanner = {
@@ -314,24 +315,56 @@ describe('SettingsIPCHandler', () => {
     expect(trustScanner.assess).toHaveBeenCalledWith('/tmp/ws');
     expect(() => assess?.({}, '')).toThrow('Workspace path must be a non-empty string');
 
-    expect(setTrust?.({}, '/tmp/ws', 'trust')).toEqual({ ...assessment, requiresPrompt: false });
-    expect(trustScanner.recordDecision).toHaveBeenCalledWith('/tmp/ws', 'trust');
-    expect(setTrust?.({}, '/tmp/ws', 'trust', 'session-99')).toEqual({
+    expect(setTrust?.({}, '/tmp/ws', 'trust', undefined, 'snap-123')).toEqual({
       ...assessment,
       requiresPrompt: false,
     });
-    expect(trustScanner.recordDecision).toHaveBeenCalledWith('/tmp/ws', 'trust', 'session-99');
+    expect(trustScanner.recordDecision).toHaveBeenCalledWith(
+      '/tmp/ws',
+      'trust',
+      'workspace-trust',
+      'snap-123',
+    );
+    expect(setTrust?.({}, '/tmp/ws', 'trust', 'session-99', 'snap-123')).toEqual({
+      ...assessment,
+      requiresPrompt: false,
+    });
+    expect(trustScanner.recordDecision).toHaveBeenCalledWith(
+      '/tmp/ws',
+      'trust',
+      'session-99',
+      'snap-123',
+    );
     expect(setTrust?.({}, '/tmp/ws', 'ignore')).toEqual({ ...assessment, requiresPrompt: false });
     expect(trustScanner.recordDecision).toHaveBeenCalledWith('/tmp/ws', 'ignore');
-    expect(() => setTrust?.({}, '', 'trust')).toThrow('Workspace path must be a non-empty string');
+    expect(setTrust?.({}, '/tmp/ws', 'ignore', 'session-99', 'snap-ignore')).toEqual({
+      ...assessment,
+      requiresPrompt: false,
+    });
+    expect(trustScanner.recordDecision).toHaveBeenCalledWith('/tmp/ws', 'ignore', 'session-99');
+    expect(() => setTrust?.({}, '', 'trust', undefined, 'snap-123')).toThrow(
+      'Workspace path must be a non-empty string',
+    );
     expect(() => setTrust?.({}, '/tmp/ws', 'allow')).toThrow(
       'Trust decision must be either "ignore" or "trust"',
     );
-    expect(() => setTrust?.({}, '/tmp/ws', 'trust', '')).toThrow(
+    expect(() => setTrust?.({}, '/tmp/ws', 'trust', '', 'snap-123')).toThrow(
       'Session ID must be a non-empty string',
     );
-    expect(() => setTrust?.({}, '/tmp/ws', 'trust', 123)).toThrow(
+    expect(() => setTrust?.({}, '/tmp/ws', 'trust', 123, 'snap-123')).toThrow(
       'Session ID must be a non-empty string',
+    );
+    expect(() => setTrust?.({}, '/tmp/ws', 'trust')).toThrow(
+      'Assessment snapshot must be a non-empty string',
+    );
+    expect(() => setTrust?.({}, '/tmp/ws', 'trust', 'session-99', '')).toThrow(
+      'Assessment snapshot must be a non-empty string',
+    );
+    expect(() => setTrust?.({}, '/tmp/ws', 'trust', 'session-99', 42)).toThrow(
+      'Assessment snapshot must be a non-empty string',
+    );
+    expect(() => setTrust?.({}, '/tmp/ws', 'ignore', 'session-99', '')).toThrow(
+      'Assessment snapshot must be a non-empty string',
     );
   });
 });

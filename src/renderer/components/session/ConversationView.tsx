@@ -1031,12 +1031,15 @@ export function ConversationView({
       return;
     }
     void window.electronAPI
-      .setWorkspaceTrust(currentWorkspace, decision, sessionId)
+      .setWorkspaceTrust(currentWorkspace, decision, sessionId, previousAssessment?.snapshotSha256)
       .then((updated) => {
         if (decision === 'trust' && updated.requiresPrompt) {
           setTrustAssessment(updated);
           setCaption(
-            "This folder couldn't be trusted because some files couldn't be inspected completely. Choose Ignore to continue safely.",
+            previousAssessment !== null &&
+              updated.snapshotSha256 !== previousAssessment.snapshotSha256
+              ? "This folder's AI instruction files changed before confirmation. Please review the updated list or choose Ignore."
+              : "This folder couldn't be trusted because some files couldn't be inspected completely. Choose Ignore to continue safely.",
           );
           setIsCaptionVisible(true);
           return;

@@ -158,16 +158,34 @@ export class SettingsIPCHandler implements IPCRegistrar {
 
       ipcMain.handle(
         IPC_CHANNELS.WORKSPACE_SET_TRUST,
-        (_event: unknown, workspacePath: unknown, decision: unknown, sessionId?: unknown) => {
+        (
+          _event: unknown,
+          workspacePath: unknown,
+          decision: unknown,
+          sessionId?: unknown,
+          expectedSnapshotSha256?: unknown,
+        ) => {
           const validPath = validateString(workspacePath, 'Workspace path');
           if (decision !== 'ignore' && decision !== 'trust') {
             throw new Error('Trust decision must be either "ignore" or "trust"');
           }
-          if (sessionId !== undefined) {
-            const validSessionId = validateString(sessionId, 'Session ID');
-            return trustScanner.recordDecision(validPath, decision, validSessionId);
+          const validSessionId =
+            sessionId !== undefined ? validateString(sessionId, 'Session ID') : undefined;
+          if (decision === 'trust') {
+            const validSnapshot = validateString(expectedSnapshotSha256, 'Assessment snapshot');
+            return trustScanner.recordDecision(
+              validPath,
+              'trust',
+              validSessionId ?? 'workspace-trust',
+              validSnapshot,
+            );
           }
-          return trustScanner.recordDecision(validPath, decision);
+          if (expectedSnapshotSha256 !== undefined) {
+            validateString(expectedSnapshotSha256, 'Assessment snapshot');
+          }
+          return validSessionId !== undefined
+            ? trustScanner.recordDecision(validPath, 'ignore', validSessionId)
+            : trustScanner.recordDecision(validPath, 'ignore');
         },
       );
     }

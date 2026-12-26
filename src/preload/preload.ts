@@ -87,12 +87,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
     workspacePath: string,
     decision: WorkspaceTrustDecision,
     sessionId?: string,
+    expectedSnapshotSha256?: string,
   ): Promise<WorkspaceTrustAssessment> =>
     ipcRenderer.invoke(
       IPC_CHANNELS.WORKSPACE_SET_TRUST,
       workspacePath,
       decision,
       sessionId,
+      expectedSnapshotSha256,
     ) as Promise<WorkspaceTrustAssessment>,
 
   // Launch

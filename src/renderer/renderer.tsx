@@ -35,6 +35,7 @@ if (typeof (window as { electronAPI?: unknown }).electronAPI === 'undefined') {
         requiresPrompt: false,
         decision: 'ignore',
         settingSources: [],
+        snapshotSha256: '',
         findings: [],
       }),
     setWorkspaceTrust: (workspacePath, decision) =>
@@ -43,6 +44,7 @@ if (typeof (window as { electronAPI?: unknown }).electronAPI === 'undefined') {
         requiresPrompt: false,
         decision,
         settingSources: [],
+        snapshotSha256: '',
         findings: [],
       }),
     assessLaunchState: () =>

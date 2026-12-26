@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
+import type { Readable, Writable } from 'node:stream';
 import {
   classifyError,
   createUserFriendlyMessage,
@@ -26,6 +27,29 @@ interface SdkModule {
   query(params: { prompt: string; options?: SdkQueryOptions }): SdkQuery;
 }
 
+export interface ClaudeCodeSpawnedProcess {
+  stdin: Writable;
+  stdout: Readable;
+  readonly killed: boolean;
+  readonly exitCode: number | null;
+  readonly signalCode?: NodeJS.Signals | null;
+  kill(signal: NodeJS.Signals): boolean;
+  on(event: 'exit', listener: (code: number | null, signal: NodeJS.Signals | null) => void): void;
+  on(event: 'error', listener: (error: Error) => void): void;
+  once(event: 'exit', listener: (code: number | null, signal: NodeJS.Signals | null) => void): void;
+  once(event: 'error', listener: (error: Error) => void): void;
+  off(event: 'exit', listener: (code: number | null, signal: NodeJS.Signals | null) => void): void;
+  off(event: 'error', listener: (error: Error) => void): void;
+}
+
+export type ClaudeCodeProcessSpawner = (options: {
+  command: string;
+  args: string[];
+  cwd?: string;
+  env: Record<string, string | undefined>;
+  signal: AbortSignal;
+}) => ClaudeCodeSpawnedProcess;
+
 interface SdkQueryOptions {
   abortController?: AbortController | undefined;
   cwd?: string | undefined;
@@ -48,6 +72,7 @@ interface SdkQueryOptions {
   forceLoginMethod?: 'claudeai' | 'console' | undefined;
   promptSuggestions?: boolean | undefined;
   settingSources?: SettingSource[] | undefined;
+  spawnClaudeCodeProcess?: ClaudeCodeProcessSpawner | undefined;
   hooks?:
     | Partial<Record<'PreToolUse' | 'PostToolUse' | 'PostToolUseFailure', SdkHookCallbackMatcher[]>>
     | undefined;
@@ -101,13 +126,12 @@ interface PendingQuestion {
 const AUDIT_BLOCKED_MESSAGE = 'Audit logging failed; action blocked for safety.';
 const CREDENTIAL_EXPIRY_WARNING_MS = 72 * 60 * 60 * 1000;
 
-/** Extract the primary path/command target from a tool input without logging raw payloads. */
-function extractToolTarget(input: unknown): string | undefined {
+function extractTargetFromKeys(input: unknown, keys: readonly string[]): string | undefined {
   if (typeof input !== 'object' || input === null || Array.isArray(input)) {
     return undefined;
   }
   const record = input as Record<string, unknown>;
-  for (const key of ['file_path', 'command', 'path', 'pattern']) {
+  for (const key of keys) {
     const value = record[key];
     if (typeof value === 'string' && value.length > 0) {
       return value;
@@ -116,12 +140,22 @@ function extractToolTarget(input: unknown): string | undefined {
   return undefined;
 }
 
+/** Extract non-command target metadata for persisted audit records (never persists raw shell commands). */
+function extractAuditToolTarget(input: unknown): string | undefined {
+  return extractTargetFromKeys(input, ['file_path', 'notebook_path', 'path', 'pattern']);
+}
+
+/** Extract the primary path/command target for ephemeral interactive confirmation prompts only. */
+function extractPromptToolTarget(input: unknown): string | undefined {
+  return extractTargetFromKeys(input, ['file_path', 'command', 'path', 'pattern']);
+}
+
 function buildToolAuditDetails(
   toolName: string,
   input: unknown,
   extra?: Record<string, unknown>,
 ): Record<string, unknown> {
-  const target = extractToolTarget(input);
+  const target = extractAuditToolTarget(input);
   return {
     toolName,
     ...(target !== undefined ? { target } : {}),
@@ -131,7 +165,7 @@ function buildToolAuditDetails(
 
 /** Build a human-readable description of a tool request for the confirm prompt. */
 function describeToolRequest(toolName: string, input: Record<string, unknown>): string {
-  const target = extractToolTarget(input);
+  const target = extractPromptToolTarget(input);
   return `${toolName}: ${target ?? toolName}`;
 }
 
@@ -347,6 +381,8 @@ export class ClaudeSdkBackend implements AgentBackend {
     ) => readonly SettingSource[] = () => [],
     /** Selected avatar persona ID used to resolve BMAD agent instructions. */
     private readonly getPersonaId: () => string = () => 'mary',
+    /** Optional custom process spawner (primarily used for real-SDK integration testing). */
+    private readonly spawnClaudeCodeProcess?: ClaudeCodeProcessSpawner,
   ) {}
 
   async *startSession(config: AgentSessionConfig): AsyncIterable<AgentEvent> {
@@ -1061,6 +1097,9 @@ export class ClaudeSdkBackend implements AgentBackend {
       permissionMode: 'default',
       promptSuggestions: true,
       settingSources: [...this.getSettingSources(overrides.cwd)],
+      ...(this.spawnClaudeCodeProcess !== undefined
+        ? { spawnClaudeCodeProcess: this.spawnClaudeCodeProcess }
+        : {}),
       hooks: this.buildAuditHooks(sessionId),
       canUseTool: this.createCanUseTool(overrides.cwd, sessionId),
       ...overrides,
@@ -1184,7 +1223,9 @@ export class ClaudeSdkBackend implements AgentBackend {
           const isNonRetryable =
             this.lastTurnError === 'error_max_budget_usd' ||
             this.lastTurnError === 'audit_log_failed' ||
-            this.lastTurnError === 'session_writes_lost';
+            this.lastTurnError === 'session_writes_lost' ||
+            this.lastTurnError.includes('onFailure') ||
+            this.lastTurnError.includes('did not register your hooks');
           if (
             event.type === 'error' &&
             attempt < maxRetries &&
