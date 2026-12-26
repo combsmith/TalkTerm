@@ -4,6 +4,7 @@ import {
   recoveryOptionsForCategory,
 } from '../../shared/types/domain/agent-error';
 import { IPC_CHANNELS } from '../../shared/types/domain/ipc-channels';
+import type { AuditRepository } from '../../shared/types/ports/audit-repository';
 import type { SessionRepository } from '../../shared/types/ports/session-repository';
 import type { AgentMessageRouter } from '../agent/agent-message-router';
 import {
@@ -19,11 +20,30 @@ export interface WebContents {
   isDestroyed?(): boolean;
 }
 
+function parseQuestionAnswers(value: unknown): Record<string, string> | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    return null;
+  }
+  const parsed: Record<string, string> = {};
+  for (const [key, entryValue] of Object.entries(value)) {
+    if (typeof entryValue !== 'string') {
+      return null;
+    }
+    parsed[key] = entryValue;
+  }
+  return parsed;
+}
+
 export class AgentIPCHandler implements IPCRegistrar {
   constructor(
     private readonly router: AgentMessageRouter,
     private readonly getWebContents: () => WebContents | null,
     private readonly sessionRepo?: SessionRepository,
+    private readonly auditRepo?: AuditRepository,
   ) {}
 
   private getUsableWebContents(): WebContents | null {
@@ -96,5 +116,25 @@ export class AgentIPCHandler implements IPCRegistrar {
       }
       this.router.respondToConfirmation(approved);
     });
+
+    ipcMain.on(IPC_CHANNELS.AGENT_ANSWER_QUESTIONS, (_event: unknown, answers: unknown) => {
+      const parsedAnswers = parseQuestionAnswers(answers);
+      if (parsedAnswers === null) {
+        console.warn('[AgentIPC] Ignoring agent:answer-questions with invalid payload');
+        return;
+      }
+      this.router.respondToQuestions(parsedAnswers);
+    });
+
+    const auditRepo = this.auditRepo;
+    if (auditRepo !== undefined) {
+      ipcMain.handle(
+        IPC_CHANNELS.AUDIT_GET_SESSION_HISTORY,
+        (_event: unknown, sessionId: unknown) => {
+          const validSessionId = validateString(sessionId, 'Session ID');
+          return auditRepo.findBySession(validSessionId);
+        },
+      );
+    }
   }
 }

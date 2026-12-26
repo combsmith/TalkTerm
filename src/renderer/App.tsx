@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactElement } from 'react';
+import { getPersonaById, getPersonaGreeting } from '../shared/types/domain/avatar-persona';
 import { determineFirstIncompleteStep } from '../shared/types/domain/launch-state';
 import { ConversationView } from './components/session/ConversationView';
 import { SessionGreeting } from './components/session/SessionGreeting';
@@ -20,6 +21,7 @@ interface AdminCheckResult {
 export function App(): ReactElement | null {
   const { currentStep, goToStep, completeCurrentStep } = useSetupRouter('needs-key');
   const [userName, setUserName] = useState('');
+  const [avatarPersonaId, setAvatarPersonaId] = useState('mary');
   const [phase, setPhase] = useState<AppPhase>('admin-check');
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [sessionError, setSessionError] = useState<string | null>(null);
@@ -69,6 +71,13 @@ export function App(): ReactElement | null {
         .then(([launchState, profile, savedWorkspace]) => {
           if (profile != null && profile.name !== '') {
             setUserName(profile.name);
+          }
+          if (
+            profile != null &&
+            profile.avatarPersonaId !== null &&
+            profile.avatarPersonaId !== ''
+          ) {
+            setAvatarPersonaId(profile.avatarPersonaId);
           }
           if (launchState.envKeyDetected === true) {
             setEnvKeyDetected(true);
@@ -241,6 +250,7 @@ export function App(): ReactElement | null {
       return (
         <AvatarSelection
           onSelect={(personaId: string) => {
+            setAvatarPersonaId(personaId);
             void window.electronAPI
               .selectAvatar(personaId)
               .then(() => {
@@ -306,10 +316,17 @@ export function App(): ReactElement | null {
   }
 
   // Conversation phase — main interaction
+  const persona = getPersonaById(avatarPersonaId);
+  const resolvedUserName = userName || 'there';
   return (
     <ConversationView
-      userName={userName || 'there'}
-      avatarName="Mary"
+      userName={resolvedUserName}
+      avatarName={persona.name}
+      riveAssetPath={persona.riveAssetPath}
+      accentColor={persona.accentColor}
+      ttsVoiceName={persona.ttsVoiceName}
+      greeting={getPersonaGreeting(persona, resolvedUserName)}
+      workspacePath={workspacePath}
       sessionId={sessionId ?? ''}
       onSetupKey={() => {
         setRecoveringKey(true);
