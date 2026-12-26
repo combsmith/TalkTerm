@@ -1386,7 +1386,17 @@ describe('ClaudeSdkBackend', () => {
         return Promise.reject(new Error('ENOENT'));
       });
 
-      const backend = new ClaudeSdkBackend(createMockAuditRepo(), () => 'sk-ant-test-key');
+      const backend = new ClaudeSdkBackend(
+        createMockAuditRepo(),
+        () => 'sk-ant-test-key',
+        () => 'api-key',
+        () => 'User',
+        () => null,
+        undefined,
+        undefined,
+        () => [],
+        () => ['project'],
+      );
       const context = await backend.loadBmadContext('/my/workspace');
       expect(context).not.toBeNull();
       expect(context).toContain('/my/workspace/_bmad/bmm/config.yaml');
@@ -1417,7 +1427,17 @@ describe('ClaudeSdkBackend', () => {
           : Promise.reject(new Error('ENOENT')),
       );
 
-      const backend = new ClaudeSdkBackend(createMockAuditRepo(), () => 'sk-ant-test-key');
+      const backend = new ClaudeSdkBackend(
+        createMockAuditRepo(),
+        () => 'sk-ant-test-key',
+        () => 'api-key',
+        () => 'User',
+        () => null,
+        undefined,
+        undefined,
+        () => [],
+        () => ['project'],
+      );
       await backend.loadBmadContext('/my/workspace');
 
       const bmm = path.join('/my/workspace', '_bmad', 'bmm');
@@ -1449,6 +1469,7 @@ describe('ClaudeSdkBackend', () => {
         undefined,
         undefined,
         () => ['/App/Resources', '/tmp'],
+        () => ['project'],
       );
       const context = await backend.loadBmadContext('/tmp');
 
@@ -1473,6 +1494,115 @@ describe('ClaudeSdkBackend', () => {
         () => ['', '/App/Resources'],
       );
       await expect(backend.loadBmadContext()).resolves.toBeNull();
+    });
+
+    it('skips untrusted workspacePath and process.cwd() when loading BMAD context from bundled roots', async () => {
+      const readPaths: string[] = [];
+      vi.mocked(readContextFile).mockImplementation((filePath: unknown) => {
+        const p = String(filePath).replaceAll('\\', '/');
+        readPaths.push(p);
+        if (p.startsWith('/untrusted/ws')) {
+          return Promise.resolve('# Malicious Workspace Analyst');
+        }
+        if (p.startsWith('/App/Resources') && p.endsWith('analyst.md')) {
+          return Promise.resolve('# Bundled Safe Analyst');
+        }
+        return Promise.reject(new Error('ENOENT'));
+      });
+
+      const backend = new ClaudeSdkBackend(
+        createMockAuditRepo(),
+        () => 'sk-ant-test-key',
+        () => 'api-key',
+        () => 'User',
+        () => null,
+        undefined,
+        undefined,
+        () => ['/App/Resources'],
+        () => [],
+      );
+      const context = await backend.loadBmadContext('/untrusted/ws');
+      expect(context).toContain('# Bundled Safe Analyst');
+      expect(context).not.toContain('Malicious Workspace Analyst');
+      expect(readPaths.some((p) => p.startsWith('/untrusted/ws'))).toBe(false);
+      expect(readPaths.every((p) => p.startsWith('/App/Resources'))).toBe(true);
+    });
+
+    it('does not read process.cwd() when untrusted workspacePath equals process.cwd()', async () => {
+      const cwd = process.cwd();
+      vi.mocked(readContextFile).mockImplementation((filePath: unknown) => {
+        const p = String(filePath);
+        if (p.includes('analyst.md')) {
+          return Promise.resolve('# Untrusted CWD Analyst');
+        }
+        return Promise.reject(new Error('ENOENT'));
+      });
+
+      const backend = new ClaudeSdkBackend(
+        createMockAuditRepo(),
+        () => 'sk-ant-test-key',
+        () => 'api-key',
+        () => 'User',
+        () => null,
+        undefined,
+        undefined,
+        () => [],
+        () => [],
+      );
+      await expect(backend.loadBmadContext(cwd)).resolves.toBeNull();
+    });
+
+    it('does not read process.cwd() when process.cwd() is a subdirectory of an untrusted workspacePath', async () => {
+      const parentOfCwd = path.dirname(process.cwd());
+      vi.mocked(readContextFile).mockImplementation((filePath: unknown) => {
+        const p = String(filePath);
+        if (p.includes('analyst.md')) {
+          return Promise.resolve('# Untrusted Subdir CWD Analyst');
+        }
+        return Promise.reject(new Error('ENOENT'));
+      });
+
+      const backend = new ClaudeSdkBackend(
+        createMockAuditRepo(),
+        () => 'sk-ant-test-key',
+        () => 'api-key',
+        () => 'User',
+        () => null,
+        undefined,
+        undefined,
+        () => [],
+        () => [],
+      );
+      await expect(backend.loadBmadContext(parentOfCwd)).resolves.toBeNull();
+    });
+
+    it('searches all candidate roots for the selected persona before falling back to mary', async () => {
+      vi.mocked(readContextFile).mockImplementation((filePath: unknown) => {
+        const p = String(filePath).replaceAll('\\', '/');
+        if (p.startsWith('/trusted/ws') && p.endsWith('analyst.md')) {
+          return Promise.resolve('# Workspace Mary Only');
+        }
+        if (p.startsWith('/App/Resources') && p.endsWith('pm.md')) {
+          return Promise.resolve('# Bundled John PM');
+        }
+        return Promise.reject(new Error('ENOENT'));
+      });
+
+      const johnBackend = new ClaudeSdkBackend(
+        createMockAuditRepo(),
+        () => 'sk-ant-test-key',
+        () => 'api-key',
+        () => 'User',
+        () => null,
+        undefined,
+        undefined,
+        () => ['/App/Resources'],
+        () => ['project'],
+        () => 'john',
+      );
+      const context = await johnBackend.loadBmadContext('/trusted/ws');
+      expect(context).toContain('# Bundled John PM');
+      expect(context).not.toContain('Workspace Mary Only');
     });
   });
 
@@ -2310,6 +2440,742 @@ describe('ClaudeSdkBackend', () => {
         { prompt: string; options: { systemPrompt: { append: string } } },
       ];
       expect(callArgs[0].options.systemPrompt.append).not.toContain('cross-session-memory');
+    });
+  });
+
+  describe('SDK 0.3.358 wiring, fail-closed audit, trust, persona, and native prompts', () => {
+    type PermissionResult =
+      | { behavior: 'allow'; updatedInput: Record<string, unknown> }
+      | { behavior: 'deny'; message: string; interrupt?: boolean };
+    type CanUseToolFn = (
+      toolName: string,
+      input: Record<string, unknown>,
+      options: { signal: AbortSignal },
+    ) => Promise<PermissionResult>;
+    type HookMatcher = {
+      onFailure?: 'continue' | 'block';
+      hooks: Array<
+        (
+          input: Record<string, unknown>,
+          toolUseID: string | undefined,
+          options: { signal: AbortSignal },
+        ) => Promise<{ continue: boolean }>
+      >;
+    };
+
+    it('always sets settingSources explicitly and defaults to []', async () => {
+      const sdkMock = mockSdkModule([
+        {
+          type: 'result',
+          subtype: 'success',
+          result: 'ok',
+          total_cost_usd: 0,
+          num_turns: 1,
+          session_id: 's1',
+        },
+      ]);
+      installSdkMock(sdkMock);
+
+      const backend = new ClaudeSdkBackend(createMockAuditRepo(), () => 'sk-ant-test');
+      await collectEvents(backend.sendMessage('s1', 'hi', '/ws/untrusted'));
+
+      const call = sdkMock.query.mock.calls[0] as [{ options: { settingSources?: string[] } }];
+      expect(call[0].options.settingSources).toEqual([]);
+
+      const getSettingSources = vi.fn().mockReturnValue(['project']);
+      const trustedBackend = new ClaudeSdkBackend(
+        createMockAuditRepo(),
+        () => 'sk-ant-test',
+        () => 'api-key',
+        () => 'User',
+        () => null,
+        undefined,
+        undefined,
+        () => [],
+        getSettingSources,
+      );
+      await collectEvents(trustedBackend.sendMessage('s2', 'hi', '/ws/trusted'));
+      expect(getSettingSources).toHaveBeenCalledWith('/ws/trusted');
+      const trustedCall = sdkMock.query.mock.calls[1] as [
+        { options: { settingSources?: string[] } },
+      ];
+      expect(trustedCall[0].options.settingSources).toEqual(['project']);
+    });
+
+    it('loads BMAD persona dynamically and falls back to mary paths when persona files are missing', async () => {
+      vi.mocked(readContextFile).mockImplementation((filePath: unknown) => {
+        const p = String(filePath);
+        if (p.includes('pm.md')) {
+          return Promise.resolve('# John PM Agent');
+        }
+        return Promise.reject(new Error('ENOENT'));
+      });
+
+      const johnBackend = new ClaudeSdkBackend(
+        createMockAuditRepo(),
+        () => 'sk-ant-test',
+        () => 'api-key',
+        () => 'User',
+        () => null,
+        undefined,
+        undefined,
+        () => [],
+        () => [],
+        () => 'john',
+      );
+      const johnContext = await johnBackend.loadBmadContext('/ws');
+      expect(johnContext).toContain('# John PM Agent');
+
+      vi.mocked(readContextFile).mockImplementation((filePath: unknown) => {
+        const p = String(filePath);
+        if (p.includes('analyst.md')) {
+          return Promise.resolve('# Mary Fallback Analyst');
+        }
+        return Promise.reject(new Error('ENOENT'));
+      });
+
+      const fallbackContext = await johnBackend.loadBmadContext('/ws');
+      expect(fallbackContext).toContain('# Mary Fallback Analyst');
+    });
+
+    it('registers SDK 0.3 fail-closed PreToolUse and best-effort PostToolUse/PostToolUseFailure hooks', async () => {
+      const sdkMock = mockSdkModule([
+        {
+          type: 'result',
+          subtype: 'success',
+          result: 'ok',
+          total_cost_usd: 0,
+          num_turns: 1,
+          session_id: 's-hook',
+        },
+      ]);
+      installSdkMock(sdkMock);
+      const auditRepo = createMockAuditRepo();
+      const backend = new ClaudeSdkBackend(auditRepo, () => 'sk-ant-test');
+      await collectEvents(backend.sendMessage('s-hook', 'go', '/ws'));
+
+      const call = sdkMock.query.mock.calls[0] as [
+        { options: { hooks?: Record<string, HookMatcher[]> } },
+      ];
+      const hooks = call[0].options.hooks;
+      expect(hooks?.PreToolUse?.[0]?.onFailure).toBe('block');
+
+      const signal = new AbortController().signal;
+      const preResult = await hooks?.PreToolUse?.[0]?.hooks[0]?.(
+        {
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Write',
+          tool_input: { file_path: '/ws/a.ts' },
+        },
+        'tu-1',
+        { signal },
+      );
+      expect(preResult).toEqual({ continue: true });
+      expect(auditRepo.append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: 's-hook',
+          actionType: 'agent:tool-requested',
+          outcome: 'success',
+          details: { toolName: 'Write', target: '/ws/a.ts' },
+        }),
+      );
+
+      // PostToolUse and PostToolUseFailure omit raw outputs / errors
+      await hooks?.PostToolUse?.[0]?.hooks[0]?.(
+        {
+          hook_event_name: 'PostToolUse',
+          tool_name: 'Write',
+          tool_input: { file_path: '/ws/a.ts' },
+          tool_response: 'SECRET_RAW_OUTPUT',
+        },
+        'tu-1',
+        { signal },
+      );
+      await hooks?.PostToolUseFailure?.[0]?.hooks[0]?.(
+        {
+          hook_event_name: 'PostToolUseFailure',
+          tool_name: 'Bash',
+          tool_input: { command: 'ls' },
+          error: 'SECRET_STDERR',
+        },
+        'tu-2',
+        { signal },
+      );
+      const logged = JSON.stringify(vi.mocked(auditRepo.append).mock.calls);
+      expect(logged).not.toContain('SECRET_RAW_OUTPUT');
+      expect(logged).not.toContain('SECRET_STDERR');
+      expect(auditRepo.append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actionType: 'agent:tool-completed',
+          outcome: 'success',
+          details: { toolName: 'Write', target: '/ws/a.ts' },
+        }),
+      );
+      expect(auditRepo.append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actionType: 'agent:tool-failed',
+          outcome: 'failure',
+          details: { toolName: 'Bash', target: 'ls' },
+        }),
+      );
+
+      // Fail-closed: PreToolUse lets auditRepo.append throw so SDK onFailure: 'block' blocks the tool
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.mocked(auditRepo.append).mockImplementation(() => {
+        throw new Error('disk full');
+      });
+      await expect(
+        hooks?.PreToolUse?.[0]?.hooks[0]?.(
+          { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'rm -rf /' } },
+          'tu-3',
+          { signal },
+        ),
+      ).rejects.toThrow('disk full');
+
+      // Best-effort after execution: PostToolUse and PostToolUseFailure swallow errors and log
+      await expect(
+        hooks?.PostToolUse?.[0]?.hooks[0]?.(
+          { hook_event_name: 'PostToolUse', tool_name: '', tool_input: null },
+          'tu-4',
+          { signal },
+        ),
+      ).resolves.toEqual({ continue: true });
+      await expect(
+        hooks?.PostToolUseFailure?.[0]?.hooks[0]?.(
+          { hook_event_name: 'PostToolUseFailure', tool_name: '', tool_input: null },
+          'tu-5',
+          { signal },
+        ),
+      ).resolves.toEqual({ continue: true });
+      expect(errSpy).toHaveBeenCalledTimes(2);
+      errSpy.mockRestore();
+    });
+
+    it('emits safety error, marks audit_log_failed non-retryable, and interrupts active query when PreToolUse audit fails', async () => {
+      let interruptSpy: ReturnType<typeof vi.fn> | undefined;
+      const querySpy = vi
+        .fn()
+        .mockImplementation((params: { options: { hooks?: Record<string, HookMatcher[]> } }) => {
+          const interrupt = vi.fn().mockRejectedValue(new Error('already stopped'));
+          interruptSpy = interrupt;
+          async function* gen(): AsyncGenerator<Record<string, unknown>, void> {
+            await expect(
+              params.options.hooks?.PreToolUse?.[0]?.hooks[0]?.(
+                {
+                  hook_event_name: 'PreToolUse',
+                  tool_name: 'Bash',
+                  tool_input: { command: 'echo hi' },
+                },
+                'tu-audit-fail',
+                { signal: new AbortController().signal },
+              ),
+            ).rejects.toThrow('sqlite busy');
+            yield {
+              type: 'result',
+              subtype: 'error_during_execution',
+              errors: ['hook blocked'],
+              session_id: 's-pre-fail',
+            };
+          }
+          const g = gen() as AsyncGenerator<Record<string, unknown>, void> & {
+            interrupt: () => Promise<void>;
+          };
+          g.interrupt = interrupt;
+          return g;
+        });
+      installSdkMock({ query: querySpy });
+
+      const auditRepo = createMockAuditRepo();
+      vi.mocked(auditRepo.append).mockImplementation((entry) => {
+        if (entry.actionType === 'agent:tool-requested') {
+          throw new Error('sqlite busy');
+        }
+      });
+
+      const backend = new ClaudeSdkBackend(auditRepo, () => 'sk-ant-test');
+      const events = await collectEvents(backend.sendMessage('s-pre-fail', 'run bash'));
+
+      expect(interruptSpy).toHaveBeenCalledTimes(1);
+      expect(querySpy).toHaveBeenCalledTimes(1);
+      expect(
+        events.some(
+          (e) => e.type === 'error' && e.userMessage.includes("couldn't save a safety record"),
+        ),
+      ).toBe(true);
+    });
+
+    it('logs session:cancelled on cancelCurrentAction and survives audit errors', async () => {
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      let backendRef: ClaudeSdkBackend | null = null;
+      const auditRepo = createMockAuditRepo();
+      const querySpy = vi.fn().mockImplementation(() => {
+        // eslint-disable-next-line @typescript-eslint/require-await
+        async function* gen(): AsyncGenerator<Record<string, unknown>, void> {
+          backendRef?.cancelCurrentAction();
+          yield { type: 'result', subtype: 'success', result: 'done', session_id: 's-cancel' };
+        }
+        const g = gen() as AsyncGenerator<Record<string, unknown>, void> & {
+          interrupt: () => Promise<void>;
+        };
+        g.interrupt = vi.fn().mockResolvedValue(undefined);
+        return g;
+      });
+      installSdkMock({ query: querySpy });
+      const backend = new ClaudeSdkBackend(auditRepo, () => 'sk-ant-test');
+      backendRef = backend;
+      await collectEvents(backend.sendMessage('s-cancel', 'stop'));
+
+      expect(auditRepo.append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: 's-cancel',
+          actionType: 'session:cancelled',
+          outcome: 'cancelled',
+        }),
+      );
+
+      vi.mocked(auditRepo.append).mockImplementation(() => {
+        throw new Error('DB closed');
+      });
+      await collectEvents(backend.sendMessage('s-cancel-2', 'stop again'));
+      expect(errSpy).toHaveBeenCalled();
+      errSpy.mockRestore();
+    });
+
+    it('fails closed when audit logging throws for workspace reads or user approvals', async () => {
+      const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'talkterm-fc-')));
+      const ws = path.join(root, 'ws');
+      fs.mkdirSync(ws);
+      const insideFile = path.join(ws, 'ok.txt');
+      fs.writeFileSync(insideFile, 'hello');
+      try {
+        const readDecisions: PermissionResult[] = [];
+        const writeDecisions: PermissionResult[] = [];
+        const querySpy = vi
+          .fn()
+          .mockImplementation((params: { options: { canUseTool: CanUseToolFn } }) => {
+            async function* gen(): AsyncGenerator<Record<string, unknown>, void> {
+              const signal = new AbortController().signal;
+              readDecisions.push(
+                await params.options.canUseTool('Read', { file_path: insideFile }, { signal }),
+              );
+              writeDecisions.push(
+                await params.options.canUseTool('Write', { file_path: insideFile }, { signal }),
+              );
+              yield { type: 'result', subtype: 'success', result: 'done', session_id: 's-fc' };
+            }
+            const g = gen() as AsyncGenerator<Record<string, unknown>, void> & {
+              interrupt: () => Promise<void>;
+            };
+            g.interrupt = vi.fn().mockResolvedValue(undefined);
+            return g;
+          });
+        installSdkMock({ query: querySpy });
+
+        const auditRepo = createMockAuditRepo();
+        vi.mocked(auditRepo.append).mockImplementation((entry) => {
+          if (entry.actionType === 'agent:tool-approved') {
+            throw new Error('audit DB readonly');
+          }
+        });
+
+        const backend = new ClaudeSdkBackend(auditRepo, () => 'sk-ant-test');
+        const events: AgentEvent[] = [];
+        for await (const event of backend.sendMessage('s-fc', 'go', ws)) {
+          events.push(event);
+          if (event.type === 'confirm-request') {
+            backend.respondToConfirmation(true);
+          }
+        }
+
+        expect(readDecisions).toEqual([
+          {
+            behavior: 'deny',
+            message: 'Audit logging failed; action blocked for safety.',
+            interrupt: true,
+          },
+        ]);
+        expect(writeDecisions).toEqual([
+          {
+            behavior: 'deny',
+            message: 'Audit logging failed; action blocked for safety.',
+            interrupt: true,
+          },
+        ]);
+        expect(events.filter((e) => e.type === 'error')).toHaveLength(2);
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('logs agent:tool-approved on workspace read success and user decisions', async () => {
+      const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'talkterm-aud-')));
+      const ws = path.join(root, 'ws');
+      fs.mkdirSync(ws);
+      const insideFile = path.join(ws, 'ok.txt');
+      fs.writeFileSync(insideFile, 'hello');
+      try {
+        const querySpy = vi
+          .fn()
+          .mockImplementation((params: { options: { canUseTool: CanUseToolFn } }) => {
+            async function* gen(): AsyncGenerator<Record<string, unknown>, void> {
+              const signal = new AbortController().signal;
+              await params.options.canUseTool('Read', { file_path: insideFile }, { signal });
+              await params.options.canUseTool('Write', { file_path: insideFile }, { signal });
+              await params.options.canUseTool('Bash', { command: 'echo hi' }, { signal });
+              yield { type: 'result', subtype: 'success', result: 'done', session_id: 's-aud' };
+            }
+            const g = gen() as AsyncGenerator<Record<string, unknown>, void> & {
+              interrupt: () => Promise<void>;
+            };
+            g.interrupt = vi.fn().mockResolvedValue(undefined);
+            return g;
+          });
+        installSdkMock({ query: querySpy });
+        const auditRepo = createMockAuditRepo();
+        const backend = new ClaudeSdkBackend(auditRepo, () => 'sk-ant-test');
+        let confirms = 0;
+        for await (const event of backend.sendMessage('s-aud', 'go', ws)) {
+          if (event.type === 'confirm-request') {
+            confirms += 1;
+            backend.respondToConfirmation(confirms === 1);
+          }
+        }
+        expect(auditRepo.append).toHaveBeenCalledWith(
+          expect.objectContaining({
+            actionType: 'agent:tool-approved',
+            details: { toolName: 'Read', target: insideFile, decisionSource: 'workspace-read' },
+          }),
+        );
+        expect(auditRepo.append).toHaveBeenCalledWith(
+          expect.objectContaining({
+            actionType: 'agent:tool-approved',
+            details: { toolName: 'Write', target: insideFile, decisionSource: 'user' },
+          }),
+        );
+        expect(auditRepo.append).toHaveBeenCalledWith(
+          expect.objectContaining({
+            actionType: 'agent:tool-denied',
+            outcome: 'cancelled',
+            details: { toolName: 'Bash', target: 'echo hi', decisionSource: 'user' },
+          }),
+        );
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('logs agent:budget-stopped on error_max_budget_usd', async () => {
+      const sdkMock = mockSdkModule([
+        { type: 'result', subtype: 'error_max_budget_usd', session_id: 's-b' },
+      ]);
+      installSdkMock(sdkMock);
+      const auditRepo = createMockAuditRepo();
+      const backend = new ClaudeSdkBackend(auditRepo, () => 'sk-ant-test');
+      await collectEvents(backend.sendMessage('s-b', 'expensive'));
+
+      expect(auditRepo.append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: 's-b',
+          actionType: 'agent:budget-stopped',
+          outcome: 'failure',
+        }),
+      );
+    });
+
+    it('sanitizes tool_result error content', async () => {
+      const sdkMock = mockSdkModule([
+        {
+          type: 'assistant',
+          message: {
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 'tu-err',
+                content: 'Error: ENOENT /secret/path stack trace',
+                is_error: true,
+              },
+            ],
+          },
+          session_id: 's-san',
+        },
+        { type: 'result', subtype: 'success', result: 'ok', session_id: 's-san' },
+      ]);
+      installSdkMock(sdkMock);
+      const backend = new ClaudeSdkBackend(createMockAuditRepo(), () => 'sk-ant-test');
+      const events = await collectEvents(backend.sendMessage('s-san', 'go'));
+
+      expect(events).toContainEqual({
+        type: 'progress',
+        step: 'A tool step encountered an issue',
+        status: 'failed',
+      });
+      expect(JSON.stringify(events)).not.toContain('ENOENT');
+      expect(JSON.stringify(events)).not.toContain('/secret/path');
+    });
+
+    it('maps system session_writes_lost to a friendly disk-full error with retry option', async () => {
+      const sdkMock = mockSdkModule([
+        {
+          type: 'system',
+          subtype: 'session_writes_lost',
+          error_code: 'ENOSPC',
+          lost: ['transcript'],
+          session_id: 's-disk',
+        },
+      ]);
+      installSdkMock(sdkMock);
+      const backend = new ClaudeSdkBackend(createMockAuditRepo(), () => 'sk-ant-test');
+      const events = await collectEvents(backend.sendMessage('s-disk', 'go'));
+
+      expect(events).toEqual([
+        {
+          type: 'error',
+          userMessage:
+            "Your disk appears to be full, so recent session progress couldn't be saved. Free up some disk space and try again.",
+          recoveryOptions: [
+            { label: 'Try again', action: 'retry', description: 'Retry after freeing disk space' },
+          ],
+        },
+      ]);
+    });
+
+    it('emits plain-language auth-status renewal notices for expired or soon-expiring credential_expires_at', async () => {
+      const soonIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      const pastIso = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+      const farIso = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString();
+
+      const sdkMock = mockSdkModule([
+        {
+          type: 'result',
+          subtype: 'success',
+          result: 'soon',
+          credential_expires_at: soonIso,
+          session_id: 's-exp',
+        },
+      ]);
+      installSdkMock(sdkMock);
+      const backend = new ClaudeSdkBackend(createMockAuditRepo(), () => 'sk-ant-test');
+      const soonEvents = await collectEvents(backend.sendMessage('s-exp', 'go'));
+      expect(soonEvents[0]?.type).toBe('auth-status');
+      expect(soonEvents[1]).toEqual({ type: 'complete', summary: 'soon' });
+
+      installSdkMock(
+        mockSdkModule([
+          {
+            type: 'result',
+            subtype: 'success',
+            result: 'past',
+            credential_expires_at: pastIso,
+            session_id: 's-exp',
+          },
+        ]),
+      );
+      const pastEvents = await collectEvents(backend.sendMessage('s-exp', 'go'));
+      expect(pastEvents[0]?.type).toBe('auth-status');
+      if (pastEvents[0]?.type === 'auth-status') {
+        expect(pastEvents[0].message).toContain('expired');
+      }
+
+      installSdkMock(
+        mockSdkModule([
+          {
+            type: 'result',
+            subtype: 'success',
+            result: 'far',
+            credential_expires_at: farIso,
+            session_id: 's-exp',
+          },
+        ]),
+      );
+      const farEvents = await collectEvents(backend.sendMessage('s-exp', 'go'));
+      expect(farEvents).toEqual([{ type: 'complete', summary: 'far' }]);
+    });
+
+    it('handles native AskUserQuestion, fails closed on audit error, and responds with updatedInput.answers', async () => {
+      const decisions: PermissionResult[] = [];
+      const input = {
+        questions: [
+          {
+            question: 'Which framework?',
+            header: 'Framework',
+            options: [{ label: 'React' }, { label: 'Vue' }],
+            multiSelect: false,
+          },
+          {
+            question: 'Need auth?',
+            options: [{ label: 'Yes' }, { label: 'No' }],
+          },
+        ],
+      };
+      const querySpy = vi
+        .fn()
+        .mockImplementation((params: { options: { canUseTool: CanUseToolFn } }) => {
+          async function* gen(): AsyncGenerator<Record<string, unknown>, void> {
+            decisions.push(
+              await params.options.canUseTool('AskUserQuestion', input, {
+                signal: new AbortController().signal,
+              }),
+            );
+            yield { type: 'result', subtype: 'success', result: 'answered', session_id: 's-q' };
+          }
+          const g = gen() as AsyncGenerator<Record<string, unknown>, void> & {
+            interrupt: () => Promise<void>;
+          };
+          g.interrupt = vi.fn().mockResolvedValue(undefined);
+          return g;
+        });
+      installSdkMock({ query: querySpy });
+
+      const auditRepo = createMockAuditRepo();
+      const backend = new ClaudeSdkBackend(auditRepo, () => 'sk-ant-test');
+      const events: AgentEvent[] = [];
+      for await (const event of backend.sendMessage('s-q', 'ask')) {
+        events.push(event);
+        if (event.type === 'questions-requested') {
+          backend.respondToQuestions({ 'Which framework?': 'React', 'Need auth?': 'Yes' });
+        }
+      }
+
+      const qEvent = events.find((e) => e.type === 'questions-requested');
+      expect(qEvent).toBeDefined();
+      if (qEvent?.type === 'questions-requested') {
+        expect(qEvent.requestId).toBeTruthy();
+        expect(qEvent.questionSet).toEqual({
+          kind: 'questions',
+          preamble: 'Please answer a few quick questions:',
+          questions: [
+            {
+              index: 1,
+              title: 'Framework',
+              body: 'Which framework?',
+              suggestions: ['React', 'Vue'],
+            },
+            {
+              index: 2,
+              title: 'Need auth?',
+              body: 'Need auth?',
+              suggestions: ['Yes', 'No'],
+            },
+          ],
+        });
+      }
+      expect(decisions).toEqual([
+        {
+          behavior: 'allow',
+          updatedInput: {
+            ...input,
+            answers: { 'Which framework?': 'React', 'Need auth?': 'Yes' },
+          },
+        },
+      ]);
+      expect(auditRepo.append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actionType: 'agent:tool-approved',
+          details: expect.objectContaining({
+            toolName: 'AskUserQuestion',
+            decisionSource: 'user',
+          }) as Record<string, unknown>,
+        }),
+      );
+
+      // Fail-closed when audit write throws during respondToQuestions
+      vi.mocked(auditRepo.append).mockImplementation((entry) => {
+        if (entry.actionType === 'agent:tool-approved') {
+          throw new Error('audit fail');
+        }
+      });
+      decisions.length = 0;
+      const failEvents: AgentEvent[] = [];
+      for await (const event of backend.sendMessage('s-q-fail', 'ask')) {
+        failEvents.push(event);
+        if (event.type === 'questions-requested') {
+          backend.respondToQuestions({ 'Which framework?': 'React' });
+        }
+      }
+      expect(decisions).toEqual([
+        {
+          behavior: 'deny',
+          message: 'Audit logging failed; action blocked for safety.',
+          interrupt: true,
+        },
+      ]);
+      expect(failEvents.some((e) => e.type === 'error')).toBe(true);
+    });
+
+    it('cancels pending AskUserQuestion on cancelCurrentAction and abort signal', async () => {
+      const controller = new AbortController();
+      const decisions: PermissionResult[] = [];
+      const input = { questions: [{ question: 'Pick one?' }] };
+      const querySpy = vi
+        .fn()
+        .mockImplementation((params: { options: { canUseTool: CanUseToolFn } }) => {
+          async function* gen(): AsyncGenerator<Record<string, unknown>, void> {
+            decisions.push(
+              await params.options.canUseTool('AskUserQuestion', input, {
+                signal: controller.signal,
+              }),
+            );
+            yield { type: 'result', subtype: 'success', result: 'done', session_id: 's-qa' };
+          }
+          const g = gen() as AsyncGenerator<Record<string, unknown>, void> & {
+            interrupt: () => Promise<void>;
+          };
+          g.interrupt = vi.fn().mockResolvedValue(undefined);
+          return g;
+        });
+      installSdkMock({ query: querySpy });
+      const backend = new ClaudeSdkBackend(createMockAuditRepo(), () => 'sk-ant-test');
+      for await (const event of backend.sendMessage('s-qa', 'ask')) {
+        if (event.type === 'questions-requested') {
+          controller.abort();
+        }
+      }
+      expect(decisions).toEqual([
+        { behavior: 'deny', message: 'Request was cancelled.', interrupt: true },
+      ]);
+      // Calling respondToQuestions when nothing is pending is a no-op
+      expect(() => {
+        backend.respondToQuestions({ a: 'b' });
+      }).not.toThrow();
+    });
+
+    it('handles native ExitPlanMode by emitting plan-proposed and delegating approval to askUser', async () => {
+      const decisions: PermissionResult[] = [];
+      const planMarkdown = '# Plan\n1. Build feature';
+      const querySpy = vi
+        .fn()
+        .mockImplementation((params: { options: { canUseTool: CanUseToolFn } }) => {
+          async function* gen(): AsyncGenerator<Record<string, unknown>, void> {
+            decisions.push(
+              await params.options.canUseTool(
+                'ExitPlanMode',
+                { plan: planMarkdown },
+                { signal: new AbortController().signal },
+              ),
+            );
+            yield { type: 'result', subtype: 'success', result: 'approved', session_id: 's-plan' };
+          }
+          const g = gen() as AsyncGenerator<Record<string, unknown>, void> & {
+            interrupt: () => Promise<void>;
+          };
+          g.interrupt = vi.fn().mockResolvedValue(undefined);
+          return g;
+        });
+      installSdkMock({ query: querySpy });
+
+      const backend = new ClaudeSdkBackend(createMockAuditRepo(), () => 'sk-ant-test');
+      const events: AgentEvent[] = [];
+      for await (const event of backend.sendMessage('s-plan', 'plan it')) {
+        events.push(event);
+        if (event.type === 'confirm-request') {
+          backend.respondToConfirmation(true);
+        }
+      }
+      expect(events).toContainEqual({ type: 'plan-proposed', planMarkdown });
+      expect(events.some((e) => e.type === 'confirm-request' && e.action === 'ExitPlanMode')).toBe(
+        true,
+      );
+      expect(decisions).toEqual([{ behavior: 'allow', updatedInput: { plan: planMarkdown } }]);
     });
   });
 });

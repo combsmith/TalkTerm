@@ -17,6 +17,9 @@ beforeEach(() => {
     value: {
       sendAgentMessage: vi.fn().mockResolvedValue(undefined),
       cancelAgent: vi.fn(),
+      respondToConfirmation: vi.fn(),
+      answerAgentQuestions: vi.fn(),
+      getSessionAuditHistory: vi.fn().mockResolvedValue([]),
       onAgentEvent: vi.fn().mockReturnValue(vi.fn()),
       startSession: vi.fn().mockResolvedValue('test-session-id'),
       resumeSession: vi.fn().mockResolvedValue(undefined),
@@ -30,6 +33,25 @@ beforeEach(() => {
       selectAvatar: vi.fn().mockResolvedValue(undefined),
       browseWorkspace: vi.fn().mockResolvedValue(null),
       setWorkspace: vi.fn().mockResolvedValue(undefined),
+      openFileUploadDialog: vi.fn().mockResolvedValue([]),
+      assessWorkspaceTrust: vi.fn().mockImplementation((wsPath: string) =>
+        Promise.resolve({
+          workspacePath: wsPath,
+          requiresPrompt: false,
+          decision: 'ignore',
+          settingSources: [],
+          findings: [],
+        }),
+      ),
+      setWorkspaceTrust: vi.fn().mockImplementation((wsPath: string, decision: string) =>
+        Promise.resolve({
+          workspacePath: wsPath,
+          requiresPrompt: false,
+          decision,
+          settingSources: [],
+          findings: [],
+        }),
+      ),
       assessLaunchState: vi.fn().mockResolvedValue({
         apiKeyValid: false,
         envKeyDetected: false,
@@ -367,4 +389,58 @@ describe('App', () => {
     // Existing session is preserved rather than starting a second session
     expect(window.electronAPI.startSession).toHaveBeenCalledTimes(1);
   }, 10000);
+
+  it('forwards the selected avatar persona and workspace path to ConversationView', async () => {
+    vi.mocked(window.electronAPI.assessLaunchState).mockResolvedValue({
+      apiKeyValid: true,
+      profileComplete: true,
+      avatarSelected: true,
+      workspaceSelected: true,
+      workspacePath: '/projects/winston-app',
+    });
+    vi.mocked(window.electronAPI.getProfile).mockResolvedValue({
+      name: 'Taylor',
+      avatarPersonaId: 'winston',
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    });
+
+    render(<App />);
+    passAdminCheck();
+
+    expect(await screen.findByText(/Hey Taylor/i)).toBeInTheDocument();
+    expect(
+      await screen.findByPlaceholderText(/speak to Winston/i, {}, { timeout: 3000 }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/I'm Winston, your BMAD Architect/i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(window.electronAPI.assessWorkspaceTrust).toHaveBeenCalledWith('/projects/winston-app');
+    });
+  });
+
+  it('uses the persona chosen during AvatarSelection when transitioning into ConversationView', async () => {
+    const user = userEvent.setup();
+
+    render(<App />);
+    passAdminCheck();
+
+    await user.click(screen.getByText(/Claude Pro \/ Max Subscription/));
+    await user.type(screen.getByPlaceholderText(/your name/i), 'Sam');
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+    await user.type(screen.getByTestId('folder-input'), '/projects/john-app');
+    await user.click(screen.getByRole('button', { name: /select folder/i }));
+
+    const selectJohnBtn = await screen.findByRole(
+      'button',
+      { name: /select john/i },
+      { timeout: 2500 },
+    );
+    await user.click(selectJohnBtn);
+
+    expect(
+      await screen.findByPlaceholderText(/speak to John/i, {}, { timeout: 3000 }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/I'm John, your BMAD Product Manager/i)).toBeInTheDocument();
+    expect(window.electronAPI.selectAvatar).toHaveBeenCalledWith('john');
+  });
 });

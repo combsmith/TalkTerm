@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import path from 'node:path';
 import {
   classifyError,
@@ -6,6 +7,9 @@ import {
 } from '../../shared/types/domain/agent-error';
 import type { AgentEvent } from '../../shared/types/domain/agent-event';
 import { createAuditEntry } from '../../shared/types/domain/audit-entry';
+import { getPersonaById } from '../../shared/types/domain/avatar-persona';
+import type { Question, QuestionSet } from '../../shared/types/domain/question-parser';
+import type { SettingSource } from '../../shared/types/domain/workspace-trust';
 import type {
   AgentBackend,
   AgentSessionConfig,
@@ -43,8 +47,30 @@ interface SdkQueryOptions {
   env?: Record<string, string | undefined> | undefined;
   forceLoginMethod?: 'claudeai' | 'console' | undefined;
   promptSuggestions?: boolean | undefined;
+  settingSources?: SettingSource[] | undefined;
+  hooks?:
+    | Partial<Record<'PreToolUse' | 'PostToolUse' | 'PostToolUseFailure', SdkHookCallbackMatcher[]>>
+    | undefined;
   /** Permission callback invoked by the SDK before running a tool that is not pre-approved. */
   canUseTool?: SdkCanUseTool | undefined;
+}
+
+interface SdkHookInput {
+  hook_event_name?: string;
+  tool_name?: string;
+  tool_input?: unknown;
+  session_id?: string;
+}
+
+type SdkHookCallback = (
+  input: SdkHookInput,
+  toolUseID: string | undefined,
+  options: { signal: AbortSignal },
+) => Promise<{ continue: boolean }>;
+
+interface SdkHookCallbackMatcher {
+  hooks: SdkHookCallback[];
+  onFailure?: 'continue' | 'block';
 }
 
 type SdkPermissionResult =
@@ -58,17 +84,124 @@ type SdkCanUseTool = (
 ) => Promise<SdkPermissionResult>;
 
 interface PendingPermission {
+  sessionId: string;
   toolName: string;
   input: Record<string, unknown>;
   resolve: (result: SdkPermissionResult) => void;
 }
 
+interface PendingQuestion {
+  requestId: string;
+  sessionId: string;
+  input: Record<string, unknown>;
+  questionSet: QuestionSet;
+  resolve: (result: SdkPermissionResult) => void;
+}
+
+const AUDIT_BLOCKED_MESSAGE = 'Audit logging failed; action blocked for safety.';
+const CREDENTIAL_EXPIRY_WARNING_MS = 72 * 60 * 60 * 1000;
+
+/** Extract the primary path/command target from a tool input without logging raw payloads. */
+function extractToolTarget(input: unknown): string | undefined {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    return undefined;
+  }
+  const record = input as Record<string, unknown>;
+  for (const key of ['file_path', 'command', 'path', 'pattern']) {
+    const value = record[key];
+    if (typeof value === 'string' && value.length > 0) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function buildToolAuditDetails(
+  toolName: string,
+  input: unknown,
+  extra?: Record<string, unknown>,
+): Record<string, unknown> {
+  const target = extractToolTarget(input);
+  return {
+    toolName,
+    ...(target !== undefined ? { target } : {}),
+    ...extra,
+  };
+}
+
 /** Build a human-readable description of a tool request for the confirm prompt. */
 function describeToolRequest(toolName: string, input: Record<string, unknown>): string {
-  const target = ['file_path', 'command', 'path', 'pattern']
-    .map((key) => input[key])
-    .find((value): value is string => typeof value === 'string');
+  const target = extractToolTarget(input);
   return `${toolName}: ${target ?? toolName}`;
+}
+
+/** Convert a native AskUserQuestion tool input into TalkTerm's QuestionSet structure. */
+function buildQuestionSetFromToolInput(input: Record<string, unknown>): QuestionSet {
+  const rawQuestions = input['questions'];
+  const questions: Question[] = [];
+  if (Array.isArray(rawQuestions)) {
+    for (const item of rawQuestions) {
+      if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+        continue;
+      }
+      const record = item as Record<string, unknown>;
+      const questionText = typeof record['question'] === 'string' ? record['question'] : '';
+      if (questionText === '') {
+        continue;
+      }
+      const rawHeader = record['header'];
+      const title =
+        typeof rawHeader === 'string' && rawHeader.trim() !== '' ? rawHeader.trim() : questionText;
+      const suggestions: string[] = [];
+      const rawOptions = record['options'];
+      if (Array.isArray(rawOptions)) {
+        for (const option of rawOptions) {
+          if (typeof option !== 'object' || option === null || Array.isArray(option)) {
+            continue;
+          }
+          const label = (option as Record<string, unknown>)['label'];
+          if (typeof label === 'string' && label.trim() !== '') {
+            suggestions.push(label);
+          }
+        }
+      }
+      questions.push({
+        index: questions.length + 1,
+        title,
+        body: questionText,
+        suggestions,
+      });
+    }
+  }
+  return {
+    kind: 'questions',
+    preamble: 'Please answer a few quick questions:',
+    questions,
+  };
+}
+
+/** Emit a plain-language renewal notice if a credential expires within 72 hours or already expired. */
+function buildCredentialExpiryEvents(credentialExpiresAt: string | undefined): AgentEvent[] {
+  if (typeof credentialExpiresAt !== 'string' || credentialExpiresAt.trim() === '') {
+    return [];
+  }
+  const expiresMs = Date.parse(credentialExpiresAt);
+  if (!Number.isFinite(expiresMs)) {
+    return [];
+  }
+  const remainingMs = expiresMs - Date.now();
+  if (remainingMs > CREDENTIAL_EXPIRY_WARNING_MS) {
+    return [];
+  }
+  return [
+    {
+      type: 'auth-status',
+      message:
+        remainingMs <= 0
+          ? 'Your Claude sign-in has expired. Please sign in again to keep going.'
+          : 'Your Claude sign-in expires soon. Please sign in again within the next few days.',
+    },
+  ];
 }
 
 /**
@@ -116,6 +249,7 @@ interface SdkResultSuccess {
   result: string;
   total_cost_usd: number;
   num_turns: number;
+  credential_expires_at?: string;
   session_id: string;
 }
 
@@ -123,6 +257,7 @@ interface SdkResultError {
   type: 'result';
   subtype: string;
   errors?: string[];
+  credential_expires_at?: string;
   session_id: string;
 }
 
@@ -183,11 +318,14 @@ interface ConversationTurn {
 export class ClaudeSdkBackend implements AgentBackend {
   private abortController: AbortController | null = null;
   private activeQuery: SdkQuery | null = null;
+  private activeSessionId: string | null = null;
   private lastTurnError = '';
   private readonly sessionHistory = new Map<string, ConversationTurn[]>();
   private readonly sdkSessionIds = new Map<string, string>();
   /** Tool-permission requests awaiting a user decision; the head is the one shown in the UI. */
   private readonly permissionQueue: PendingPermission[] = [];
+  /** Native AskUserQuestion requests awaiting user answers; the head is the one shown in the UI. */
+  private readonly questionQueue: PendingQuestion[] = [];
   /** Events raised outside the SDK message stream (e.g. permission prompts) awaiting delivery. */
   private readonly injectedEvents: AgentEvent[] = [];
   /** Wakes consumeSdkStream when an injected event arrives while it awaits the SDK. */
@@ -203,6 +341,12 @@ export class ClaudeSdkBackend implements AgentBackend {
     private readonly getSdkSessionId?: (sessionId: string) => string | null,
     /** Directories containing bundled `_bmad` assets (e.g. Electron resources path). */
     private readonly getBundledAssetRoots: () => readonly string[] = () => [],
+    /** Trusted SDK setting sources for the active workspace (defaults to empty for safety). */
+    private readonly getSettingSources: (
+      workspacePath?: string,
+    ) => readonly SettingSource[] = () => [],
+    /** Selected avatar persona ID used to resolve BMAD agent instructions. */
+    private readonly getPersonaId: () => string = () => 'mary',
   ) {}
 
   async *startSession(config: AgentSessionConfig): AsyncIterable<AgentEvent> {
@@ -300,7 +444,18 @@ export class ClaudeSdkBackend implements AgentBackend {
   }
 
   cancelCurrentAction(): void {
+    const sessionId = this.activeSessionId;
     this.denyAllPermissions('Request was cancelled.');
+    this.denyPendingQuestions('Request was cancelled.');
+    if (sessionId !== null) {
+      try {
+        this.auditRepo.append(
+          createAuditEntry(sessionId, 'session:cancelled', 'cancelled', 'User cancelled action'),
+        );
+      } catch (err: unknown) {
+        console.error('[ClaudeSdkBackend] Failed to record cancellation audit:', err);
+      }
+    }
     this.abortController?.abort();
     // Fire-and-forget interrupt on the active query — ignore if already completed
     this.activeQuery?.interrupt().catch((err: unknown) => {
@@ -312,16 +467,113 @@ export class ClaudeSdkBackend implements AgentBackend {
   respondToConfirmation(approved: boolean): void {
     const current = this.permissionQueue.shift();
     if (current === undefined) return;
-    current.resolve(
-      approved
-        ? { behavior: 'allow', updatedInput: current.input }
-        : { behavior: 'deny', message: 'The user declined this action.', interrupt: true },
-    );
+    if (approved) {
+      try {
+        this.recordToolAudit(
+          current.sessionId,
+          'agent:tool-approved',
+          'success',
+          'User approved tool action',
+          current.toolName,
+          current.input,
+          { decisionSource: 'user' },
+        );
+      } catch {
+        this.pushAuditFailureError();
+        current.resolve({ behavior: 'deny', message: AUDIT_BLOCKED_MESSAGE, interrupt: true });
+        this.presentNextPermission();
+        return;
+      }
+      current.resolve({ behavior: 'allow', updatedInput: current.input });
+    } else {
+      try {
+        this.recordToolAudit(
+          current.sessionId,
+          'agent:tool-denied',
+          'cancelled',
+          'User declined tool action',
+          current.toolName,
+          current.input,
+          { decisionSource: 'user' },
+        );
+      } catch (err: unknown) {
+        console.error('[ClaudeSdkBackend] Failed to record tool denial audit:', err);
+      }
+      current.resolve({
+        behavior: 'deny',
+        message: 'The user declined this action.',
+        interrupt: true,
+      });
+    }
     this.presentNextPermission();
+  }
+
+  /** Resolve the pending AskUserQuestion request with user-supplied answers. */
+  respondToQuestions(answers: Record<string, string>): void {
+    const pending = this.questionQueue.shift();
+    if (pending === undefined) return;
+    try {
+      this.recordToolAudit(
+        pending.sessionId,
+        'agent:tool-approved',
+        'success',
+        'User answered assistant questions',
+        'AskUserQuestion',
+        pending.input,
+        { decisionSource: 'user', answerCount: Object.keys(answers).length },
+      );
+    } catch {
+      this.pushAuditFailureError();
+      pending.resolve({ behavior: 'deny', message: AUDIT_BLOCKED_MESSAGE, interrupt: true });
+      this.presentNextQuestion();
+      return;
+    }
+    pending.resolve({ behavior: 'allow', updatedInput: { ...pending.input, answers } });
+    this.presentNextQuestion();
+  }
+
+  private recordToolAudit(
+    sessionId: string,
+    actionType: string,
+    outcome: 'success' | 'failure' | 'cancelled',
+    userIntent: string,
+    toolName: string,
+    input: unknown,
+    extra?: Record<string, unknown>,
+  ): void {
+    this.auditRepo.append(
+      createAuditEntry(
+        sessionId,
+        actionType,
+        outcome,
+        userIntent,
+        buildToolAuditDetails(toolName, input, extra),
+      ),
+    );
+  }
+
+  private pushAuditFailureError(): void {
+    this.lastTurnError = 'audit_log_failed';
+    this.injectedEvents.push({
+      type: 'error',
+      userMessage:
+        "I couldn't save a safety record for that action, so I stopped it to keep things safe.",
+      recoveryOptions: [
+        { label: 'Try again', action: 'retry', description: 'Retry after checking disk access' },
+      ],
+    });
+    this.wakeConsumer?.();
   }
 
   private denyAllPermissions(message: string): void {
     const pending = this.permissionQueue.splice(0);
+    for (const request of pending) {
+      request.resolve({ behavior: 'deny', message, interrupt: true });
+    }
+  }
+
+  private denyPendingQuestions(message: string): void {
+    const pending = this.questionQueue.splice(0);
     for (const request of pending) {
       request.resolve({ behavior: 'deny', message, interrupt: true });
     }
@@ -339,23 +591,108 @@ export class ClaudeSdkBackend implements AgentBackend {
     this.wakeConsumer?.();
   }
 
+  /** Surface the head of the question queue to the UI as a questions-requested event. */
+  private presentNextQuestion(): void {
+    const next = this.questionQueue[0];
+    if (next === undefined) return;
+    this.injectedEvents.push({
+      type: 'questions-requested',
+      requestId: next.requestId,
+      questionSet: next.questionSet,
+    });
+    this.wakeConsumer?.();
+  }
+
   /**
    * SDK permission callback for a query running in `workspacePath`. Read-only tools are
-   * allowed when every path they touch resolves inside the workspace; everything else
+   * allowed when every path they touch resolves inside the workspace (fail-closed on audit
+   * error); AskUserQuestion and ExitPlanMode emit native interactive events; everything else
    * goes to the user.
    */
-  private createCanUseTool(workspacePath: string | undefined): SdkCanUseTool {
+  private createCanUseTool(workspacePath: string | undefined, sessionId: string): SdkCanUseTool {
     return (toolName, input, options) => {
+      if (toolName === 'AskUserQuestion') {
+        const questionSet = buildQuestionSetFromToolInput(input);
+        if (questionSet.questions.length > 0) {
+          return this.askQuestions(input, questionSet, options, sessionId);
+        }
+        return this.askUser(toolName, input, options, sessionId);
+      }
+      if (toolName === 'ExitPlanMode') {
+        if (!options.signal.aborted) {
+          const planMarkdown = typeof input['plan'] === 'string' ? input['plan'] : '';
+          this.injectedEvents.push({ type: 'plan-proposed', planMarkdown });
+          this.wakeConsumer?.();
+        }
+        return this.askUser(toolName, input, options, sessionId);
+      }
       // Other tools are queued synchronously so prompts keep the SDK's request order.
       if (!READ_ONLY_TOOLS.has(toolName)) {
-        return this.askUser(toolName, input, options);
+        return this.askUser(toolName, input, options, sessionId);
       }
-      return isReadWithinWorkspace(toolName, input, workspacePath).then((inside) =>
-        inside
-          ? { behavior: 'allow', updatedInput: input }
-          : this.askUser(toolName, input, options),
-      );
+      return isReadWithinWorkspace(toolName, input, workspacePath).then((inside) => {
+        if (!inside) {
+          return this.askUser(toolName, input, options, sessionId);
+        }
+        try {
+          this.recordToolAudit(
+            sessionId,
+            'agent:tool-approved',
+            'success',
+            'Auto-allowed workspace read',
+            toolName,
+            input,
+            { decisionSource: 'workspace-read' },
+          );
+        } catch {
+          this.pushAuditFailureError();
+          return {
+            behavior: 'deny',
+            message: AUDIT_BLOCKED_MESSAGE,
+            interrupt: true,
+          };
+        }
+        return { behavior: 'allow', updatedInput: input };
+      });
     };
+  }
+
+  private askQuestions(
+    input: Record<string, unknown>,
+    questionSet: QuestionSet,
+    { signal }: { signal: AbortSignal },
+    sessionId: string,
+  ): Promise<SdkPermissionResult> {
+    return new Promise<SdkPermissionResult>((resolve) => {
+      if (signal.aborted) {
+        resolve({ behavior: 'deny', message: 'Request was cancelled.', interrupt: true });
+        return;
+      }
+      const request: PendingQuestion = {
+        requestId: crypto.randomUUID(),
+        sessionId,
+        input,
+        questionSet,
+        resolve,
+      };
+      this.questionQueue.push(request);
+      signal.addEventListener(
+        'abort',
+        () => {
+          const index = this.questionQueue.indexOf(request);
+          if (index === -1) return;
+          this.questionQueue.splice(index, 1);
+          resolve({ behavior: 'deny', message: 'Request was cancelled.', interrupt: true });
+          if (index === 0) {
+            this.presentNextQuestion();
+          }
+        },
+        { once: true },
+      );
+      if (this.questionQueue.length === 1) {
+        this.presentNextQuestion();
+      }
+    });
   }
 
   /**
@@ -363,13 +700,18 @@ export class ClaudeSdkBackend implements AgentBackend {
    * through respondToConfirmation) before the tool runs.
    * Concurrent requests (parallel tool calls) are queued and presented one at a time.
    */
-  private readonly askUser: SdkCanUseTool = (toolName, input, { signal }) =>
-    new Promise<SdkPermissionResult>((resolve) => {
+  private askUser(
+    toolName: string,
+    input: Record<string, unknown>,
+    { signal }: { signal: AbortSignal },
+    sessionId: string,
+  ): Promise<SdkPermissionResult> {
+    return new Promise<SdkPermissionResult>((resolve) => {
       if (signal.aborted) {
         resolve({ behavior: 'deny', message: 'Request was cancelled.', interrupt: true });
         return;
       }
-      const request: PendingPermission = { toolName, input, resolve };
+      const request: PendingPermission = { sessionId, toolName, input, resolve };
       this.permissionQueue.push(request);
       signal.addEventListener(
         'abort',
@@ -388,6 +730,7 @@ export class ClaudeSdkBackend implements AgentBackend {
         this.presentNextPermission();
       }
     });
+  }
 
   // eslint-disable-next-line @typescript-eslint/require-await -- will be async when resume uses SDK
   async *resumeSession(sessionId: string): AsyncIterable<AgentEvent> {
@@ -436,37 +779,36 @@ export class ClaudeSdkBackend implements AgentBackend {
    */
   private async tryLoadBmadFromDir(
     dir: string,
+    relativePaths: readonly string[],
   ): Promise<{ agent: string; config: string | null } | null> {
-    const legacyAgentPath = path.join(dir, '_bmad', 'bmm', 'agents', 'analyst.md');
-    const skillAgentPath = path.join(
-      dir,
-      '_bmad',
-      'bmm',
-      '1-analysis',
-      'bmad-agent-analyst',
-      'SKILL.md',
-    );
+    const candidatePaths = relativePaths.map((relPath) => path.join(dir, ...relPath.split('/')));
+    const firstCandidatePath = candidatePaths[0];
+    if (firstCandidatePath === undefined) {
+      return null;
+    }
     const configPath = path.join(dir, '_bmad', 'bmm', 'config.yaml');
 
-    const [legacyResult, configResult] = await Promise.allSettled([
-      readContextFile(legacyAgentPath, dir),
+    const [firstResult, configResult] = await Promise.allSettled([
+      readContextFile(firstCandidatePath, dir),
       readContextFile(configPath, dir),
     ]);
 
-    let agentContent: string | null =
-      legacyResult.status === 'fulfilled' ? legacyResult.value : null;
-    let resolvedAgentPath = legacyAgentPath;
+    let agentContent: string | null = firstResult.status === 'fulfilled' ? firstResult.value : null;
+    let resolvedAgentPath = firstCandidatePath;
 
     if (agentContent === null) {
-      const [skillResult] = await Promise.allSettled([readContextFile(skillAgentPath, dir)]);
-      if (skillResult.status === 'fulfilled') {
-        agentContent = skillResult.value;
-        resolvedAgentPath = skillAgentPath;
+      for (const candidatePath of candidatePaths.slice(1)) {
+        const [result] = await Promise.allSettled([readContextFile(candidatePath, dir)]);
+        if (result.status === 'fulfilled') {
+          agentContent = result.value;
+          resolvedAgentPath = candidatePath;
+          break;
+        }
       }
     }
 
     if (agentContent === null) {
-      this.debugLog(`[SDK Debug] No BMAD agent at ${legacyAgentPath} or ${skillAgentPath}`);
+      this.debugLog(`[SDK Debug] No BMAD agent found in ${candidatePaths.join(' or ')}`);
       return null;
     }
 
@@ -490,32 +832,61 @@ export class ClaudeSdkBackend implements AgentBackend {
         candidates.push(dir);
       }
     };
-    if (workspacePath !== undefined) {
+    const isWorkspaceTrusted =
+      workspacePath !== undefined && this.getSettingSources(workspacePath).includes('project');
+    if (isWorkspaceTrusted) {
       addCandidate(workspacePath);
     }
     // Bundled assets are independent of the launch directory (packaged apps start with cwd '/')
-    for (const root of this.getBundledAssetRoots()) {
+    const bundledRoots = this.getBundledAssetRoots();
+    for (const root of bundledRoots) {
       addCandidate(root);
     }
-    // Last resort: launch directory (project root when running from a checkout)
-    const appRoot = process.cwd();
-    addCandidate(appRoot);
+    // Last resort: launch directory (only when no bundled roots are configured and it is not inside an untrusted workspace)
+    if (bundledRoots.every((root) => root === '')) {
+      const appRoot = process.cwd();
+      const relToWorkspace =
+        workspacePath !== undefined
+          ? path.relative(path.resolve(workspacePath), path.resolve(appRoot))
+          : '..';
+      const aliasesUntrustedWorkspace =
+        workspacePath !== undefined &&
+        (relToWorkspace === '' ||
+          (!relToWorkspace.startsWith('..') && !path.isAbsolute(relToWorkspace)));
+      if (!aliasesUntrustedWorkspace) {
+        addCandidate(appRoot);
+      }
+    }
+
+    const primaryRelativePaths = [...getPersonaById(this.getPersonaId()).bmadAgentRelativePaths];
+    const fallbackRelativePaths = getPersonaById('mary').bmadAgentRelativePaths.filter(
+      (relPath) => !primaryRelativePaths.includes(relPath),
+    );
+    const pathGroups: ReadonlyArray<readonly string[]> =
+      fallbackRelativePaths.length > 0
+        ? [primaryRelativePaths, fallbackRelativePaths]
+        : [primaryRelativePaths];
 
     let bmad: { agent: string; config: string | null } | null = null;
-    let resolvedRoot = workspacePath ?? appRoot;
+    let resolvedRoot = '';
 
-    for (const candidate of candidates) {
-      try {
-        bmad = await this.tryLoadBmadFromDir(candidate);
-        if (bmad !== null) {
-          resolvedRoot = candidate;
-          break;
+    for (const relativePaths of pathGroups) {
+      for (const candidate of candidates) {
+        try {
+          bmad = await this.tryLoadBmadFromDir(candidate, relativePaths);
+          if (bmad !== null) {
+            resolvedRoot = candidate;
+            break;
+          }
+        } catch (err) {
+          this.debugLog(
+            `[SDK Debug] Error checking BMAD in ${candidate}:`,
+            err instanceof Error ? err.message : String(err),
+          );
         }
-      } catch (err) {
-        this.debugLog(
-          `[SDK Debug] Error checking BMAD in ${candidate}:`,
-          err instanceof Error ? err.message : String(err),
-        );
+      }
+      if (bmad !== null) {
+        break;
       }
     }
 
@@ -568,10 +939,98 @@ export class ClaudeSdkBackend implements AgentBackend {
     return env;
   }
 
+  private buildAuditHooks(
+    sessionId: string,
+  ): Partial<
+    Record<'PreToolUse' | 'PostToolUse' | 'PostToolUseFailure', SdkHookCallbackMatcher[]>
+  > {
+    const resolveToolName = (hookInput: SdkHookInput): string =>
+      typeof hookInput.tool_name === 'string' && hookInput.tool_name !== ''
+        ? hookInput.tool_name
+        : 'unknown';
+
+    return {
+      PreToolUse: [
+        {
+          onFailure: 'block',
+          hooks: [
+            // eslint-disable-next-line @typescript-eslint/require-await -- SDK HookCallback returns Promise
+            async (hookInput) => {
+              const toolName = resolveToolName(hookInput);
+              // Fail-closed: report safety error, interrupt query, and rethrow so SDK onFailure: 'block' blocks execution.
+              try {
+                this.recordToolAudit(
+                  sessionId,
+                  'agent:tool-requested',
+                  'success',
+                  `Assistant requested ${toolName}`,
+                  toolName,
+                  hookInput.tool_input,
+                );
+              } catch (err: unknown) {
+                this.pushAuditFailureError();
+                void this.activeQuery?.interrupt().catch(() => undefined);
+                throw err;
+              }
+              return { continue: true };
+            },
+          ],
+        },
+      ],
+      PostToolUse: [
+        {
+          hooks: [
+            // eslint-disable-next-line @typescript-eslint/require-await -- SDK HookCallback returns Promise
+            async (hookInput) => {
+              const toolName = resolveToolName(hookInput);
+              try {
+                this.recordToolAudit(
+                  sessionId,
+                  'agent:tool-completed',
+                  'success',
+                  `Assistant finished ${toolName}`,
+                  toolName,
+                  hookInput.tool_input,
+                );
+              } catch (err: unknown) {
+                console.error('[ClaudeSdkBackend] Failed to record tool completion audit:', err);
+              }
+              return { continue: true };
+            },
+          ],
+        },
+      ],
+      PostToolUseFailure: [
+        {
+          hooks: [
+            // eslint-disable-next-line @typescript-eslint/require-await -- SDK HookCallback returns Promise
+            async (hookInput) => {
+              const toolName = resolveToolName(hookInput);
+              try {
+                this.recordToolAudit(
+                  sessionId,
+                  'agent:tool-failed',
+                  'failure',
+                  `Assistant tool ${toolName} failed`,
+                  toolName,
+                  hookInput.tool_input,
+                );
+              } catch (err: unknown) {
+                console.error('[ClaudeSdkBackend] Failed to record tool failure audit:', err);
+              }
+              return { continue: true };
+            },
+          ],
+        },
+      ],
+    };
+  }
+
   private buildSdkOptions(
     apiKey: string | null,
     overrides: Partial<SdkQueryOptions> = {},
     bmadContext?: string | null,
+    sessionId = 'session-init',
   ): SdkQueryOptions {
     const basePrompt =
       'You are loading a predefined agent and following its workflow. ' +
@@ -600,7 +1059,9 @@ export class ClaudeSdkBackend implements AgentBackend {
       },
       permissionMode: 'default',
       promptSuggestions: true,
-      canUseTool: this.createCanUseTool(overrides.cwd),
+      settingSources: [...this.getSettingSources(overrides.cwd)],
+      hooks: this.buildAuditHooks(sessionId),
+      canUseTool: this.createCanUseTool(overrides.cwd, sessionId),
       ...overrides,
     };
     if (this.getAuthMode() === 'claude-subscription') {
@@ -622,6 +1083,8 @@ export class ClaudeSdkBackend implements AgentBackend {
       yield { type: 'complete', summary: 'Cancelled by user' };
       return;
     }
+    const initSessionId =
+      config.sessionId !== undefined && config.sessionId !== '' ? config.sessionId : 'session-init';
     const prompt = 'Hello — I just opened a new session. Please introduce yourself briefly.';
     const options = this.buildSdkOptions(
       apiKey,
@@ -632,6 +1095,7 @@ export class ClaudeSdkBackend implements AgentBackend {
         allowedTools: [],
       },
       bmadContext,
+      initSessionId,
     );
 
     this.debugLog('[SDK Debug] startSession query()', {
@@ -641,11 +1105,16 @@ export class ClaudeSdkBackend implements AgentBackend {
 
     const queryObj = sdk.query({ prompt, options });
 
-    const initSessionId =
-      config.sessionId !== undefined && config.sessionId !== '' ? config.sessionId : 'session-init';
     this.activeQuery = queryObj;
-    yield* this.consumeSdkStream(queryObj, initSessionId);
-    this.activeQuery = null;
+    this.activeSessionId = initSessionId;
+    try {
+      yield* this.consumeSdkStream(queryObj, initSessionId);
+    } finally {
+      this.activeQuery = null;
+      if (this.activeSessionId === initSessionId) {
+        this.activeSessionId = null;
+      }
+    }
   }
 
   private async *runSdkTurn(
@@ -669,75 +1138,87 @@ export class ClaudeSdkBackend implements AgentBackend {
       this.sdkSessionIds.set(sessionId, persistedSdkId);
     }
     let resumeFailed = false;
+    this.activeSessionId = sessionId;
 
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      if (attempt > 0) {
-        this.abortController = new AbortController();
-      }
-      this.lastTurnError = '';
+    try {
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        if (attempt > 0) {
+          this.abortController = new AbortController();
+        }
+        this.lastTurnError = '';
 
-      const useContinue = persistedSdkId !== null && !resumeFailed;
-      const options = this.buildSdkOptions(
-        apiKey,
-        {
-          cwd: workspacePath,
-          maxTurns: 25,
-          maxBudgetUsd: 1.0,
-          continue: useContinue,
-          ...(useContinue ? { resume: persistedSdkId } : {}),
-        },
-        bmadContext,
-      );
-
-      this.debugLog(
-        `[SDK Debug] sendMessage query() attempt=${String(attempt + 1)}/${String(maxRetries + 1)}`,
-        {
-          prompt: '[redacted]',
+        const useContinue = persistedSdkId !== null && !resumeFailed;
+        const options = this.buildSdkOptions(
+          apiKey,
+          {
+            cwd: workspacePath,
+            maxTurns: 25,
+            maxBudgetUsd: 1.0,
+            continue: useContinue,
+            ...(useContinue ? { resume: persistedSdkId } : {}),
+          },
+          bmadContext,
           sessionId,
-          continue: useContinue,
-          options: { ...options, env: '[redacted]', abortController: '[AbortController]' },
-        },
-      );
+        );
 
-      const queryObj = sdk.query({ prompt: message, options });
-      this.activeQuery = queryObj;
+        this.debugLog(
+          `[SDK Debug] sendMessage query() attempt=${String(attempt + 1)}/${String(maxRetries + 1)}`,
+          {
+            prompt: '[redacted]',
+            sessionId,
+            continue: useContinue,
+            options: { ...options, env: '[redacted]', abortController: '[AbortController]' },
+          },
+        );
 
-      let hadError = false;
-      let hadToolActivity = false;
-      for await (const event of this.consumeSdkStream(queryObj, sessionId)) {
-        if (event.type === 'tool-call' || event.type === 'progress') {
-          hadToolActivity = true;
-        }
-        const isBudgetExhausted = this.lastTurnError === 'error_max_budget_usd';
-        if (
-          event.type === 'error' &&
-          attempt < maxRetries &&
-          !hadToolActivity &&
-          !isBudgetExhausted &&
-          !this.abortController.signal.aborted
-        ) {
-          // Swallow transient pre-tool error and retry; only drop resume context on confirmed resume failures
-          hadError = true;
-          if (this.isResumeFailure(this.lastTurnError)) {
-            resumeFailed = true;
+        const queryObj = sdk.query({ prompt: message, options });
+        this.activeQuery = queryObj;
+
+        let hadError = false;
+        let hadToolActivity = false;
+        for await (const event of this.consumeSdkStream(queryObj, sessionId)) {
+          if (event.type === 'tool-call' || event.type === 'progress') {
+            hadToolActivity = true;
           }
-          console.warn(
-            `[SDK Debug] Error on attempt ${String(attempt + 1)}, retrying...`,
-            event.userMessage,
-          );
-          yield {
-            type: 'progress',
-            step: `Retrying (${String(attempt + 1)}/${String(maxRetries)})...`,
-            status: 'in-progress',
-          };
-          break;
+          const isNonRetryable =
+            this.lastTurnError === 'error_max_budget_usd' ||
+            this.lastTurnError === 'audit_log_failed' ||
+            this.lastTurnError === 'session_writes_lost';
+          if (
+            event.type === 'error' &&
+            attempt < maxRetries &&
+            !hadToolActivity &&
+            !isNonRetryable &&
+            !this.abortController.signal.aborted
+          ) {
+            // Swallow transient pre-tool error and retry; only drop resume context on confirmed resume failures
+            hadError = true;
+            if (this.isResumeFailure(this.lastTurnError)) {
+              resumeFailed = true;
+            }
+            console.warn(
+              `[SDK Debug] Error on attempt ${String(attempt + 1)}, retrying...`,
+              event.userMessage,
+            );
+            yield {
+              type: 'progress',
+              step: `Retrying (${String(attempt + 1)}/${String(maxRetries)})...`,
+              status: 'in-progress',
+            };
+            break;
+          }
+          yield event;
         }
-        yield event;
-      }
 
+        this.activeQuery = null;
+        if (!hadError || this.abortController.signal.aborted) {
+          return;
+        }
+      }
+    } finally {
       this.activeQuery = null;
-      if (!hadError || this.abortController.signal.aborted) {
-        return;
+      if (this.activeSessionId === sessionId) {
+        this.activeSessionId = null;
       }
     }
   }
@@ -812,7 +1293,9 @@ export class ClaudeSdkBackend implements AgentBackend {
         return;
       }
       const errMessage = err instanceof Error ? err.message : String(err);
-      this.lastTurnError = errMessage;
+      if (this.lastTurnError !== 'audit_log_failed') {
+        this.lastTurnError = errMessage;
+      }
       console.error('[ClaudeSdkBackend] SDK error:', errMessage);
       const category = classifyError(err);
       yield {
@@ -838,7 +1321,7 @@ export class ClaudeSdkBackend implements AgentBackend {
       case 'assistant':
         return this.mapAssistantMessage(msg as SdkAssistantMessage, sessionId);
       case 'result':
-        return this.mapResultMessage(msg as SdkResultSuccess | SdkResultError);
+        return this.mapResultMessage(msg as SdkResultSuccess | SdkResultError, sessionId);
       case 'tool_use_summary': {
         const summary = msg as SdkToolUseSummaryMessage;
         return [{ type: 'progress', step: summary.summary, status: 'completed' }];
@@ -868,7 +1351,9 @@ export class ClaudeSdkBackend implements AgentBackend {
 
   private mapAssistantMessage(msg: SdkAssistantMessage, sessionId: string): AgentEvent[] {
     if (msg.error !== undefined) {
-      this.lastTurnError = msg.error;
+      if (this.lastTurnError !== 'audit_log_failed') {
+        this.lastTurnError = msg.error;
+      }
       const rawCategory = classifyError(msg.error);
       const category = rawCategory === 'unknown' ? 'sdk-error' : rawCategory;
       return [
@@ -920,31 +1405,34 @@ export class ClaudeSdkBackend implements AgentBackend {
         content: string;
         is_error?: boolean;
       };
+      if (resultBlock.is_error === true) {
+        return [{ type: 'progress', step: 'A tool step encountered an issue', status: 'failed' }];
+      }
       const preview =
         resultBlock.content.length > 80
           ? `${resultBlock.content.slice(0, 80)}...`
           : resultBlock.content;
       if (preview.trim() === '') return [];
-      return [
-        {
-          type: 'progress',
-          step: resultBlock.is_error === true ? `Tool error: ${preview}` : preview,
-          status: resultBlock.is_error === true ? 'failed' : 'completed',
-        },
-      ];
+      return [{ type: 'progress', step: preview, status: 'completed' }];
     }
     return [];
   }
 
-  private mapResultMessage(msg: SdkResultSuccess | SdkResultError): AgentEvent[] {
+  private mapResultMessage(
+    msg: SdkResultSuccess | SdkResultError,
+    sessionId: string,
+  ): AgentEvent[] {
+    const expiryEvents = buildCredentialExpiryEvents(msg.credential_expires_at);
     if (msg.subtype === 'success') {
       const success = msg as SdkResultSuccess;
       return [
+        ...expiryEvents,
         { type: 'complete', summary: success.result !== '' ? success.result : 'Task completed' },
       ];
     }
     if (msg.subtype === 'error_max_turns') {
       return [
+        ...expiryEvents,
         {
           type: 'error',
           userMessage:
@@ -957,7 +1445,20 @@ export class ClaudeSdkBackend implements AgentBackend {
     }
     if (msg.subtype === 'error_max_budget_usd') {
       this.lastTurnError = 'error_max_budget_usd';
+      try {
+        this.auditRepo.append(
+          createAuditEntry(
+            sessionId,
+            'agent:budget-stopped',
+            'failure',
+            'Stopped after reaching the session cost budget',
+          ),
+        );
+      } catch (err: unknown) {
+        console.error('[ClaudeSdkBackend] Failed to record budget-stop audit:', err);
+      }
       return [
+        ...expiryEvents,
         {
           type: 'error',
           userMessage: "This request exceeded the cost budget. Let's try a simpler approach.",
@@ -969,9 +1470,12 @@ export class ClaudeSdkBackend implements AgentBackend {
     }
     const error = msg as SdkResultError;
     const rawDetail = error.errors?.join('; ') ?? '';
-    this.lastTurnError = rawDetail;
+    if (this.lastTurnError !== 'audit_log_failed') {
+      this.lastTurnError = rawDetail;
+    }
     const category = classifyError(new Error(rawDetail));
     return [
+      ...expiryEvents,
       {
         type: 'error',
         userMessage: createUserFriendlyMessage(category),
@@ -1035,6 +1539,19 @@ export class ClaudeSdkBackend implements AgentBackend {
     }
     if (sysMsg.subtype === 'task_progress' && sysMsg.last_tool_name !== undefined) {
       return [{ type: 'tool-call', toolName: sysMsg.last_tool_name, toolInput: {} }];
+    }
+    if (sysMsg.subtype === 'session_writes_lost') {
+      this.lastTurnError = 'session_writes_lost';
+      return [
+        {
+          type: 'error',
+          userMessage:
+            "Your disk appears to be full, so recent session progress couldn't be saved. Free up some disk space and try again.",
+          recoveryOptions: [
+            { label: 'Try again', action: 'retry', description: 'Retry after freeing disk space' },
+          ],
+        },
+      ];
     }
     if (sysMsg.subtype === 'api_retry') {
       // Silent — SDK handles retries internally. Log only.
