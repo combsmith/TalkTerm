@@ -138,4 +138,20 @@ describe('SessionGreeting', () => {
     await user.click(screen.getByRole('button', { name: /start new/i }));
     expect(onStartNew).toHaveBeenCalledOnce();
   });
+
+  it('renders Replay tutorial button when onReplayTutorial is provided', async () => {
+    const onReplayTutorial = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <SessionGreeting
+        userName="Root"
+        incompleteSessions={[]}
+        onResume={vi.fn()}
+        onStartNew={vi.fn()}
+        onReplayTutorial={onReplayTutorial}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: /replay tutorial/i }));
+    expect(onReplayTutorial).toHaveBeenCalledOnce();
+  });
 });

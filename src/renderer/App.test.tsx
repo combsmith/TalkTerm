@@ -9,9 +9,12 @@ let adminCheckCallback: ((result: AdminCheckResult) => void) | null = null;
 const mockRetryAdminCheck = vi.fn();
 const mockQuitApp = vi.fn();
 
+let mockSettings = new Map<string, unknown>();
+
 beforeEach(() => {
   vi.clearAllMocks();
   adminCheckCallback = null;
+  mockSettings = new Map<string, unknown>();
 
   Object.defineProperty(window, 'electronAPI', {
     value: {
@@ -28,6 +31,11 @@ beforeEach(() => {
       getKeyState: vi.fn().mockResolvedValue('valid'),
       setAuthMode: vi.fn().mockResolvedValue(undefined),
       getAuthMode: vi.fn().mockResolvedValue('api-key'),
+      getSetting: vi.fn((key: string) => Promise.resolve(mockSettings.get(key))),
+      setSetting: vi.fn((key: string, value: unknown) => {
+        mockSettings.set(key, value);
+        return Promise.resolve();
+      }),
       getProfile: vi.fn().mockResolvedValue(null),
       setProfile: vi.fn().mockResolvedValue(undefined),
       selectAvatar: vi.fn().mockResolvedValue(undefined),
@@ -77,7 +85,19 @@ beforeEach(() => {
     configurable: true,
   });
 
-  // Mock speechSynthesis
+  // Mock speechSynthesis and SpeechSynthesisUtterance
+  vi.stubGlobal(
+    'SpeechSynthesisUtterance',
+    class {
+      text = '';
+      voice: unknown = null;
+      onend: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(text: string) {
+        this.text = text;
+      }
+    },
+  );
   Object.defineProperty(window, 'speechSynthesis', {
     value: {
       getVoices: vi.fn().mockReturnValue([]),
@@ -244,6 +264,10 @@ describe('App', () => {
     );
     await user.click(selectMaryBtn);
 
+    // 4b. First-launch tutorial auto-launches -> Skip tutorial exits to greeting
+    await user.click(await screen.findByRole('button', { name: /skip tutorial/i }));
+    expect(window.electronAPI.setSetting).toHaveBeenCalledWith('tutorialSeen', true);
+
     // 5. Greeting phase -> resume incomplete session
     await user.click(await screen.findByText('/projects/test'));
 
@@ -270,6 +294,9 @@ describe('App', () => {
 
     // Avatar selection
     await user.click(screen.getByRole('button', { name: /select mary/i }));
+
+    // Skip guided tutorial to reach greeting
+    await user.click(await screen.findByRole('button', { name: /skip tutorial/i }));
 
     // Auto-advances from greeting (no incomplete sessions) and shows error when startSession rejects
     const retryBtn = await screen.findByRole(
@@ -437,10 +464,186 @@ describe('App', () => {
     );
     await user.click(selectJohnBtn);
 
+    // Skip guided tutorial to reach greeting -> conversation
+    await user.click(await screen.findByRole('button', { name: /skip tutorial/i }));
+
     expect(
       await screen.findByPlaceholderText(/speak to John/i, {}, { timeout: 3000 }),
     ).toBeInTheDocument();
     expect(screen.getByText(/I'm John, your BMAD Product Manager/i)).toBeInTheDocument();
     expect(window.electronAPI.selectAvatar).toHaveBeenCalledWith('john');
+  });
+
+  it('completes first-launch tutorial with role variant, persists artifact, and shows it in ConversationView', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    passAdminCheck();
+
+    await user.click(screen.getByText(/Claude Pro \/ Max Subscription/));
+    await user.type(screen.getByPlaceholderText(/your name/i), 'Maya');
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: /your role \(optional\)/i }),
+      'business-analyst',
+    );
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+    expect(window.electronAPI.setProfile).toHaveBeenCalledWith('Maya', 'business-analyst');
+
+    await user.click(screen.getByRole('button', { name: /skip/i }));
+    await user.click(screen.getByRole('button', { name: /select mary/i }));
+
+    // Tutorial auto-launches with business-analyst content
+    expect(await screen.findByText(/step 1 of 5/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+
+    // Step 2: voice fallback to text
+    await user.click(screen.getByRole('button', { name: /no mic\? type instead/i }));
+    await user.type(screen.getByPlaceholderText(/speak to Mary/i), 'Q3 revenue drivers{Enter}');
+
+    // Step 3: ActionCard
+    expect(await screen.findByText(/step 3 of 5/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('option', { name: /Executive Summary/i }));
+
+    // Step 4: Brainstorm creating 3-item artifact
+    expect(await screen.findByText(/step 4 of 5/i)).toBeInTheDocument();
+    await user.type(screen.getByPlaceholderText(/speak to Mary/i), 'Margin trends{Enter}');
+
+    // Step 5: Complete tutorial
+    expect(await screen.findByText(/step 5 of 5/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+
+    await waitFor(() => {
+      expect(window.electronAPI.setSetting).toHaveBeenCalledWith('tutorialSeen', true);
+      expect(window.electronAPI.setSetting).toHaveBeenCalledWith(
+        'tutorialArtifact',
+        expect.objectContaining({
+          title: 'Stakeholder Briefing Checklist',
+        }),
+      );
+    });
+
+    // Greeting -> ConversationView displays persisted artifact in OutputPanel
+    expect(
+      await screen.findByPlaceholderText(/speak to Mary/i, {}, { timeout: 3500 }),
+    ).toBeInTheDocument();
+    expect(await screen.findByText('Ideas')).toBeInTheDocument();
+    await user.click(
+      await screen.findByRole('button', { name: /Stakeholder Briefing Checklist/i }),
+    );
+    expect(screen.getByText('Margin trends')).toBeInTheDocument();
+  });
+
+  it('skips tutorial when tutorialAutoLaunchEnabled is false and allows replay without clearing tutorialSeen', async () => {
+    mockSettings.set('tutorialAutoLaunchEnabled', false);
+    const user = userEvent.setup();
+    render(<App />);
+    passAdminCheck();
+
+    await user.click(screen.getByText(/Claude Pro \/ Max Subscription/));
+    await user.type(screen.getByPlaceholderText(/your name/i), 'Pat');
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+    await user.click(screen.getByRole('button', { name: /skip/i }));
+    await user.click(screen.getByRole('button', { name: /select mary/i }));
+
+    // Bypasses tutorial directly to greeting
+    expect(await screen.findByText(/Hey Pat!/i)).toBeInTheDocument();
+    expect(screen.queryByText(/step 1 of 5/i)).not.toBeInTheDocument();
+
+    // Replay tutorial from greeting without clearing tutorialSeen
+    mockSettings.set('tutorialSeen', true);
+    await user.click(screen.getByRole('button', { name: /replay tutorial/i }));
+    expect(await screen.findByText(/step 1 of 5/i)).toBeInTheDocument();
+    expect(window.electronAPI.setSetting).not.toHaveBeenCalledWith('tutorialSeen', false);
+
+    // Skipping returns to greeting
+    await user.click(screen.getByRole('button', { name: /skip tutorial/i }));
+    expect(await screen.findByText(/Hey Pat!/i)).toBeInTheDocument();
+  });
+
+  it('opens onboarding metrics and replays tutorial from ConversationView for returning users', async () => {
+    const user = userEvent.setup();
+    mockSettings.set('tutorialSeen', true);
+    mockSettings.set('firstLaunchAt', '2026-12-20T00:00:00.000Z');
+    mockSettings.set('tutorialArtifact', {
+      title: 'Saved Plan',
+      items: ['One', 'Two', 'Three'],
+      createdAt: '2026-12-20T00:01:00.000Z',
+    });
+    mockSettings.set('tutorialTelemetryEvents', [
+      {
+        eventName: 'tutorial_started',
+        userId: 'ReturningBob',
+        timestamp: '2026-12-20T00:00:05.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+      },
+      { invalid: true },
+    ]);
+    vi.mocked(window.electronAPI.assessLaunchState).mockResolvedValue({
+      apiKeyValid: true,
+      profileComplete: true,
+      avatarSelected: true,
+      workspaceSelected: true,
+      workspacePath: '/saved/workspace',
+    });
+    vi.mocked(window.electronAPI.getProfile).mockResolvedValue({
+      name: 'ReturningBob',
+      avatarPersonaId: 'mary',
+      role: 'designer',
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    });
+    vi.mocked(window.electronAPI.getIncompleteSessions).mockResolvedValue([
+      { id: 'prev-1', workspacePath: '/saved/workspace', updatedAt: '2026-12-20T00:00:00Z' },
+    ]);
+
+    render(<App />);
+    passAdminCheck();
+
+    await user.click(await screen.findByRole('button', { name: /start new session/i }));
+    expect(await screen.findByPlaceholderText(/speak to Mary/i)).toBeInTheDocument();
+
+    // Emits first_real_workflow_started non-blockingly when starting normal session
+    await waitFor(() => {
+      const persisted = mockSettings.get('tutorialTelemetryEvents') as Array<{ eventName: string }>;
+      expect(persisted.some((e) => e.eventName === 'first_real_workflow_started')).toBe(true);
+    });
+
+    // Saved artifact appears in OutputPanel
+    expect(screen.getByText('Saved Plan')).toBeInTheDocument();
+
+    // Open onboarding metrics modal
+    await user.click(screen.getByRole('button', { name: /onboarding metrics/i }));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /^close$/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Replay from ConversationView uses saved role (designer) and returns to conversation on skip
+    await user.click(screen.getByRole('button', { name: /replay tutorial/i }));
+    expect(await screen.findByText(/step 1 of 5/i)).toBeInTheDocument();
+    expect(window.electronAPI.setSetting).not.toHaveBeenCalledWith('tutorialSeen', false);
+    await user.click(screen.getByRole('button', { name: /skip tutorial/i }));
+    expect(await screen.findByPlaceholderText(/speak to Mary/i)).toBeInTheDocument();
+  });
+
+  it('guards missing getSetting and setSetting cleanly on older preload mocks', async () => {
+    delete (window.electronAPI as { getSetting?: unknown }).getSetting;
+    delete (window.electronAPI as { setSetting?: unknown }).setSetting;
+    vi.mocked(window.electronAPI.assessLaunchState).mockResolvedValue({
+      apiKeyValid: true,
+      profileComplete: true,
+      avatarSelected: true,
+      workspaceSelected: true,
+      workspacePath: '/saved/workspace',
+    });
+    vi.mocked(window.electronAPI.getProfile).mockResolvedValue({
+      name: 'Grace',
+      avatarPersonaId: 'mary',
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    });
+
+    render(<App />);
+    passAdminCheck();
+    expect(await screen.findByText(/Hey Grace/i)).toBeInTheDocument();
   });
 });
