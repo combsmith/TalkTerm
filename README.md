@@ -14,12 +14,12 @@ TalkTerm follows Clean Architecture with strict process boundaries:
   - `agent/` — Agent backend abstraction, `ClaudeSdkBackend` anti-corruption layer, message router
   - `storage/` — SQLite persistence (`better-sqlite3` with `node:sqlite` fallback) and JSON config
     store (`electron-store`)
-  - `security/` — Admin privilege check, `safeStorage` API key manager, workspace trust scanner
+  - `security/` — Admin privilege check and `safeStorage` API key manager
   - `speech/` — Native streaming STT via `sherpa-onnx-node`
   - `ipc/` — Segregated IPC handlers (`agent:*`, `session:*`, `settings:*`, `audio:*`, etc.)
 - **`src/preload/preload.ts`** — Narrow `contextBridge` exposing `window.electronAPI`.
 - **`src/renderer/`** — React + Tailwind CSS UI featuring:
-  - Animated avatar canvas (`@rive-app/react-canvas` with animated SVG fallback)
+  - Avatar canvas placeholder (Rive integration tracked separately)
   - Web Speech API TTS and IPC-backed STT with barge-in support
   - Three-zone layout (`ActionPanel`, center avatar stage, `OutputPanel` display modes)
   - Structured question card stacks and confirm-plan approval overlays
@@ -28,7 +28,7 @@ See [AGENTS.md](AGENTS.md) and [`docs/`](docs/) for repository conventions and a
 
 ## Prerequisites
 
-- **Node.js:** `^22.22.2 || ^24.15.0 || >=26.0.0` (Node 24 recommended)
+- **Node.js:** `^22.22.2 || ^24.15.0` (Node 24 recommended)
 - **npm:** bundled with Node.js
 - **OS:** macOS, Windows, or Linux
 - **Claude access:** Either an Anthropic API key (`sk-ant-api03-...`) or an active Claude Pro/Max
