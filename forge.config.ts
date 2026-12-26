@@ -5,11 +5,19 @@ import { MakerZIP } from '@electron-forge/maker-zip';
 const config: ForgeConfig = {
   packagerConfig: {
     name: 'TalkTerm',
+    appBundleId: 'com.combsmith.talkterm',
+    appCategoryType: 'public.app-category.productivity',
     // Ship the BMAD agent definitions (analyst persona + config) alongside the app so the
     // backend can load them from process.resourcesPath regardless of the launch directory.
     extraResource: ['_bmad'],
   },
-  makers: [new MakerZIP()],
+  // Only MakerZIP is currently installed in devDependencies. Platform-native installers
+  // should be added here for CI release builds once maker dependencies and code-signing
+  // secrets are configured:
+  //   - macOS: @electron-forge/maker-dmg (requires Developer ID cert + notarization)
+  //   - Windows: @electron-forge/maker-squirrel (requires Authenticode signing cert)
+  //   - Linux: @electron-forge/maker-deb
+  makers: [new MakerZIP({}, ['darwin', 'linux', 'win32'])],
   plugins: [
     new VitePlugin({
       build: [
