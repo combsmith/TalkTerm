@@ -102,22 +102,22 @@ development_status:
   epic-9-retrospective: optional
 
   # Epic 10: Preference Memory & Personalized Experience
-  epic-10: in-progress
-  10-1-integrate-context-scribe-for-preference-tracking: in-progress
-  10-2-surface-learned-preferences-in-ui: in-progress
+  epic-10: done
+  10-1-integrate-context-scribe-for-preference-tracking: done
+  10-2-surface-learned-preferences-in-ui: done
   epic-10-retrospective: optional
 
   # Epic 11: External System Writeback & Contextual Save
-  epic-11: in-progress
-  11-1-implement-send-to-writeback-option: in-progress
-  11-2-implement-contextual-writeback-defaults: in-progress
-  11-3-implement-pull-request-flow: in-progress
+  epic-11: done
+  11-1-implement-send-to-writeback-option: done
+  11-2-implement-contextual-writeback-defaults: done
+  11-3-implement-pull-request-flow: done
   epic-11-retrospective: optional
 
   # Epic 12: Packaging, Distribution & Auto-Update
-  epic-12: in-progress
+  epic-12: done
   12-1-configure-ci-cd-pipeline-with-github-actions: done
-  12-2-implement-auto-update-mechanism: in-progress
+  12-2-implement-auto-update-mechanism: done
   epic-12-retrospective: optional
 
   # Epic 13: Structured Question Input (merged in PR #8)

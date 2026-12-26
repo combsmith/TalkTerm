@@ -6,7 +6,9 @@ import { IPC_CHANNELS } from '../shared/types/domain/ipc-channels';
 import type { AuthMode } from '../shared/types/ports/agent-backend';
 import { AgentMessageRouter } from './agent/agent-message-router';
 import { ClaudeSdkBackend } from './agent/claude-sdk-backend';
+import { detectSessionOrigin, executeWriteback } from './agent/writeback-service';
 import { AgentIPCHandler } from './ipc/agent-ipc-handler';
+import { FeatureIPCHandler } from './ipc/feature-ipc-handler';
 import { SessionIPCHandler } from './ipc/session-ipc-handler';
 import { SettingsIPCHandler } from './ipc/settings-ipc-handler';
 import { SpeechIPCHandler } from './ipc/speech-ipc-handler';
@@ -17,8 +19,10 @@ import { SherpaOnnxStt } from './speech/sherpa-onnx-stt';
 import { initializeDatabase, type Database } from './storage/database-initializer';
 import { ElectronConfigStore } from './storage/electron-config-store';
 import { MemoryIndexStore } from './storage/memory-index-store';
+import { PreferenceTracker } from './storage/preference-tracker';
 import { SqliteAuditRepository } from './storage/sqlite-audit-repository';
 import { SqliteSessionRepository } from './storage/sqlite-session-repository';
+import { AutoUpdateManager } from './updater/auto-update-manager';
 
 // Squirrel.Windows startup handling — only needed on Windows
 if (process.platform === 'win32') {
@@ -177,8 +181,16 @@ function bootstrap(): void {
   const sessionRepo = new SqliteSessionRepository(db);
   const auditRepo = new SqliteAuditRepository(db);
   const memoryStore = new MemoryIndexStore(db);
+  const preferenceTracker = new PreferenceTracker(db);
   const configStore = new ElectronConfigStore(path.join(userDataDir, 'config.json'));
   const trustScanner = new WorkspaceTrustScanner(configStore, auditRepo);
+  const updateUrl = process.env['TALKTERM_UPDATE_URL'];
+  const autoUpdateManager = new AutoUpdateManager({
+    isPackaged: app.isPackaged,
+    currentVersion: app.getVersion(),
+    ...(updateUrl !== undefined && updateUrl !== '' ? { feedUrl: updateUrl } : {}),
+  });
+  autoUpdateManager.initialize();
 
   // 3. Security — use Electron's safeStorage for API key encryption, persisted in configStore
   const keyManager = new SafeStorageKeyManager(
@@ -282,6 +294,11 @@ function bootstrap(): void {
     trustScanner,
   );
   const sessionHandler = new SessionIPCHandler(sessionRepo, configStore, keyManager, agentRouter);
+  const featureHandler = new FeatureIPCHandler(
+    preferenceTracker,
+    { detectOrigin: detectSessionOrigin, execute: executeWriteback },
+    autoUpdateManager,
+  );
   const sherpaOnnxStt = new SherpaOnnxStt();
   const speechHandler = new SpeechIPCHandler(sherpaOnnxStt, getActiveWebContents);
   onMainWindowClosed = (): void => {
@@ -291,6 +308,7 @@ function bootstrap(): void {
   agentHandler.register(ipcMain);
   settingsHandler.register(ipcMain);
   sessionHandler.register(ipcMain);
+  featureHandler.register(ipcMain);
   speechHandler.register(ipcMain);
 
   // 5a. Admin check and app lifecycle IPC handlers

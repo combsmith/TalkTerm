@@ -6,6 +6,7 @@ interface ActionPanelProps {
   cards: ActionCardData[];
   onSelect: (label: string) => void;
   'aria-label'?: string;
+  preferredTitles?: ReadonlySet<string>;
 }
 
 export function ActionPanel({
@@ -13,6 +14,7 @@ export function ActionPanel({
   cards,
   onSelect,
   'aria-label': ariaLabel,
+  preferredTitles,
 }: ActionPanelProps): ReactElement {
   const [selectedLabel, setSelectedLabel] = useState<string | null>(null);
   const [focusedIndex, setFocusedIndex] = useState(0);
@@ -84,6 +86,9 @@ export function ActionPanel({
             selected={selectedLabel === card.label}
             onSelect={handleSelect}
             tabIndex={index === focusedIndex ? 0 : -1}
+            {...(preferredTitles !== undefined
+              ? { isPreferred: preferredTitles.has(card.title) }
+              : {})}
           />
         ))}
       </div>

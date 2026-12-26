@@ -47,6 +47,19 @@ export const IPC_CHANNELS = {
   ADMIN_RETRY_CHECK: 'admin:retry-check',
   QUIT_APP: 'app:quit',
   SESSION_GET_INCOMPLETE: 'session:get-incomplete',
+
+  // Preferences (Renderer → Main invoke)
+  PREFERENCE_RECORD: 'preference:record',
+  PREFERENCE_LIST: 'preference:list',
+  PREFERENCE_RESET: 'preference:reset',
+
+  // Writeback (Renderer → Main invoke)
+  WRITEBACK_DETECT_ORIGIN: 'writeback:detect-origin',
+  WRITEBACK_EXECUTE: 'writeback:execute',
+
+  // Auto-updater (Renderer → Main invoke)
+  UPDATER_GET_STATUS: 'updater:get-status',
+  UPDATER_CHECK: 'updater:check',
 } as const;
 
 export type IPCChannel = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS];

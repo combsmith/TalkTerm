@@ -20,4 +20,14 @@ describe('IPC_CHANNELS', () => {
     expect(IPC_CHANNELS.FILE_UPLOAD_DIALOG).toBe('file:upload-dialog');
     expect(IPC_CHANNELS.AUDIT_GET_SESSION_HISTORY).toBe('audit:get-session-history');
   });
+
+  it('defines Phase 3 channels for preferences, writeback, and auto-updater', () => {
+    expect(IPC_CHANNELS.PREFERENCE_RECORD).toBe('preference:record');
+    expect(IPC_CHANNELS.PREFERENCE_LIST).toBe('preference:list');
+    expect(IPC_CHANNELS.PREFERENCE_RESET).toBe('preference:reset');
+    expect(IPC_CHANNELS.WRITEBACK_DETECT_ORIGIN).toBe('writeback:detect-origin');
+    expect(IPC_CHANNELS.WRITEBACK_EXECUTE).toBe('writeback:execute');
+    expect(IPC_CHANNELS.UPDATER_GET_STATUS).toBe('updater:get-status');
+    expect(IPC_CHANNELS.UPDATER_CHECK).toBe('updater:check');
+  });
 });
