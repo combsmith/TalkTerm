@@ -74,6 +74,29 @@ if (typeof (window as { electronAPI?: unknown }).electronAPI === 'undefined') {
     onAudioResult: noopUnsubscribe,
     onAudioError: noopUnsubscribe,
     onAudioEnd: noopUnsubscribe,
+    recordPreferenceChoice: () => Promise.resolve({ established: null, shifted: false }),
+    listPreferences: () => Promise.resolve([]),
+    resetPreferences: () => Promise.resolve(0),
+    detectWritebackOrigin: () => Promise.resolve('local-files'),
+    executeWriteback: (_workspacePath, target) =>
+      Promise.resolve({
+        success: false,
+        targetType: target.type,
+        location: '',
+        summary: 'Saving from the browser preview requires the desktop app.',
+      }),
+    getUpdateStatus: () =>
+      Promise.resolve({
+        state: 'disabled',
+        currentVersion: 'browser',
+        message: 'Auto-updates are unavailable in the browser preview.',
+      }),
+    checkForUpdates: () =>
+      Promise.resolve({
+        state: 'disabled',
+        currentVersion: 'browser',
+        message: 'Auto-updates are unavailable in the browser preview.',
+      }),
   };
 }
 

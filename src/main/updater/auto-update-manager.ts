@@ -1,3 +1,7 @@
+import type { UpdateStatus, UpdateStatusState } from '../../shared/types/domain/updater';
+
+export type { UpdateStatus, UpdateStatusState };
+
 export interface UpdaterBackend {
   setFeedURL(options: { url: string }): void;
   checkForUpdates(): void;
@@ -11,22 +15,6 @@ export interface UpdaterBackend {
       | 'error',
     listener: (...args: unknown[]) => void,
   ): void;
-}
-
-export type UpdateStatusState =
-  | 'idle'
-  | 'disabled'
-  | 'checking'
-  | 'available'
-  | 'up-to-date'
-  | 'downloaded'
-  | 'error';
-
-export interface UpdateStatus {
-  readonly state: UpdateStatusState;
-  readonly currentVersion: string;
-  readonly releaseVersion?: string;
-  readonly message: string;
 }
 
 export interface UpdaterLogger {

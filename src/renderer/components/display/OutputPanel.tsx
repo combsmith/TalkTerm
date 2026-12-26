@@ -11,6 +11,7 @@ interface OutputPanelProps {
   mode: DisplayMode;
   data: unknown;
   onClose: () => void;
+  onSendTo?: (markdown: string) => void;
 }
 
 const RATING_CELL_RE = /^\s*([1-5](?:\.\d+)?)(?:\s*\/\s*5)?\s*$/;
@@ -128,7 +129,12 @@ function getPanelTitle(mode: DisplayMode): string {
   return 'Preview';
 }
 
-export function OutputPanel({ mode, data, onClose }: OutputPanelProps): ReactElement | null {
+export function OutputPanel({
+  mode,
+  data,
+  onClose,
+  onSendTo,
+}: OutputPanelProps): ReactElement | null {
   if (mode === 'none') return null;
 
   return (
@@ -165,6 +171,7 @@ export function OutputPanel({ mode, data, onClose }: OutputPanelProps): ReactEle
             {...((data as { filePath?: string }).filePath !== undefined
               ? { filePath: (data as { filePath: string }).filePath }
               : {})}
+            {...(onSendTo !== undefined ? { onSendTo } : {})}
           />
         )}
         {mode === 'comparison-table' && data != null && (

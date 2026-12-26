@@ -4,7 +4,13 @@ import userEvent from '@testing-library/user-event';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { AgentEvent } from '../../../shared/types/domain/agent-event';
 import type { AuditEntry } from '../../../shared/types/domain/audit-entry';
+import type { Preference } from '../../../shared/types/domain/preference';
 import type { WorkspaceTrustAssessment } from '../../../shared/types/domain/workspace-trust';
+import type {
+  SessionOrigin,
+  WritebackResult,
+  WritebackTarget,
+} from '../../../shared/types/domain/writeback';
 import type { SpeechToTextResult } from '../../../shared/types/ports/speech-to-text';
 import { ConversationView } from './ConversationView';
 
@@ -94,6 +100,24 @@ const mockSetWorkspaceTrust =
   vi.fn<
     (workspacePath: string, decision: 'ignore' | 'trust') => Promise<WorkspaceTrustAssessment>
   >();
+const mockRecordPreferenceChoice =
+  vi.fn<
+    (params: {
+      sessionId?: string;
+      agentType: string;
+      workspacePath: string;
+      key: string;
+      value: string;
+    }) => Promise<{ established: string | null; shifted: boolean }>
+  >();
+const mockListPreferences =
+  vi.fn<(agentType: string, workspacePath: string) => Promise<Preference[]>>();
+const mockResetPreferences = vi.fn<(workspacePath?: string) => Promise<number>>();
+const mockDetectWritebackOrigin = vi.fn<(workspacePath: string) => Promise<SessionOrigin>>();
+const mockExecuteWriteback =
+  vi.fn<
+    (workspacePath: string, target: WritebackTarget, content: string) => Promise<WritebackResult>
+  >();
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -102,6 +126,16 @@ beforeEach(() => {
   mockTtsResolveVoice.mockReturnValue(undefined);
   mockGetSessionAuditHistory.mockResolvedValue([]);
   mockOpenFileUploadDialog.mockResolvedValue([]);
+  mockRecordPreferenceChoice.mockResolvedValue({ established: null, shifted: false });
+  mockListPreferences.mockResolvedValue([]);
+  mockResetPreferences.mockResolvedValue(0);
+  mockDetectWritebackOrigin.mockResolvedValue('local-files');
+  mockExecuteWriteback.mockResolvedValue({
+    success: true,
+    targetType: 'local-file',
+    location: '/repo/talkterm-output.md',
+    summary: 'Saved output to talkterm-output.md.',
+  });
   mockAssessWorkspaceTrust.mockImplementation((wsPath) =>
     Promise.resolve({
       workspacePath: wsPath,
@@ -148,6 +182,11 @@ beforeEach(() => {
       openFileUploadDialog: mockOpenFileUploadDialog,
       assessWorkspaceTrust: mockAssessWorkspaceTrust,
       setWorkspaceTrust: mockSetWorkspaceTrust,
+      recordPreferenceChoice: mockRecordPreferenceChoice,
+      listPreferences: mockListPreferences,
+      resetPreferences: mockResetPreferences,
+      detectWritebackOrigin: mockDetectWritebackOrigin,
+      executeWriteback: mockExecuteWriteback,
       assessLaunchState: vi.fn().mockResolvedValue({
         apiKeyValid: true,
         envKeyDetected: false,
@@ -1553,5 +1592,201 @@ describe('ConversationView', () => {
     expect(screen.getByRole('dialog')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /^close$/i }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('loads learned menu preferences, records choices, updates badge, and handles reset phrases', async () => {
+    const user = userEvent.setup();
+    mockListPreferences.mockResolvedValueOnce([
+      {
+        agentType: 'mary',
+        workspacePath: '/projects/demo',
+        key: 'menu-choice',
+        value: 'Brainstorm',
+        consecutiveCount: 3,
+        updatedAt: '2026-12-26T00:00:00.000Z',
+      },
+      {
+        agentType: 'mary',
+        workspacePath: '/projects/demo',
+        key: 'other-key',
+        value: 'Ignored',
+        consecutiveCount: 3,
+        updatedAt: '2026-12-26T00:00:00.000Z',
+      },
+    ]);
+    mockRecordPreferenceChoice.mockResolvedValueOnce({ established: 'Plan', shifted: true });
+    mockResetPreferences.mockResolvedValueOnce(1);
+
+    render(
+      <ConversationView
+        userName="DJ"
+        avatarName="Mary"
+        sessionId="sess-pref"
+        workspacePath="/projects/demo"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(mockListPreferences).toHaveBeenCalledWith('mary', '/projects/demo');
+    });
+
+    const menuEvent: AgentEvent = {
+      type: 'questions-requested',
+      requestId: 'menu-1',
+      questionSet: {
+        kind: 'menu',
+        preamble: 'Pick a workflow:',
+        questions: [
+          {
+            index: 1,
+            title: 'Brainstorm',
+            body: 'Brainstorm — Explore ideas',
+            suggestions: [],
+          },
+          {
+            index: 2,
+            title: 'Plan',
+            body: 'Plan — Draft roadmap',
+            suggestions: [],
+          },
+        ],
+      },
+    };
+    simulateAgentEvent(menuEvent);
+
+    const brainstormOption = screen.getByRole('option', { name: /Brainstorm/i });
+    expect(brainstormOption).toHaveTextContent('Your usual');
+    expect(screen.getAllByTestId('usual-badge')).toHaveLength(1);
+
+    // Selecting Plan records preference choice and shifts the usual badge to Plan
+    await user.click(screen.getByRole('option', { name: /Plan/i }));
+    expect(mockRecordPreferenceChoice).toHaveBeenCalledWith({
+      sessionId: 'sess-pref',
+      agentType: 'mary',
+      workspacePath: '/projects/demo',
+      key: 'menu-choice',
+      value: 'Plan',
+    });
+    expect(mockSendAgentMessage).toHaveBeenCalledWith('sess-pref', 'Plan');
+
+    // Re-open menu and verify badge shifted to Plan
+    simulateAgentEvent(menuEvent);
+    expect(screen.getByRole('option', { name: /Plan/i })).toHaveTextContent('Your usual');
+    expect(screen.getByRole('option', { name: /Brainstorm/i })).not.toHaveTextContent('Your usual');
+
+    // Intercept reset phrase without calling sendAgentMessage
+    mockSendAgentMessage.mockClear();
+    const input = screen.getByPlaceholderText(/speak to Mary/i);
+    await user.type(input, '  Forget My Preferences  {Enter}');
+    expect(mockResetPreferences).toHaveBeenCalledWith('/projects/demo');
+    expect(mockSendAgentMessage).not.toHaveBeenCalled();
+    expect(
+      screen.getByText("Done — I've forgotten your saved preferences for this project."),
+    ).toBeInTheDocument();
+    expect(mockTtsSpeak).toHaveBeenCalledWith(
+      "Done — I've forgotten your saved preferences for this project.",
+      undefined,
+    );
+    expect(screen.queryByTestId('usual-badge')).not.toBeInTheDocument();
+
+    // Alternate phrase also intercepted
+    await user.type(input, 'reset my preferences{Enter}');
+    expect(mockResetPreferences).toHaveBeenCalledTimes(2);
+    expect(mockSendAgentMessage).not.toHaveBeenCalled();
+  });
+
+  it('opens WritebackModal from DocumentView Send to button, executes writeback, and shows summary', async () => {
+    const user = userEvent.setup();
+    mockDetectWritebackOrigin.mockResolvedValueOnce('git-repo');
+    mockExecuteWriteback.mockResolvedValueOnce({
+      success: true,
+      targetType: 'pull-request',
+      location: 'https://github.com/org/repo/pull/1',
+      summary: 'Opened pull request on branch talkterm/release-notes.',
+    });
+
+    render(
+      <ConversationView
+        userName="DJ"
+        avatarName="Mary"
+        sessionId="sess-wb"
+        workspacePath="/projects/repo"
+      />,
+    );
+
+    const longDoc =
+      '# Release Notes\n\n' +
+      'Detailed release summary covering all new features and improvements in this milestone.\n\n' +
+      '## Highlights\n\n' +
+      '- Preference memory surfaces frequently selected menu options automatically across sessions.\n' +
+      '- External writeback lets users save documents locally or open pull requests directly.\n\n' +
+      '## Verification\n\n' +
+      'All unit, integration, coverage, mutation, and end-to-end checks passed cleanly across every layer.\n\n' +
+      '## Additional Context\n\n' +
+      'Users can also switch between local file save, pull request creation, and work item targets at any time before confirming their selection. ' +
+      'Every writeback action presents a clear preview with destination details and byte size before anything is written.';
+
+    simulateTextAndFlush(longDoc);
+
+    await user.click(screen.getByRole('button', { name: 'Send to external destination or file' }));
+
+    await waitFor(() => {
+      expect(mockDetectWritebackOrigin).toHaveBeenCalledWith('/projects/repo');
+    });
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    expect(
+      screen.getByRole('tab', { name: 'Open Pull Request', selected: true }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Open Pull Request' }));
+
+    await waitFor(() => {
+      expect(mockExecuteWriteback).toHaveBeenCalledWith(
+        '/projects/repo',
+        expect.objectContaining({
+          type: 'pull-request',
+          repoPath: '/projects/repo',
+        }),
+        longDoc,
+      );
+    });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(
+      screen.getByText('Opened pull request on branch talkterm/release-notes.'),
+    ).toBeInTheDocument();
+  });
+
+  it('falls back to local-files origin on detect failure and handles writeback rejection gracefully', async () => {
+    const user = userEvent.setup();
+    mockDetectWritebackOrigin.mockRejectedValueOnce(new Error('fs failure'));
+    mockExecuteWriteback.mockRejectedValueOnce(new Error('disk full raw trace'));
+
+    render(
+      <ConversationView
+        userName="DJ"
+        avatarName="Mary"
+        sessionId="sess-wb-err"
+        workspacePath="/projects/repo"
+      />,
+    );
+
+    const longDoc =
+      '# Error Handling Doc\n\n' +
+      'Paragraph detailing fallback behavior when detecting the session origin or executing writeback fails.\n\n'.repeat(
+        8,
+      );
+
+    simulateTextAndFlush(longDoc);
+    await user.click(screen.getByRole('button', { name: 'Send to external destination or file' }));
+
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Local File', selected: true })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Save to File' }));
+
+    expect(
+      await screen.findByText("I couldn't save or send that output right now. Please try again."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/disk full/)).not.toBeInTheDocument();
   });
 });

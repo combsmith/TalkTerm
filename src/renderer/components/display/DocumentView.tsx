@@ -4,20 +4,40 @@ interface DocumentViewProps {
   markdown: string;
   filePath?: string;
   onDismiss?: () => void;
+  onSendTo?: (markdown: string) => void;
 }
 
-export function DocumentView({ markdown, filePath, onDismiss }: DocumentViewProps): ReactElement {
+export function DocumentView({
+  markdown,
+  filePath,
+  onDismiss,
+  onSendTo,
+}: DocumentViewProps): ReactElement {
   return (
     <div className="flex h-full flex-col overflow-y-auto p-4">
-      {onDismiss !== undefined && (
-        <div className="mb-2 flex justify-end">
-          <button
-            type="button"
-            className="text-caption text-text-muted-on-dark hover:text-text-on-dark"
-            onClick={onDismiss}
-          >
-            Dismiss
-          </button>
+      {(onSendTo !== undefined || onDismiss !== undefined) && (
+        <div className="mb-2 flex items-center justify-end gap-2">
+          {onSendTo !== undefined && (
+            <button
+              type="button"
+              aria-label="Send to external destination or file"
+              className="min-h-8 rounded-lg border border-primary/60 px-3 py-1 text-caption font-medium text-text-on-dark transition-colors hover:border-primary hover:bg-primary/20"
+              onClick={() => {
+                onSendTo(markdown);
+              }}
+            >
+              Send to...
+            </button>
+          )}
+          {onDismiss !== undefined && (
+            <button
+              type="button"
+              className="min-h-8 text-caption text-text-muted-on-dark hover:text-text-on-dark"
+              onClick={onDismiss}
+            >
+              Dismiss
+            </button>
+          )}
         </div>
       )}
       <div className="prose prose-invert max-w-none text-text-on-dark">

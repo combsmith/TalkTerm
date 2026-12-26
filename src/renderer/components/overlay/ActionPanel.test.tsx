@@ -55,6 +55,29 @@ describe('ActionPanel', () => {
     expect(screen.getByRole('listbox', { name: 'Pick an option' })).toBeInTheDocument();
   });
 
+  it('shows the usual badge only for cards whose title is in preferredTitles', () => {
+    render(
+      <ActionPanel
+        title="Choose"
+        cards={mockCards}
+        onSelect={vi.fn()}
+        preferredTitles={new Set(['Option B'])}
+      />,
+    );
+    expect(screen.getAllByTestId('usual-badge')).toHaveLength(1);
+    const optionB = screen.getByRole('option', { name: /Option B/ });
+    expect(optionB).toHaveTextContent('Your usual');
+  });
+
+  it('preserves card.preferred when preferredTitles is omitted', () => {
+    const cardsWithPreferred: ActionCardData[] = [
+      { label: 'A', title: 'Option A', description: 'First', preferred: true },
+      { label: 'B', title: 'Option B', description: 'Second' },
+    ];
+    render(<ActionPanel title="Choose" cards={cardsWithPreferred} onSelect={vi.fn()} />);
+    expect(screen.getAllByTestId('usual-badge')).toHaveLength(1);
+  });
+
   describe('keyboard navigation', () => {
     it('moves focus to the next enabled card on ArrowDown', async () => {
       const user = userEvent.setup();

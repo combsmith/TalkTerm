@@ -56,6 +56,21 @@ describe('OutputPanel', () => {
     expect(screen.getByText('Document')).toBeInTheDocument();
   });
 
+  it('forwards onSendTo to DocumentView in document mode', async () => {
+    const onSendTo = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <OutputPanel
+        mode="document"
+        data={{ markdown: '# Shareable Doc' }}
+        onClose={vi.fn()}
+        onSendTo={onSendTo}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: 'Send to external destination or file' }));
+    expect(onSendTo).toHaveBeenCalledWith('# Shareable Doc');
+  });
+
   it('renders comparison table', () => {
     const data = { rows: [{ name: 'A', scores: { speed: 4 } }], criteria: ['speed'] };
     render(<OutputPanel mode="comparison-table" data={data} onClose={vi.fn()} />);

@@ -21,6 +21,7 @@ import type {
   WorkspaceTrustAssessment,
   WorkspaceTrustDecision,
 } from '../../../shared/types/domain/workspace-trust';
+import type { SessionOrigin, WritebackTarget } from '../../../shared/types/domain/writeback';
 import type { AvatarAnimationState } from '../../hooks/useAvatarState';
 import { useDisplayMode } from '../../hooks/useDisplayMode';
 import { useLayoutState, type LayoutMode } from '../../hooks/useLayoutState';
@@ -48,6 +49,7 @@ import { ActionPanel } from '../overlay/ActionPanel';
 import { ConfirmPlan } from '../overlay/ConfirmPlan';
 import { ErrorRecovery } from '../overlay/ErrorRecovery';
 import { WorkspaceTrustDialog } from '../overlay/WorkspaceTrustDialog';
+import { WritebackModal } from '../overlay/WritebackModal';
 import { AuditLog } from './AuditLog';
 import { OnboardingFunnelReport } from './OnboardingFunnelReport';
 import { QuestionCardStack } from './QuestionCardStack';
@@ -55,6 +57,8 @@ import { SuggestionChips } from './SuggestionChips';
 
 const DEFAULT_PERSONA = getPersonaById('mary');
 const MAX_ACTIVITY_ENTRIES = 100;
+const PREFERENCES_RESET_MESSAGE = "Done — I've forgotten your saved preferences for this project.";
+const RESET_PREFERENCE_PHRASES = new Set(['forget my preferences', 'reset my preferences']);
 
 function formatFeedTimestamp(): string {
   return new Date().toISOString().slice(11, 19);
@@ -149,6 +153,12 @@ export function ConversationView({
   const [showOnboardingMetrics, setShowOnboardingMetrics] = useState(false);
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
   const [trustAssessment, setTrustAssessment] = useState<WorkspaceTrustAssessment | null>(null);
+  const [preferredTitles, setPreferredTitles] = useState<ReadonlySet<string>>(() => new Set());
+  const [writebackState, setWritebackState] = useState<{
+    content: string;
+    defaultOrigin: SessionOrigin;
+  } | null>(null);
+  const agentType = avatarName.toLowerCase();
   const shownArtifactKeyRef = useRef<string | null>(null);
   const displayMode = useDisplayMode();
   const {
@@ -280,6 +290,39 @@ export function ConversationView({
       cancelled = true;
     };
   }, [workspacePath]);
+
+  // Load learned menu preferences for this avatar & workspace
+  useEffect(() => {
+    if (
+      workspacePath === undefined ||
+      workspacePath === '' ||
+      typeof window.electronAPI.listPreferences !== 'function'
+    ) {
+      setPreferredTitles(new Set());
+      return;
+    }
+    let cancelled = false;
+    void window.electronAPI
+      .listPreferences(agentType, workspacePath)
+      .then((preferences) => {
+        if (cancelled) {
+          return;
+        }
+        const titles = new Set<string>();
+        for (const pref of preferences) {
+          if (pref.key === 'menu-choice') {
+            titles.add(pref.value);
+          }
+        }
+        setPreferredTitles(titles);
+      })
+      .catch(() => {
+        // Preference loading failure must not block conversation view
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [agentType, workspacePath]);
 
   const appendActivityEntry = useCallback(
     (actionType: string, description: string): void => {
@@ -819,6 +862,39 @@ export function ConversationView({
   }
 
   function handleSendInternal(text: string): void {
+    const normalized = text.trim().toLowerCase();
+    if (RESET_PREFERENCE_PHRASES.has(normalized)) {
+      clearRestartListeningTimer();
+      sttRef.current?.stop();
+      ttsRef.current?.stop();
+      setInputValue('');
+      setSuggestions([]);
+      setPreferredTitles(new Set());
+      if (typeof window.electronAPI.resetPreferences === 'function') {
+        const targetWorkspace =
+          workspacePath !== undefined && workspacePath !== '' ? workspacePath : undefined;
+        const resetPromise =
+          targetWorkspace !== undefined
+            ? window.electronAPI.resetPreferences(targetWorkspace)
+            : window.electronAPI.resetPreferences();
+        void resetPromise.catch(() => {
+          setCaption("I couldn't reset your saved preferences right now.");
+          setIsCaptionVisible(true);
+        });
+      }
+      setCaption(PREFERENCES_RESET_MESSAGE);
+      setIsCaptionVisible(true);
+      setAvatarState('ready');
+      if (ttsRef.current !== null) {
+        ttsRef.current.onEnd = (): void => {
+          setAvatarState('ready');
+          scheduleLiveModeRestart();
+        };
+        ttsRef.current.speak(PREFERENCES_RESET_MESSAGE, voiceRef.current);
+      }
+      return;
+    }
+
     clearRestartListeningTimer();
     turnActiveRef.current = true;
     pendingQuestionRequestIdRef.current = null;
@@ -1018,12 +1094,88 @@ export function ConversationView({
     }
   }
 
-  /** Handle menu item selection — send the chosen label to the agent */
+  /** Handle menu item selection — record preference choice and send the chosen label to the agent */
   function handleMenuSelect(label: string): void {
     setSpokenQuestionAnswer(null);
     setActiveQuestionSet(null);
+    if (
+      workspacePath !== undefined &&
+      workspacePath !== '' &&
+      typeof window.electronAPI.recordPreferenceChoice === 'function'
+    ) {
+      void window.electronAPI
+        .recordPreferenceChoice({
+          sessionId,
+          agentType,
+          workspacePath,
+          key: 'menu-choice',
+          value: label,
+        })
+        .then((result) => {
+          if (result.established !== null) {
+            const established = result.established;
+            setPreferredTitles((prev) =>
+              prev.size === 1 && prev.has(established) ? prev : new Set([established]),
+            );
+          }
+        })
+        .catch(() => {
+          // Preference recording failure must not block menu selection
+        });
+    }
     handleSendInternal(label);
   }
+
+  const handleOpenWriteback = useCallback(
+    (markdown: string): void => {
+      const targetWorkspace = workspacePath ?? '';
+      if (
+        targetWorkspace === '' ||
+        typeof window.electronAPI.detectWritebackOrigin !== 'function'
+      ) {
+        setWritebackState({ content: markdown, defaultOrigin: 'local-files' });
+        return;
+      }
+      void window.electronAPI
+        .detectWritebackOrigin(targetWorkspace)
+        .then((origin) => {
+          setWritebackState({ content: markdown, defaultOrigin: origin });
+        })
+        .catch(() => {
+          setWritebackState({ content: markdown, defaultOrigin: 'local-files' });
+        });
+    },
+    [workspacePath],
+  );
+
+  const handleExecuteWriteback = useCallback(
+    async (target: WritebackTarget): Promise<void> => {
+      const current = writebackState;
+      setWritebackState(null);
+      if (current === null) {
+        return;
+      }
+      const targetWorkspace = workspacePath ?? '';
+      if (typeof window.electronAPI.executeWriteback !== 'function') {
+        setCaption('Saving output is unavailable right now.');
+        setIsCaptionVisible(true);
+        return;
+      }
+      try {
+        const result = await window.electronAPI.executeWriteback(
+          targetWorkspace,
+          target,
+          current.content,
+        );
+        setCaption(result.summary);
+        setIsCaptionVisible(true);
+      } catch {
+        setCaption("I couldn't save or send that output right now. Please try again.");
+        setIsCaptionVisible(true);
+      }
+    },
+    [workspacePath, writebackState],
+  );
 
   function handleMicClick(): void {
     if (!sttSupported) {
@@ -1259,6 +1411,7 @@ export function ConversationView({
             <ActionPanel
               title={`${avatarName}'s Menu`}
               aria-label="Agent menu options"
+              preferredTitles={preferredTitles}
               cards={activeQuestionSet.questions.map((q): ActionCardData => {
                 // Extract description after em-dash to avoid repeating title
                 const dashIdx = q.body.indexOf('—');
@@ -1303,6 +1456,7 @@ export function ConversationView({
               displayModeRef.current = 'none';
               displayMode.clear();
             }}
+            onSendTo={handleOpenWriteback}
           />
         </div>
       )}
@@ -1315,6 +1469,7 @@ export function ConversationView({
             onDismiss={() => {
               setActiveDocument(null);
             }}
+            onSendTo={handleOpenWriteback}
           />
         </div>
       )}
@@ -1336,6 +1491,17 @@ export function ConversationView({
       </FileDropZone>
       {trustAssessment !== null && (
         <WorkspaceTrustDialog assessment={trustAssessment} onDecision={handleTrustDecision} />
+      )}
+      {writebackState !== null && (
+        <WritebackModal
+          content={writebackState.content}
+          defaultOrigin={writebackState.defaultOrigin}
+          workspacePath={workspacePath ?? ''}
+          onConfirm={handleExecuteWriteback}
+          onCancel={() => {
+            setWritebackState(null);
+          }}
+        />
       )}
       {showOnboardingMetrics && telemetryEvents !== undefined && (
         <OnboardingFunnelReport
