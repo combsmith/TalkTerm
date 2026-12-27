@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import { builtinModules } from 'node:module';
 import path from 'node:path';
-import { isExecutableScriptPath, type PulledInReference } from './workspace-config-references';
+import {
+  isExecutableScriptPath,
+  normalizeScriptDirExpressions,
+  type PulledInReference,
+} from './workspace-config-references';
 
 export type ShellCommandRefCollector = (
   commandText: string,
@@ -12,6 +16,7 @@ export type ShellCommandRefCollector = (
 
 export interface AnalyzeScriptOptions {
   readonly sourceFilePath: string;
+  readonly formatFilePath?: string;
   readonly content: Buffer;
   readonly scanDir: string;
   readonly homeDir: string;
@@ -98,8 +103,9 @@ const JS_STATIC_MODULE_PATTERNS = [
   /(?<!\.)\bfrom\s*(['"])([^'"\r\n]+)\1/g,
   /\b(?:require(?:\.resolve)?|import)\s*\(\s*(['"])([^'"\r\n]+)\1\s*\)/g,
 ];
-const JS_DYNAMIC_EXEC_PATTERN =
-  /\b(?:eval|Function)\s*\(|\bvm\.runIn[A-Za-z]+\s*\(|\b(?:exec|execSync|spawn|spawnSync|execFile|execFileSync|fork)\s*\(\s*(?![\s'"])/;
+const JS_DYNAMIC_EXEC_PATTERN = /\b(?:eval|Function)\s*\(|\bvm\.runIn[A-Za-z]+\s*\(/;
+const JS_CHILD_PROCESS_CALL_PATTERN =
+  /\b(exec|execSync|spawn|spawnSync|execFile|execFileSync|fork)\s*\(/g;
 const JS_DYNAMIC_IMPORT_PATTERN = /\b(?:require(?:\.resolve)?|import)\s*\(\s*(?![\s'"])/;
 const JS_PATH_JOIN_PATTERN =
   /\bpath\.(?:join|resolve)\s*\(\s*(?:__dirname|import\.meta\.dirname)\s*,\s*(['"])([^'"]+)\1/g;
@@ -166,6 +172,22 @@ function stripHashComments(line: string): string {
   );
 }
 
+const SHELL_TOKEN_OR_COMMENT_PATTERN =
+  /("(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S])|(?:^|[\s;|&()])#[^\r\n]*/g;
+
+function stripShellComments(line: string): string {
+  return line.replace(
+    SHELL_TOKEN_OR_COMMENT_PATTERN,
+    (match: string, token: string | undefined): string => {
+      if (token !== undefined) {
+        return token;
+      }
+      const first = match.charAt(0);
+      return first === '#' ? '' : first;
+    },
+  );
+}
+
 function pushUnique(out: PulledInReference[], seen: Set<string>, ref: PulledInReference): void {
   const key =
     ref.unverifiable === true
@@ -208,10 +230,11 @@ function analyzeShellScript(
   seen: Set<string>,
 ): void {
   const scriptDir = path.dirname(options.sourceFilePath);
+  const scriptDirPosix = scriptDir.replace(/\\/g, '/');
   const staticVars = new Map<string, string>();
 
   for (const rawLine of text.split(/\r?\n/)) {
-    const line = stripHashComments(rawLine).trim();
+    const line = normalizeScriptDirExpressions(stripShellComments(rawLine), scriptDirPosix).trim();
     if (line === '') {
       continue;
     }
@@ -240,6 +263,221 @@ function analyzeShellScript(
   }
 }
 
+function extractBalancedArgs(source: string, openParenIdx: number): string[] | null {
+  let depth = 0;
+  let quote: "'" | '"' | '`' | null = null;
+  let start = openParenIdx + 1;
+  const args: string[] = [];
+
+  for (let i = openParenIdx; i < source.length; i += 1) {
+    const ch = source.charAt(i);
+    if (quote !== null) {
+      if (ch === '\\' && i + 1 < source.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth += 1;
+      continue;
+    }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        const last = source.slice(start, i).trim();
+        if (last !== '' || args.length > 0) {
+          args.push(last);
+        }
+        return args;
+      }
+      continue;
+    }
+    if (ch === ',' && depth === 1) {
+      args.push(source.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  return null;
+}
+
+function parseQuotedJsString(expr: string): string | null {
+  const trimmed = expr.trim();
+  if (trimmed.length < 2) {
+    return null;
+  }
+  const quote = trimmed.charAt(0);
+  if ((quote !== "'" && quote !== '"') || !trimmed.endsWith(quote)) {
+    return null;
+  }
+  let inner = '';
+  for (let i = 1; i < trimmed.length - 1; i += 1) {
+    const ch = trimmed.charAt(i);
+    if (ch === '\\' && i + 1 < trimmed.length - 1) {
+      inner += trimmed.charAt(i + 1);
+      i += 1;
+      continue;
+    }
+    if (ch === quote) {
+      return null;
+    }
+    inner += ch;
+  }
+  return inner;
+}
+
+function parseJsStringArray(expr: string): string[] | null {
+  const trimmed = expr.trim();
+  if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) {
+    return null;
+  }
+  const parts = extractBalancedArgs(trimmed, 0);
+  if (parts === null) {
+    return null;
+  }
+  const result: string[] = [];
+  for (const part of parts) {
+    const parsed = parseQuotedJsString(part);
+    if (parsed === null) {
+      return null;
+    }
+    result.push(parsed);
+  }
+  return result;
+}
+
+function quoteShellToken(token: string): string {
+  return token.includes("'")
+    ? `"${token.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+    : `'${token}'`;
+}
+
+function inspectJsChildProcessCalls(
+  options: AnalyzeScriptOptions,
+  stripped: string,
+  scriptDir: string,
+  out: PulledInReference[],
+  seen: Set<string>,
+): void {
+  JS_CHILD_PROCESS_CALL_PATTERN.lastIndex = 0;
+  let match = JS_CHILD_PROCESS_CALL_PATTERN.exec(stripped);
+  while (match !== null) {
+    const fnName = match[1] ?? '';
+    const openParenIdx = stripped.indexOf('(', match.index);
+    const args = extractBalancedArgs(stripped, openParenIdx);
+    const rawArg0 = args?.[0];
+    const literalArg0 = rawArg0 !== undefined ? parseQuotedJsString(rawArg0) : null;
+    if (args === null || literalArg0 === null) {
+      pushUnverifiable(
+        out,
+        seen,
+        options.sourceFilePath,
+        path.basename(options.sourceFilePath),
+        'dynamic-load',
+      );
+      match = JS_CHILD_PROCESS_CALL_PATTERN.exec(stripped);
+      continue;
+    }
+    if (fnName === 'fork') {
+      if (
+        args.length >= 2 &&
+        (/\bcwd\b/.test(args.slice(1).join(',')) ||
+          (parseJsStringArray(args[1] ?? '') === null && !(args[1] ?? '').trim().startsWith('{')))
+      ) {
+        pushUnverifiable(
+          out,
+          seen,
+          options.sourceFilePath,
+          path.basename(options.sourceFilePath),
+          'dynamic-load',
+        );
+      }
+      if (
+        literalArg0.startsWith('./') ||
+        literalArg0.startsWith('../') ||
+        path.isAbsolute(literalArg0)
+      ) {
+        pushUnique(out, seen, {
+          rawToken: literalArg0,
+          resolvedPath: path.resolve(scriptDir, literalArg0),
+          executesCommands: true,
+          explicit: true,
+          probeExtensions: JS_PROBE_EXTENSIONS,
+        });
+      } else {
+        pushUnverifiable(out, seen, options.sourceFilePath, literalArg0, 'dynamic-load');
+      }
+    } else if (fnName === 'exec' || fnName === 'execSync') {
+      if (
+        args.length >= 2 &&
+        (!(args[1] ?? '').trim().startsWith('{') || /\bcwd\b/.test(args.slice(1).join(',')))
+      ) {
+        pushUnverifiable(
+          out,
+          seen,
+          options.sourceFilePath,
+          path.basename(options.sourceFilePath),
+          'dynamic-load',
+        );
+      }
+      for (const ref of options.collectShellCommandRefs(
+        literalArg0,
+        scriptDir,
+        options.homeDir,
+        options.scanDir,
+      )) {
+        pushUnique(out, seen, ref);
+      }
+    } else {
+      let cmdArgs: string[] = [];
+      let unverifiable = false;
+      if (args.length >= 2) {
+        const arg1 = args[1] ?? '';
+        const parsedArray = parseJsStringArray(arg1);
+        if (parsedArray !== null) {
+          cmdArgs = parsedArray;
+        } else if (args.length === 2 && arg1.trim().startsWith('{') && !/\bcwd\b/.test(arg1)) {
+          cmdArgs = [];
+        } else {
+          unverifiable = true;
+        }
+      }
+      if (
+        args.length >= 3 &&
+        (!(args[2] ?? '').trim().startsWith('{') || /\bcwd\b/.test(args.slice(2).join(',')))
+      ) {
+        unverifiable = true;
+      }
+      if (unverifiable) {
+        pushUnverifiable(
+          out,
+          seen,
+          options.sourceFilePath,
+          path.basename(options.sourceFilePath),
+          'dynamic-load',
+        );
+      }
+      const synthesized = [literalArg0, ...cmdArgs].map(quoteShellToken).join(' ');
+      for (const ref of options.collectShellCommandRefs(
+        synthesized,
+        scriptDir,
+        options.homeDir,
+        options.scanDir,
+      )) {
+        pushUnique(out, seen, ref);
+      }
+    }
+    match = JS_CHILD_PROCESS_CALL_PATTERN.exec(stripped);
+  }
+}
+
 function analyzeJsScript(
   options: AnalyzeScriptOptions,
   text: string,
@@ -258,6 +496,7 @@ function analyzeJsScript(
       'dynamic-load',
     );
   }
+  inspectJsChildProcessCalls(options, stripped, scriptDir, out, seen);
 
   for (const pattern of JS_STATIC_MODULE_PATTERNS) {
     pattern.lastIndex = 0;
@@ -301,15 +540,43 @@ function analyzeJsScript(
   }
 }
 
-function findLocalPythonModule(rootMod: string, scriptDir: string, scanDir: string): string | null {
-  for (const base of [scriptDir, scanDir]) {
-    const fileCandidate = path.join(base, `${rootMod}.py`);
-    if (fs.existsSync(fileCandidate)) {
-      return fileCandidate;
+function findExistingPythonFile(modulePath: string): string | null {
+  const fileCandidate = `${modulePath}.py`;
+  if (fs.existsSync(fileCandidate)) {
+    return fileCandidate;
+  }
+  const pkgCandidate = path.join(modulePath, '__init__.py');
+  if (fs.existsSync(pkgCandidate)) {
+    return pkgCandidate;
+  }
+  return null;
+}
+
+function resolveLocalPythonChain(
+  baseDir: string,
+  segments: readonly string[],
+  importedNames: readonly string[],
+): string[] {
+  const found: string[] = [];
+  for (let i = 1; i <= segments.length; i += 1) {
+    const prefixFile = findExistingPythonFile(path.join(baseDir, ...segments.slice(0, i)));
+    if (prefixFile !== null) {
+      found.push(prefixFile);
     }
-    const pkgCandidate = path.join(base, rootMod, '__init__.py');
-    if (fs.existsSync(pkgCandidate)) {
-      return pkgCandidate;
+  }
+  for (const name of importedNames) {
+    const memberFile = findExistingPythonFile(path.join(baseDir, ...segments, name));
+    if (memberFile !== null) {
+      found.push(memberFile);
+    }
+  }
+  return found;
+}
+
+function findLocalPythonBase(rootMod: string, scriptDir: string, scanDir: string): string | null {
+  for (const base of [scriptDir, scanDir]) {
+    if (findExistingPythonFile(path.join(base, rootMod)) !== null) {
+      return base;
     }
   }
   return null;
@@ -366,6 +633,58 @@ function parsePythonPlainImport(line: string): string | null {
   return rest;
 }
 
+function recordPythonChainRefs(
+  baseDir: string,
+  rawToken: string,
+  segments: readonly string[],
+  importedNames: readonly string[],
+  probeMissingFullTarget: boolean,
+  out: PulledInReference[],
+  seen: Set<string>,
+): void {
+  for (const filePath of resolveLocalPythonChain(baseDir, segments, importedNames)) {
+    pushUnique(out, seen, {
+      rawToken,
+      resolvedPath: filePath,
+      executesCommands: true,
+      explicit: true,
+    });
+  }
+  if (probeMissingFullTarget) {
+    const fullTarget = path.join(baseDir, ...segments);
+    if (findExistingPythonFile(fullTarget) === null) {
+      pushUnique(out, seen, {
+        rawToken,
+        resolvedPath: fullTarget,
+        executesCommands: true,
+        explicit: true,
+        probeExtensions: PY_PROBE_EXTENSIONS,
+      });
+    }
+  }
+}
+
+function recordNonRelativePythonImport(
+  mod: string,
+  importedNames: readonly string[],
+  scriptDir: string,
+  options: AnalyzeScriptOptions,
+  out: PulledInReference[],
+  seen: Set<string>,
+): void {
+  const segments = mod.split('.').filter((s) => s !== '');
+  const rootMod = segments[0] ?? '';
+  if (rootMod === '') {
+    return;
+  }
+  const localBase = findLocalPythonBase(rootMod, scriptDir, options.scanDir);
+  if (localBase !== null) {
+    recordPythonChainRefs(localBase, mod, segments, importedNames, segments.length > 1, out, seen);
+  } else if (!PYTHON_STDLIB_MODULES.has(rootMod)) {
+    pushUnverifiable(out, seen, options.sourceFilePath, mod, 'external-package');
+  }
+}
+
 function analyzePythonScript(
   options: AnalyzeScriptOptions,
   text: string,
@@ -390,32 +709,40 @@ function analyzePythonScript(
     const fromMatch = parsePythonFromImport(line);
     if (fromMatch !== null) {
       const { dots, mod, imported } = fromMatch;
+      const importedNames = imported
+        .split(',')
+        .map((part) => stripPythonAsAlias(part))
+        .filter((name) => name !== '' && name !== '*');
       if (dots.length > 0) {
         const upDirs = dots.length > 1 ? '../'.repeat(dots.length - 1) : './';
-        const targetMod =
-          mod !== '' ? mod.replace(/\./g, '/') : stripPythonAsAlias(imported.split(',')[0] ?? '');
-        if (targetMod !== '' && targetMod !== '*') {
+        const baseDir = path.resolve(scriptDir, upDirs);
+        const initFile = path.join(baseDir, '__init__.py');
+        if (fs.existsSync(initFile)) {
           pushUnique(out, seen, {
             rawToken: `${dots}${mod}`,
-            resolvedPath: path.resolve(scriptDir, upDirs, targetMod),
+            resolvedPath: initFile,
             executesCommands: true,
             explicit: true,
-            probeExtensions: PY_PROBE_EXTENSIONS,
           });
+        }
+        const segments = mod !== '' ? mod.split('.').filter((s) => s !== '') : [];
+        if (segments.length > 0) {
+          recordPythonChainRefs(baseDir, `${dots}${mod}`, segments, importedNames, true, out, seen);
+        } else {
+          for (const targetMod of importedNames) {
+            const memberTarget = path.resolve(baseDir, targetMod);
+            const existing = findExistingPythonFile(memberTarget);
+            pushUnique(out, seen, {
+              rawToken: `${dots}${targetMod}`,
+              resolvedPath: existing ?? memberTarget,
+              executesCommands: true,
+              explicit: true,
+              ...(existing === null ? { probeExtensions: PY_PROBE_EXTENSIONS } : {}),
+            });
+          }
         }
       } else {
-        const rootMod = mod.split('.')[0] ?? '';
-        const local = findLocalPythonModule(rootMod, scriptDir, options.scanDir);
-        if (local !== null) {
-          pushUnique(out, seen, {
-            rawToken: mod,
-            resolvedPath: local,
-            executesCommands: true,
-            explicit: true,
-          });
-        } else if (rootMod !== '' && !PYTHON_STDLIB_MODULES.has(rootMod)) {
-          pushUnverifiable(out, seen, options.sourceFilePath, mod, 'external-package');
-        }
+        recordNonRelativePythonImport(mod, importedNames, scriptDir, options, out, seen);
       }
       continue;
     }
@@ -423,22 +750,14 @@ function analyzePythonScript(
     const importList = parsePythonPlainImport(line);
     if (importList !== null) {
       for (const rawPart of importList.split(',')) {
-        const mod = stripPythonAsAlias(rawPart);
-        const rootMod = mod.split('.')[0] ?? '';
-        if (rootMod === '') {
-          continue;
-        }
-        const local = findLocalPythonModule(rootMod, scriptDir, options.scanDir);
-        if (local !== null) {
-          pushUnique(out, seen, {
-            rawToken: mod,
-            resolvedPath: local,
-            executesCommands: true,
-            explicit: true,
-          });
-        } else if (!PYTHON_STDLIB_MODULES.has(rootMod)) {
-          pushUnverifiable(out, seen, options.sourceFilePath, mod, 'external-package');
-        }
+        recordNonRelativePythonImport(
+          stripPythonAsAlias(rawPart),
+          [],
+          scriptDir,
+          options,
+          out,
+          seen,
+        );
       }
     }
   }
@@ -475,7 +794,7 @@ export function extractScriptLoadedReferences(options: AnalyzeScriptOptions): Pu
     return out;
   }
   const text = options.content.toString('utf-8');
-  const language = detectLanguage(options.sourceFilePath, text);
+  const language = detectLanguage(options.formatFilePath ?? options.sourceFilePath, text);
   if (language === 'js') {
     analyzeJsScript(options, text, out, seen);
   } else if (language === 'python') {

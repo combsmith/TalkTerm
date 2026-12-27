@@ -636,4 +636,232 @@ describe('extractScriptLoadedReferences', () => {
     ]);
     expect(pyEdge.some((r) => r.unverifiable === true)).toBe(false);
   });
+
+  it('handles shell comments, script-dir assignments, JS child_process literal launches, Python submodule chains, and formatFilePath language override', () => {
+    // PRRT_kwDORsnIRM7JOlFK: shell keeps # inside words and escaped \#, strips real comments.
+    const seenShell: string[] = [];
+    const shellRefs = extractScriptLoadedReferences({
+      sourceFilePath: path.join(workspaceDir, 'scripts', 'hash.sh'),
+      content: Buffer.from(
+        [
+          '#!/bin/sh',
+          'echo value#tag; . ./lib/common.sh # trailing comment',
+          'echo \\#escaped;#after-semi',
+          'SCRIPT_DIR="$(dirname "$0")"',
+          'source "$SCRIPT_DIR/lib/common.sh"',
+        ].join('\n'),
+        'utf-8',
+      ),
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: (cmd, primary, _home, fallback) => {
+        seenShell.push(cmd);
+        return dummyShellCollector(cmd, primary, _home, fallback);
+      },
+    });
+    expect(seenShell).toContain('echo value#tag; . ./lib/common.sh');
+    expect(seenShell).toContain('echo \\#escaped;');
+    expect(
+      seenShell.some((cmd) => cmd.includes(path.join(workspaceDir, 'scripts').replace(/\\/g, '/'))),
+    ).toBe(true);
+    expect(shellRefs).toHaveLength(1);
+
+    // PRRT_kwDORsnIRM7JOlFG: literal child_process calls are inspected & non-literal/cwd are flagged.
+    const childJs = extractScriptLoadedReferences({
+      sourceFilePath: path.join(workspaceDir, 'tools', 'launch.js'),
+      content: Buffer.from(
+        [
+          "exec('./lib/common.sh');",
+          "spawn('bash', ['-c', './lib/common.sh']);",
+          "execFile('./a.sh', { timeout: 1000 });",
+          "fork('./worker.js');",
+          "fork('./worker2.js', ['--x']);",
+          "fork('./worker3.js', { env: {} });",
+          "spawn('node', [\"it's.js\"]);",
+        ].join('\n'),
+        'utf-8',
+      ),
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: (cmd, primary, _home, fallback) => {
+        const out: PulledInReference[] = [];
+        if (cmd.includes('./lib/common.sh')) {
+          out.push({
+            rawToken: './lib/common.sh',
+            resolvedPath: path.resolve(primary, './lib/common.sh'),
+            executesCommands: true,
+            explicit: true,
+            ...(fallback !== undefined ? { fallbackBaseDir: fallback } : {}),
+          });
+        }
+        return out;
+      },
+    });
+    expect(childJs.map((r) => r.resolvedPath)).toContain(
+      path.resolve(workspaceDir, 'tools/lib/common.sh'),
+    );
+    expect(childJs.map((r) => r.resolvedPath)).toContain(
+      path.resolve(workspaceDir, 'tools/worker.js'),
+    );
+    expect(childJs.some((r) => r.unverifiable === true)).toBe(false);
+
+    for (const bad of [
+      'exec(cmd)',
+      "exec('./a.sh', { cwd: '/tmp' })",
+      "execSync('./a.sh', opts)",
+      "spawn('node', [argVar])",
+      "spawn('node', argsList)",
+      "spawn('node', ['./a.js'], { cwd: '/tmp' })",
+      "spawn('node', ['./a.js'], opts)",
+      "spawn('node', ['a',",
+      "fork('bare-pkg')",
+      "fork('./w.js', { cwd: '/tmp' })",
+      "fork('./w.js', dynamicArgs)",
+    ]) {
+      expect(
+        extractScriptLoadedReferences({
+          sourceFilePath: path.join(workspaceDir, 'tools', 'bad.js'),
+          content: Buffer.from(bad, 'utf-8'),
+          scanDir: workspaceDir,
+          homeDir,
+          collectShellCommandRefs: dummyShellCollector,
+        }).some((r) => r.unverifiable === true && r.reason === 'dynamic-load'),
+        bad,
+      ).toBe(true);
+    }
+
+    // PRRT_kwDORsnIRM7JOlFP: Python submodule chains, parent __init__.py, and multi-name relative imports.
+    const pkgDir = path.join(workspaceDir, 'pkg');
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.writeFileSync(path.join(pkgDir, '__init__.py'), '', 'utf-8');
+    fs.writeFileSync(path.join(pkgDir, 'worker.py'), 'W = 1\n', 'utf-8');
+    fs.writeFileSync(path.join(pkgDir, 'sub.py'), 'S = 2\n', 'utf-8');
+    const relPyDir = path.join(workspaceDir, 'relpkg');
+    fs.mkdirSync(relPyDir, { recursive: true });
+    fs.writeFileSync(path.join(relPyDir, '__init__.py'), '', 'utf-8');
+    fs.writeFileSync(path.join(relPyDir, 'a.py'), 'A = 1\n', 'utf-8');
+    fs.writeFileSync(path.join(relPyDir, 'b.py'), 'B = 2\n', 'utf-8');
+
+    const pyChain = extractScriptLoadedReferences({
+      sourceFilePath: path.join(relPyDir, 'main.py'),
+      content: Buffer.from(
+        [
+          'from pkg import worker',
+          'from pkg.sub import x',
+          'import pkg.sub',
+          'import pkg.missing',
+          'from pkg.missing_sub import y',
+          'from . import a, b',
+        ].join('\n'),
+        'utf-8',
+      ),
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: dummyShellCollector,
+    });
+    const pyChainPaths = pyChain.map((r) => r.resolvedPath);
+    expect(pyChainPaths).toContain(path.join(pkgDir, '__init__.py'));
+    expect(pyChainPaths).toContain(path.join(pkgDir, 'worker.py'));
+    expect(pyChainPaths).toContain(path.join(pkgDir, 'sub.py'));
+    expect(pyChainPaths).toContain(path.join(pkgDir, 'missing'));
+    expect(pyChainPaths).toContain(path.join(pkgDir, 'missing_sub'));
+    expect(pyChainPaths).toContain(path.join(relPyDir, '__init__.py'));
+    expect(pyChainPaths).toContain(path.join(relPyDir, 'a.py'));
+    expect(pyChainPaths).toContain(path.join(relPyDir, 'b.py'));
+
+    // PRRT_kwDORsnIRM7JOlFU: formatFilePath preserves Python language on extensionless symlink target.
+    const extlessPy = extractScriptLoadedReferences({
+      sourceFilePath: path.join(workspaceDir, 'canonical-target'),
+      formatFilePath: path.join(workspaceDir, 'hook.py'),
+      content: Buffer.from('import requests\n', 'utf-8'),
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: dummyShellCollector,
+    });
+    expect(
+      extlessPy.some((r) => r.rawToken === 'requests' && r.reason === 'external-package'),
+    ).toBe(true);
+
+    // Extra coverage for escaped quotes, commas inside quotes, empty arrays, and safe options objects.
+    const jsArgEdges = extractScriptLoadedReferences({
+      sourceFilePath: path.join(workspaceDir, 'tools', 'arg-edges.js'),
+      content: Buffer.from(
+        [
+          'exec(\'echo "a,b"\', { timeout: 1000 });',
+          "spawn('node', []);",
+          "spawn('node', ['a\\\"b', 'c\\\\d'], { timeout: 10 });",
+          "spawn('node', ['a', 'b'], { env: {} });",
+          "spawn('node', ['a', `tpl`]);",
+          "exec('echo \\'q\\'', { encoding: 'utf8' });",
+        ].join('\n'),
+        'utf-8',
+      ),
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: dummyShellCollector,
+    });
+    expect(jsArgEdges.some((r) => r.unverifiable === true)).toBe(true);
+
+    const safeJsArgEdges = extractScriptLoadedReferences({
+      sourceFilePath: path.join(workspaceDir, 'tools', 'safe-arg-edges.js'),
+      content: Buffer.from(
+        [
+          'exec(\'echo "a,b"\', { timeout: 1000 });',
+          "spawn('node', []);",
+          "spawn('node', ['a\\\"b', 'c\\\\d'], { timeout: 10 });",
+          "exec('echo \\'q\\'', { encoding: 'utf8' });",
+          "exec('echo ok', { timeout: 5 });",
+        ].join('\n'),
+        'utf-8',
+      ),
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: dummyShellCollector,
+    });
+    expect(safeJsArgEdges.some((r) => r.unverifiable === true)).toBe(false);
+
+    // Unbalanced parens / single-char / mismatched quoted args fail closed.
+    for (const bad of [
+      "spawn('node', [",
+      "exec('",
+      'exec(\'a")',
+      "spawn('node', ['a', 'b\\'c'])",
+    ]) {
+      const res = extractScriptLoadedReferences({
+        sourceFilePath: path.join(workspaceDir, 'tools', 'unbal.js'),
+        content: Buffer.from(bad, 'utf-8'),
+        scanDir: workspaceDir,
+        homeDir,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      if (bad !== "spawn('node', ['a', 'b\\'c'])") {
+        expect(
+          res.some((r) => r.unverifiable === true),
+          bad,
+        ).toBe(true);
+      } else {
+        expect(
+          res.some((r) => r.unverifiable === true),
+          bad,
+        ).toBe(false);
+      }
+    }
+
+    // Shell quoted # and stripShellComments edge cases.
+    const shSeen: string[] = [];
+    extractScriptLoadedReferences({
+      sourceFilePath: path.join(workspaceDir, 'scripts', 'qhash.sh'),
+      content: Buffer.from(
+        ['echo "a # b"', "echo 'c # d'", '# full', 'echo x # strip', 'echo y;#strip2'].join('\n'),
+        'utf-8',
+      ),
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: (cmd) => {
+        shSeen.push(cmd);
+        return [];
+      },
+    });
+    expect(shSeen).toEqual(['echo "a # b"', "echo 'c # d'", 'echo x', 'echo y;']);
+  });
 });

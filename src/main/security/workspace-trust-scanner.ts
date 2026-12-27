@@ -779,7 +779,7 @@ function inspectIntermediateDirectories(
   return 'ok';
 }
 
-function resolveCandidateRefPath(ref: PulledInReference, anchorRoot: string): string {
+function resolveCandidateRefPaths(ref: PulledInReference, anchorRoot: string): string[] {
   const bases = [ref.resolvedPath];
   if (ref.fallbackBaseDir !== undefined) {
     const altBase = path.resolve(ref.fallbackBaseDir, ref.rawToken);
@@ -787,11 +787,19 @@ function resolveCandidateRefPath(ref: PulledInReference, anchorRoot: string): st
       bases.push(altBase);
     }
   }
+  const existing: string[] = [];
+  const seen = new Set<string>();
+  const addExisting = (candidate: string): void => {
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      existing.push(candidate);
+    }
+  };
   for (const base of bases) {
     if (inspectDirectory(base).status !== 'directory') {
       try {
         fs.lstatSync(base);
-        return base;
+        addExisting(base);
       } catch {
         // continue probing extensions
       }
@@ -801,14 +809,14 @@ function resolveCandidateRefPath(ref: PulledInReference, anchorRoot: string): st
         const candidate = `${base}${ext}`;
         try {
           fs.lstatSync(candidate);
-          return candidate;
+          addExisting(candidate);
         } catch {
           // continue probing
         }
       }
     }
   }
-  return ref.resolvedPath;
+  return existing.length > 0 ? existing : [ref.resolvedPath];
 }
 
 function processPulledInReferences(ctx: ScanContext, pendingRefs: PendingReferenceScan[]): void {
@@ -817,15 +825,14 @@ function processPulledInReferences(ctx: ScanContext, pendingRefs: PendingReferen
     if (item === undefined) {
       break;
     }
-    if (item.refDepth >= MAX_REFERENCE_DEPTH) {
-      continue;
-    }
     const formatPath = item.configFormatPath ?? item.sourceFilePath;
     const isJsonConfig = path.extname(formatPath).toLowerCase() === '.json';
     const allowShellBangBlocks = item.kind === 'claude-commands' || item.kind === 'claude-skills';
-    const refs = isAnalyzableScript(formatPath, item.content, item.pulledInAsExecutable)
+    const isScript = isAnalyzableScript(formatPath, item.content, item.pulledInAsExecutable);
+    const refs = isScript
       ? extractScriptLoadedReferences({
           sourceFilePath: item.sourceFilePath,
+          formatFilePath: formatPath,
           content: item.content,
           scanDir: item.anchorRoot,
           homeDir: ctx.homeDir,
@@ -842,6 +849,27 @@ function processPulledInReferences(ctx: ScanContext, pendingRefs: PendingReferen
           homeDir: ctx.homeDir,
           isBenignSettingEntry,
         });
+
+    if (item.refDepth >= MAX_REFERENCE_DEPTH) {
+      if (
+        refs.length > 0 &&
+        (isScript || refs.some((ref) => ref.executesCommands || ref.unverifiable === true))
+      ) {
+        ctx.unverified = true;
+        pushFinding(
+          ctx,
+          buildSentinelFinding(
+            `${item.sourceFilePath}#ref-depth`,
+            ctx.resolvedWorkspace,
+            item.kind,
+            `ref-depth-truncated:${item.sourceFilePath}`,
+            true,
+            'Too many nested script or command references were found to inspect completely.',
+          ),
+        );
+      }
+      continue;
+    }
 
     for (const ref of refs) {
       if (ctx.refBudget.remaining <= 0) {
@@ -880,54 +908,68 @@ function processPulledInReferences(ctx: ScanContext, pendingRefs: PendingReferen
         continue;
       }
 
-      const resolvedTargetPath = resolveCandidateRefPath(ref, item.anchorRoot);
-      if (!isWithinPath(item.anchorRoot, resolvedTargetPath)) {
-        ctx.unverified = true;
-        pushFinding(
-          ctx,
-          buildSentinelFinding(
-            `${item.sourceFilePath}#ref:${ref.rawToken}`,
-            ctx.resolvedWorkspace,
+      for (const resolvedTargetPath of resolveCandidateRefPaths(ref, item.anchorRoot)) {
+        if (!isWithinPath(item.anchorRoot, resolvedTargetPath)) {
+          ctx.unverified = true;
+          pushFinding(
+            ctx,
+            buildSentinelFinding(
+              `${item.sourceFilePath}#ref:${ref.rawToken}`,
+              ctx.resolvedWorkspace,
+              item.kind,
+              `external-ref:${item.sourceFilePath}:${resolvedTargetPath}`,
+              ref.executesCommands,
+              'References instructions or scripts outside this folder.',
+            ),
+          );
+          continue;
+        }
+
+        if (
+          inspectIntermediateDirectories(
+            item.anchorRoot,
+            resolvedTargetPath,
             item.kind,
-            `external-ref:${item.sourceFilePath}:${resolvedTargetPath}`,
             ref.executesCommands,
-            'References instructions or scripts outside this folder.',
-          ),
-        );
-        continue;
-      }
+            ctx,
+          ) === 'stopped'
+        ) {
+          continue;
+        }
 
-      if (
-        inspectIntermediateDirectories(
-          item.anchorRoot,
+        const targetClassification: Classification = {
+          kind: item.kind,
+          inspectCommands: ref.executesCommands ? 'always' : 'none',
+        };
+        const beforeCount = ctx.findings.length;
+        const alreadyRecorded = ctx.recordedPaths.has(resolvedTargetPath);
+        recordCandidateFile(
           resolvedTargetPath,
-          item.kind,
-          ref.executesCommands,
+          targetClassification,
+          item.anchorRoot,
+          item.refDepth + 1,
           ctx,
-        ) === 'stopped'
-      ) {
-        continue;
-      }
-
-      const targetClassification: Classification = {
-        kind: item.kind,
-        inspectCommands: ref.executesCommands ? 'always' : 'none',
-      };
-      const beforeCount = ctx.findings.length;
-      const alreadyRecorded = ctx.recordedPaths.has(resolvedTargetPath);
-      recordCandidateFile(
-        resolvedTargetPath,
-        targetClassification,
-        item.anchorRoot,
-        item.refDepth + 1,
-        ctx,
-        pendingRefs,
-        true,
-      );
-      if (!alreadyRecorded && ctx.findings.length === beforeCount) {
-        const dirState = inspectDirectory(resolvedTargetPath);
-        if (dirState.status === 'directory') {
-          if (ref.explicit && ref.executesCommands) {
+          pendingRefs,
+          true,
+        );
+        if (!alreadyRecorded && ctx.findings.length === beforeCount) {
+          const dirState = inspectDirectory(resolvedTargetPath);
+          if (dirState.status === 'directory') {
+            if (ref.explicit && ref.executesCommands) {
+              ctx.unverified = true;
+              pushFinding(
+                ctx,
+                buildSentinelFinding(
+                  resolvedTargetPath,
+                  ctx.resolvedWorkspace,
+                  item.kind,
+                  `dir-ref:${resolvedTargetPath}`,
+                  true,
+                  'References a script folder that could not be verified completely.',
+                ),
+              );
+            }
+          } else if (ref.explicit && ref.executesCommands) {
             ctx.unverified = true;
             pushFinding(
               ctx,
@@ -935,25 +977,12 @@ function processPulledInReferences(ctx: ScanContext, pendingRefs: PendingReferen
                 resolvedTargetPath,
                 ctx.resolvedWorkspace,
                 item.kind,
-                `dir-ref:${resolvedTargetPath}`,
+                `missing-ref:${resolvedTargetPath}`,
                 true,
-                'References a script folder that could not be verified completely.',
+                'References a script or helper file that could not be verified.',
               ),
             );
           }
-        } else if (ref.explicit && ref.executesCommands) {
-          ctx.unverified = true;
-          pushFinding(
-            ctx,
-            buildSentinelFinding(
-              resolvedTargetPath,
-              ctx.resolvedWorkspace,
-              item.kind,
-              `missing-ref:${resolvedTargetPath}`,
-              true,
-              'References a script or helper file that could not be verified.',
-            ),
-          );
         }
       }
     }

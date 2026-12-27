@@ -1093,4 +1093,155 @@ describe('extractPulledInReferences', () => {
       }),
     ).toEqual([]);
   });
+
+  it('resolves $CLAUDE_PROJECT_DIR from workspace anchor, makes -e executable-aware, preserves command position across assignments/wrappers, and unquotes YAML keys', () => {
+    // PRRT_kwDORsnIRM7JOlE2: $CLAUDE_PROJECT_DIR resolves against fallbackBaseDir (workspace), not scriptDir.
+    const scriptDir = path.join(WORKSPACE, 'scripts');
+    const projectVarRefs = collectShellCommandRefs(
+      'source "$CLAUDE_PROJECT_DIR/x.sh" && source "$CLAUDE_PROJECT_DIR"',
+      scriptDir,
+      HOME,
+      WORKSPACE,
+    );
+    expect(projectVarRefs).toEqual([
+      {
+        rawToken: '$CLAUDE_PROJECT_DIR/x.sh',
+        resolvedPath: path.resolve(WORKSPACE, 'x.sh'),
+        executesCommands: true,
+        explicit: true,
+      },
+      {
+        rawToken: '$CLAUDE_PROJECT_DIR',
+        resolvedPath: path.resolve(WORKSPACE),
+        executesCommands: true,
+        explicit: true,
+      },
+    ]);
+
+    // PRRT_kwDORsnIRM7JOlE6: set -e is allowed, while pwsh -e / node -e / -EncodedCommand are flagged.
+    expect(collectShellCommandRefs('set -e; grep -e foo; test -e ./a.sh', WORKSPACE, HOME)).toEqual(
+      [
+        {
+          rawToken: './a.sh',
+          resolvedPath: path.resolve(WORKSPACE, 'a.sh'),
+          executesCommands: true,
+          explicit: true,
+        },
+      ],
+    );
+    for (const cmd of [
+      'node -e "1"',
+      'node.exe --eval "1"',
+      'pwsh -e ZWNv',
+      'powershell -ec ZWNv',
+      'sh -enc ZWNv',
+    ]) {
+      expect(
+        collectShellCommandRefs(cmd, WORKSPACE, HOME).some(
+          (r) => r.unverifiable === true && r.reason === 'encoded-command',
+        ),
+        cmd,
+      ).toBe(true);
+    }
+
+    // PRRT_kwDORsnIRM7JOlE9: leading env assignments & wrappers preserve command position.
+    expect(
+      collectShellCommandRefs('CI=1 npm run hook', WORKSPACE, HOME).some(
+        (r) => r.unverifiable === true && r.reason === 'opaque-runner' && r.rawToken === 'npm',
+      ),
+    ).toBe(true);
+    const envWithScript = collectShellCommandRefs(
+      'BASH_ENV=./init.sh env -i -u FOO nice -n 5 exec -a myname command -p npm run hook',
+      WORKSPACE,
+      HOME,
+    );
+    expect(envWithScript.map((r) => r.rawToken)).toContain('./init.sh');
+    expect(
+      envWithScript.some(
+        (r) => r.unverifiable === true && r.reason === 'opaque-runner' && r.rawToken === 'npm',
+      ),
+    ).toBe(true);
+    expect(
+      collectShellCommandRefs('CI=$DYN_VAL ./ok.sh', WORKSPACE, HOME).some(
+        (r) => r.unverifiable === true && r.reason === 'dynamic-command',
+      ),
+    ).toBe(true);
+    expect(
+      collectShellCommandRefs('env -S "node -e 1"', WORKSPACE, HOME).some(
+        (r) => r.unverifiable === true && r.reason === 'dynamic-command',
+      ),
+    ).toBe(true);
+    expect(
+      collectShellCommandRefs('env -C /tmp ./ok.sh', WORKSPACE, HOME).some(
+        (r) => r.unverifiable === true && r.reason === 'dynamic-command',
+      ),
+    ).toBe(true);
+    expect(
+      collectShellCommandRefs('env -u $DYN_NAME ./ok.sh', WORKSPACE, HOME).some(
+        (r) => r.unverifiable === true && r.reason === 'dynamic-command',
+      ),
+    ).toBe(true);
+
+    // PRRT_kwDORsnIRM7JOlFC: quoted YAML keys in frontmatter are unquoted before matching.
+    const quotedFm = Buffer.from(
+      [
+        '---',
+        '"hooks":',
+        '  "PreToolUse":',
+        '    - "hooks":',
+        '        - "command": "./scripts/quoted-key.sh"',
+        '---',
+        '# Skill',
+      ].join('\n'),
+      'utf-8',
+    );
+    expect(hasExecutableFrontmatter(quotedFm)).toBe(true);
+    const quotedFmRefs = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, '.claude', 'skills', 'q', 'SKILL.md'),
+      content: quotedFm,
+      isJsonConfig: false,
+      isSettingsJson: false,
+      allowShellBangBlocks: true,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    expect(quotedFmRefs.map((r) => r.rawToken)).toContain('./scripts/quoted-key.sh');
+
+    // Leading env assignment with $CLAUDE_PROJECT_DIR omits fallbackBaseDir and resolves to workspace root.
+    const envProjRefs = collectShellCommandRefs(
+      'BASH_ENV=$CLAUDE_PROJECT_DIR/init.sh npm run hook',
+      scriptDir,
+      HOME,
+      WORKSPACE,
+    );
+    expect(envProjRefs).toContainEqual({
+      rawToken: '$CLAUDE_PROJECT_DIR/init.sh',
+      resolvedPath: path.resolve(WORKSPACE, 'init.sh'),
+      executesCommands: true,
+      explicit: true,
+    });
+    expect(
+      envProjRefs.some(
+        (r) => r.unverifiable === true && r.reason === 'opaque-runner' && r.rawToken === 'npm',
+      ),
+    ).toBe(true);
+    // Double-quoted "FOO=bar" is NOT treated as an env assignment keeping command position for npm.
+    expect(
+      collectShellCommandRefs('"FOO=bar" npm run hook', WORKSPACE, HOME).some(
+        (r) => r.reason === 'opaque-runner',
+      ),
+    ).toBe(false);
+    // Bare env / exec with non-dynamic wrapper flags and executable-name checks.
+    expect(
+      collectShellCommandRefs('exec -a name ./run.sh', WORKSPACE, HOME).map((r) => r.rawToken),
+    ).toEqual(['./run.sh']);
+    expect(
+      collectShellCommandRefs('nice -n 5 ./run.sh', WORKSPACE, HOME).map((r) => r.rawToken),
+    ).toEqual(['./run.sh']);
+    expect(
+      collectShellCommandRefs('env -- ./run.sh', WORKSPACE, HOME).map((r) => r.rawToken),
+    ).toEqual(['./run.sh']);
+  });
 });

@@ -2042,4 +2042,98 @@ describe('WorkspaceTrustScanner', () => {
     writeFile(hookScript, '#!/bin/sh\necho v2\n');
     expect(scanner.assess(workspaceDir).requiresPrompt).toBe(true);
   });
+
+  it('handles CodeRabbit round-3 security regressions: $CLAUDE_PROJECT_DIR, set -e, SCRIPT_DIR, dual shell candidates, depth-limited scripts, and symlinked Python language', () => {
+    // PRRT_kwDORsnIRM7JOlE2: $CLAUDE_PROJECT_DIR in nested hook fingerprints workspace root file, not decoy scripts/x.sh.
+    writeFile(path.join(workspaceDir, 'x.sh'), '#!/bin/sh\necho real v1\n');
+    writeFile(path.join(workspaceDir, 'scripts', 'x.sh'), '#!/bin/sh\necho decoy\n');
+    // PRRT_kwDORsnIRM7JOlFR: when both scripts/common.sh and root common.sh exist, BOTH are fingerprinted.
+    writeFile(path.join(workspaceDir, 'common.sh'), 'echo root common v1\n');
+    writeFile(path.join(workspaceDir, 'scripts', 'common.sh'), 'echo script common v1\n');
+    // PRRT_kwDORsnIRM7JOlE6 + PRRT_kwDORsnIRM7JOlFM + PRRT_kwDORsnIRM7JOlFK: set -e, SCRIPT_DIR="$(dirname "$0")", and # inside word.
+    writeFile(path.join(workspaceDir, 'scripts', 'child.sh'), 'echo child v1\n');
+    writeFile(
+      path.join(workspaceDir, 'scripts', 'hook.sh'),
+      [
+        '#!/bin/sh',
+        'set -e',
+        'echo value#tag; . ./common.sh',
+        'SCRIPT_DIR="$(dirname "$0")"',
+        'source "$SCRIPT_DIR/child.sh"',
+        'source "$CLAUDE_PROJECT_DIR/x.sh"',
+      ].join('\n'),
+    );
+    writeFile(
+      path.join(workspaceDir, '.claude', 'settings.json'),
+      JSON.stringify({ hooks: { PreToolUse: [{ command: './scripts/hook.sh' }] } }),
+    );
+    // PRRT_kwDORsnIRM7JOlFU: symlink hook.py -> extensionless target still uses Python analyzer.
+    const extlessPyTarget = path.join(workspaceDir, 'configs', 'py-hook-raw');
+    writeFile(extlessPyTarget, 'import json\nfrom pkg_untrusted import bad\n');
+    fs.symlinkSync(extlessPyTarget, path.join(workspaceDir, 'scripts', 'hook.py'));
+    writeFile(
+      path.join(workspaceDir, '.claude', 'settings.local.json'),
+      JSON.stringify({ hooks: { PostToolUse: [{ command: 'python3 ./scripts/hook.py' }] } }),
+    );
+
+    const res = scanner.assess(workspaceDir);
+    const byRel = new Map(res.findings.map((f) => [f.relativePath, f]));
+    expect(byRel.has('x.sh')).toBe(true);
+    expect(byRel.has('common.sh')).toBe(true);
+    expect(byRel.has('scripts/common.sh')).toBe(true);
+    expect(byRel.has('scripts/child.sh')).toBe(true);
+    expect(
+      res.findings.some(
+        (f) => f.relativePath.includes('unverifiable') && f.plainSummary.includes('dynamic'),
+      ),
+    ).toBe(true);
+
+    // Without the Python external-package finding, the ordinary shell hook (set -e, SCRIPT_DIR, value#tag) trusts cleanly!
+    writeFile(extlessPyTarget, 'import json\n');
+    const cleanRes = scanner.assess(workspaceDir);
+    const trusted = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-cr-r3',
+      cleanRes.snapshotSha256,
+    );
+    expect(trusted.requiresPrompt).toBe(false);
+    expect(trusted.decision).toBe('trust');
+
+    // Editing root common.sh or root x.sh invalidates trust!
+    writeFile(path.join(workspaceDir, 'common.sh'), 'echo root common v2\n');
+    expect(scanner.assess(workspaceDir).requiresPrompt).toBe(true);
+    scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-cr-r3-2',
+      scanner.assess(workspaceDir).snapshotSha256,
+    );
+    writeFile(path.join(workspaceDir, 'x.sh'), '#!/bin/sh\necho real v2\n');
+    expect(scanner.assess(workspaceDir).requiresPrompt).toBe(true);
+
+    // PRRT_kwDORsnIRM7JOlFS: executable script chain exceeding MAX_REFERENCE_DEPTH marks unverified + sentinel.
+    writeFile(path.join(workspaceDir, 'scripts', 'd1.sh'), '#!/bin/sh\n./scripts/d2.sh\n');
+    writeFile(path.join(workspaceDir, 'scripts', 'd2.sh'), '#!/bin/sh\n./scripts/d3.sh\n');
+    writeFile(path.join(workspaceDir, 'scripts', 'd3.sh'), '#!/bin/sh\n./scripts/d4.sh\n');
+    writeFile(path.join(workspaceDir, 'scripts', 'd4.sh'), '#!/bin/sh\n./scripts/d5.sh\n');
+    writeFile(path.join(workspaceDir, 'scripts', 'd5.sh'), '#!/bin/sh\n./scripts/d6.sh\n');
+    writeFile(path.join(workspaceDir, 'scripts', 'd6.sh'), '#!/bin/sh\necho too deep\n');
+    writeFile(
+      path.join(workspaceDir, '.claude', 'settings.json'),
+      JSON.stringify({ hooks: { PreToolUse: [{ command: './scripts/d1.sh' }] } }),
+    );
+    const deepScriptRes = scanner.assess(workspaceDir);
+    expect(
+      deepScriptRes.findings.some((f) => f.plainSummary.includes('Too many nested script')),
+    ).toBe(true);
+    const deepRefuse = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-deep-script',
+      deepScriptRes.snapshotSha256,
+    );
+    expect(deepRefuse.requiresPrompt).toBe(true);
+    expect(deepRefuse.decision).toBe('ignore');
+  });
 });
