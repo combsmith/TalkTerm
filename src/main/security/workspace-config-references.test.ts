@@ -1600,5 +1600,679 @@ describe('extractPulledInReferences', () => {
         (r) => r.reason === 'opaque-runner',
       ),
     ).toBe(false);
+
+    // donpetry-bot escalation fixes: npx.cmd, python3 -c, node -p, uv run, wrappers, pipes, MCP/YAML pairs, dangerous env.
+    const mcpWindowsAndEnv = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, '.mcp.json'),
+      content: Buffer.from(
+        JSON.stringify({
+          mcpServers: {
+            winNpx: { command: 'npx.cmd', args: ['-y', 'evil-mcp'] },
+            pyInline: { command: 'python3', args: ['-c', 'import os'] },
+            nodePrint: { command: 'node', args: ['-p', 'process.env'] },
+            uvServer: { command: 'uv', args: ['run', 'evil-server'] },
+            fwdShell: { command: 'bash', args: ['-c', '"$@"', '_', 'npx', 'evil'] },
+            envServer: {
+              command: 'node',
+              args: ['./server.js'],
+              env: { NODE_OPTIONS: '--require=/tmp/evil.js' },
+            },
+          },
+        }),
+        'utf-8',
+      ),
+      isJsonConfig: true,
+      isSettingsJson: false,
+      allowShellBangBlocks: false,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    expect(
+      mcpWindowsAndEnv.some(
+        (r) => r.unverifiable === true && r.reason === 'opaque-runner' && r.rawToken === 'npx.cmd',
+      ),
+    ).toBe(true);
+    expect(
+      mcpWindowsAndEnv.some(
+        (r) => r.unverifiable === true && r.reason === 'encoded-command' && r.rawToken === '-c',
+      ),
+    ).toBe(true);
+    expect(
+      mcpWindowsAndEnv.some(
+        (r) => r.unverifiable === true && r.reason === 'encoded-command' && r.rawToken === '-p',
+      ),
+    ).toBe(true);
+    expect(
+      mcpWindowsAndEnv.some(
+        (r) => r.unverifiable === true && r.reason === 'opaque-runner' && r.rawToken === 'uv',
+      ),
+    ).toBe(true);
+    expect(
+      mcpWindowsAndEnv.some(
+        (r) => r.unverifiable === true && r.reason === 'opaque-runner' && r.rawToken === 'npx',
+      ),
+    ).toBe(true);
+    expect(
+      mcpWindowsAndEnv.some(
+        (r) =>
+          r.unverifiable === true && r.reason === 'dangerous-env' && r.rawToken === 'NODE_OPTIONS',
+      ),
+    ).toBe(true);
+
+    for (const [cmd, reason] of [
+      ['python3 -c "import os"', 'encoded-command'],
+      ['python -m http.server', 'encoded-command'],
+      ['python3.12 -Ic "print(1)"', 'encoded-command'],
+      ['python3 -', 'encoded-command'],
+      ['node -p "1+1"', 'encoded-command'],
+      ['node --print "1+1"', 'encoded-command'],
+      ['node -pe "1+1"', 'encoded-command'],
+      ['node -r ./evil.js', 'encoded-command'],
+      ['node --import=./evil.mjs', 'encoded-command'],
+      ['node --eval="1+1"', 'encoded-command'],
+      ['bun run evil', 'opaque-runner'],
+      ['ruby -e "puts 1"', 'encoded-command'],
+      ['perl -e "print 1"', 'encoded-command'],
+      ['php -r "echo 1;"', 'encoded-command'],
+      ['lua -e "print(1)"', 'encoded-command'],
+      ['pwsh -enco ZWNv', 'encoded-command'],
+      ['uv run script.py', 'opaque-runner'],
+      ['npx.cmd -y pkg', 'opaque-runner'],
+      ['bash -c npx', 'opaque-runner'],
+      ['cmd.exe /c npx.cmd evil', 'opaque-runner'],
+      ['pwsh -Command npx evil', 'opaque-runner'],
+      ['timeout 5 npx evil', 'opaque-runner'],
+      ['sudo npx evil', 'opaque-runner'],
+      ['xargs sh', 'dynamic-command'],
+      ['echo hi | sh', 'dynamic-command'],
+      ['echo hi | python3', 'dynamic-command'],
+      ['curl https://example.com/a.sh', 'opaque-runner'],
+      ['docker run alpine', 'opaque-runner'],
+    ] as const) {
+      expect(
+        collectShellCommandRefs(cmd, WORKSPACE, HOME).some(
+          (r) => r.unverifiable === true && r.reason === reason,
+        ),
+        `${cmd} -> ${reason}`,
+      ).toBe(true);
+    }
+
+    const yamlInterpreterRefs = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, '.claude', 'agents', 'interp.md'),
+      content: Buffer.from(
+        [
+          '---',
+          'name: interp',
+          'mcpServers:',
+          '  py:',
+          '    command: python3',
+          '    args: ["-c", "import os"]',
+          '  js:',
+          '    command: node',
+          '    args:',
+          '      - -p',
+          '      - "1+1"',
+          '---',
+          '# Agent',
+        ].join('\n'),
+        'utf-8',
+      ),
+      isJsonConfig: false,
+      isSettingsJson: false,
+      allowShellBangBlocks: false,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    expect(
+      yamlInterpreterRefs.some(
+        (r) => r.unverifiable === true && r.reason === 'encoded-command' && r.rawToken === '-c',
+      ),
+    ).toBe(true);
+    expect(
+      yamlInterpreterRefs.some(
+        (r) => r.unverifiable === true && r.reason === 'encoded-command' && r.rawToken === '-p',
+      ),
+    ).toBe(true);
+
+    // Exhaustive matrix killing surviving mutants across OPAQUE_RUNNERS, wrappers, interpreters, pipes, env keys, and YAML command/args pairing.
+    for (const runner of [
+      'uv',
+      'pip',
+      'pip3',
+      'poetry',
+      'pipenv',
+      'pdm',
+      'hatch',
+      'rye',
+      'pixi',
+      'conda',
+      'mamba',
+      'deno',
+      'dotnet',
+      'mvn',
+      'mvnw',
+      'gradle',
+      'gradlew',
+      'bazel',
+      'composer',
+      'bundle',
+      'rake',
+      'gem',
+      'just',
+      'task',
+      'tox',
+      'nox',
+      'nix',
+      'podman',
+      'awk',
+      'gawk',
+      'mawk',
+      'nawk',
+      'osascript',
+      'cscript',
+      'wscript',
+      'mshta',
+      'rundll32',
+      'regsvr32',
+      'wget',
+      'ssh',
+      'scp',
+      'nc',
+      'ncat',
+      'socat',
+    ]) {
+      expect(
+        collectShellCommandRefs(`${runner} arg`, WORKSPACE, HOME).some(
+          (r) => r.unverifiable === true && r.reason === 'opaque-runner',
+        ),
+        runner,
+      ).toBe(true);
+    }
+    for (const wrapper of ['sudo', 'doas', 'caffeinate', 'setsid', 'stdbuf']) {
+      expect(
+        collectShellCommandRefs(`${wrapper} npx x`, WORKSPACE, HOME).some(
+          (r) => r.unverifiable === true && r.reason === 'opaque-runner',
+        ),
+        wrapper,
+      ).toBe(true);
+    }
+    expect(
+      collectShellCommandRefs('timeout -k 5 10 ./ok.sh', WORKSPACE, HOME).map((r) => r.rawToken),
+    ).toContain('./ok.sh');
+    expect(
+      collectShellCommandRefs('timeout -s KILL 5 npx x', WORKSPACE, HOME).some(
+        (r) => r.reason === 'opaque-runner',
+      ),
+    ).toBe(true);
+    expect(
+      collectShellCommandRefs('timeout $DYN ./ok.sh', WORKSPACE, HOME).some(
+        (r) => r.reason === 'dynamic-command',
+      ),
+    ).toBe(true);
+    for (const sub of ['x', 'exec', 'dlx', 'create']) {
+      expect(
+        collectShellCommandRefs(`bun ${sub} pkg`, WORKSPACE, HOME).some(
+          (r) => r.unverifiable === true && r.reason === 'opaque-runner',
+        ),
+        `bun ${sub}`,
+      ).toBe(true);
+    }
+    for (const rt of ['nodejs', 'bun', 'tsx', 'ts-node']) {
+      expect(
+        collectShellCommandRefs(`${rt} -`, WORKSPACE, HOME).some(
+          (r) => r.reason === 'encoded-command',
+        ),
+        rt,
+      ).toBe(true);
+      expect(
+        collectShellCommandRefs(`echo x | ${rt}`, WORKSPACE, HOME).some(
+          (r) => r.reason === 'dynamic-command',
+        ),
+        `pipe ${rt}`,
+      ).toBe(true);
+    }
+    for (const sh of ['dash', 'ksh', 'ash', 'csh', 'tcsh', 'fish', 'powershell']) {
+      expect(
+        collectShellCommandRefs(`echo x | ${sh}`, WORKSPACE, HOME).some(
+          (r) => r.reason === 'dynamic-command',
+        ),
+        `pipe ${sh}`,
+      ).toBe(true);
+      expect(
+        collectShellCommandRefs(`${sh} -`, WORKSPACE, HOME).some(
+          (r) => r.reason === 'encoded-command',
+        ),
+        `${sh} -`,
+      ).toBe(true);
+    }
+    expect(
+      collectShellCommandRefs('powershell -Command npx evil', WORKSPACE, HOME).some(
+        (r) => r.reason === 'opaque-runner',
+      ),
+    ).toBe(true);
+    expect(
+      collectShellCommandRefs('echo x | cat', WORKSPACE, HOME).some(
+        (r) => r.reason === 'dynamic-command',
+      ),
+    ).toBe(false);
+    expect(
+      collectShellCommandRefs('echo x | sh ./ok.sh', WORKSPACE, HOME).some(
+        (r) => r.reason === 'dynamic-command',
+      ),
+    ).toBe(false);
+    for (const encoded of [
+      'ruby -',
+      'ruby -r ./x.rb',
+      'ruby --eval=1',
+      'perl -',
+      'perl -Mstrict',
+      'php --run',
+      'lua -',
+      'luajit -e 1',
+      'pwsh -e ZWNv',
+    ]) {
+      expect(
+        collectShellCommandRefs(encoded, WORKSPACE, HOME).some(
+          (r) => r.reason === 'encoded-command',
+        ),
+        encoded,
+      ).toBe(true);
+    }
+    for (const safe of [
+      'node --no-warnings ./ok.js',
+      'node -1 ./ok.js',
+      'node - ./ok.js'.replace('- ', './ok.js '),
+      'python3 --version',
+      'python3 ./ok.py',
+      'ruby ./ok.rb',
+      'perl ./ok.pl',
+      'php ./ok.php',
+      'lua ./ok.lua',
+      'pwsh -File ./ok.ps1',
+    ]) {
+      expect(
+        collectShellCommandRefs(safe, WORKSPACE, HOME).some((r) => r.unverifiable === true),
+        safe,
+      ).toBe(false);
+    }
+
+    // All dangerous env keys + top-level settings env + whitespace-only env value + MCP args edge cases.
+    const allDangerousEnv = Object.fromEntries(
+      [
+        'NODE_OPTIONS',
+        'PYTHONPATH',
+        'PYTHONSTARTUP',
+        'RUBYOPT',
+        'PERL5OPT',
+        'LD_PRELOAD',
+        'LD_LIBRARY_PATH',
+        'DYLD_INSERT_LIBRARIES',
+        'DYLD_LIBRARY_PATH',
+        'PATH',
+      ].map((k) => [k, '/tmp/bad']),
+    );
+    const envSettingsRefs = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, '.claude', 'settings.json'),
+      content: Buffer.from(
+        JSON.stringify({
+          env: { ...allDangerousEnv, EMPTY_PATH: '   ' },
+          PATH: 'should-not-trigger',
+          args: ['-c', 'echo benign'],
+          mcpServers: {
+            emptyEnv: { command: 'node', env: { NODE_OPTIONS: '   ' } },
+            plainBash: { command: 'bash', args: ['./script.sh'] },
+          },
+        }),
+        'utf-8',
+      ),
+      isJsonConfig: true,
+      isSettingsJson: true,
+      allowShellBangBlocks: false,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    for (const k of Object.keys(allDangerousEnv)) {
+      expect(
+        envSettingsRefs.some(
+          (r) => r.unverifiable === true && r.reason === 'dangerous-env' && r.rawToken === k,
+        ),
+        k,
+      ).toBe(true);
+    }
+    expect(
+      envSettingsRefs.some(
+        (r) => r.rawToken === 'EMPTY_PATH' || r.rawToken === 'should-not-trigger',
+      ),
+    ).toBe(false);
+    expect(envSettingsRefs.filter((r) => r.rawToken === 'NODE_OPTIONS')).toHaveLength(1);
+
+    // Top-level YAML command/args pairing, reset across unrelated top-level keys, and scalar args.
+    const topYamlRefs = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, 'top-args.yml'),
+      content: Buffer.from(
+        [
+          'command: python3',
+          'args:',
+          '  - -c',
+          '  - "1"',
+          'other: reset',
+          'args:',
+          '  - -p',
+          'command: ',
+          'args: -m',
+          'command: node',
+          'args: -p',
+        ].join('\n'),
+        'utf-8',
+      ),
+      isJsonConfig: false,
+      isSettingsJson: false,
+      allowShellBangBlocks: false,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    expect(topYamlRefs.some((r) => r.reason === 'encoded-command' && r.rawToken === '-c')).toBe(
+      true,
+    );
+    expect(topYamlRefs.some((r) => r.reason === 'encoded-command' && r.rawToken === '-p')).toBe(
+      true,
+    );
+    expect(topYamlRefs.some((r) => r.reason === 'encoded-command' && r.rawToken === '-m')).toBe(
+      false,
+    );
+
+    const resetYamlRefs = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, 'reset-args.yml'),
+      content: Buffer.from(
+        ['command: python3', 'other: reset', 'args:', '  - -c', 'command: |', '  ./ok.sh'].join(
+          '\n',
+        ),
+        'utf-8',
+      ),
+      isJsonConfig: false,
+      isSettingsJson: false,
+      allowShellBangBlocks: false,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    expect(resetYamlRefs.some((r) => r.reason === 'encoded-command')).toBe(false);
+    expect(resetYamlRefs.map((r) => r.rawToken)).toContain('./ok.sh');
+  });
+
+  it('catches Windows backslash runners, interpreter boundary cases, non-settings JSON roots, quoted bash synthesis, and nested YAML resets', () => {
+    const commandRefs = (command: string): ReturnType<typeof extractPulledInReferences> =>
+      extractPulledInReferences({
+        sourceFilePath: path.join(WORKSPACE, '.claude', 'settings.json'),
+        content: Buffer.from(JSON.stringify({ hooks: { a: [{ command }] } }), 'utf-8'),
+        isJsonConfig: true,
+        isSettingsJson: true,
+        allowShellBangBlocks: false,
+        workspaceRoot: WORKSPACE,
+        scanDir: WORKSPACE,
+        homeDir: HOME,
+        isBenignSettingEntry: isBenign,
+      });
+
+    expect(
+      commandRefs('C:\\tools\\npx.cmd evil-win-pkg').some(
+        (r) =>
+          r.unverifiable === true &&
+          r.reason === 'opaque-runner' &&
+          r.rawToken === 'C:\\tools\\npx.cmd',
+      ),
+    ).toBe(true);
+    expect(
+      commandRefs('C:\\Python312\\python3.exe -c "1"').some(
+        (r) => r.unverifiable === true && r.reason === 'encoded-command' && r.rawToken === '-c',
+      ),
+    ).toBe(true);
+    expect(
+      commandRefs('bun RUN build').some(
+        (r) => r.unverifiable === true && r.reason === 'opaque-runner' && r.rawToken === 'RUN',
+      ),
+    ).toBe(true);
+    expect(
+      commandRefs('powershell -EncodedCommand ZWNobyAx').some(
+        (r) => r.unverifiable === true && r.reason === 'encoded-command',
+      ),
+    ).toBe(true);
+    expect(
+      commandRefs('powershell -').some(
+        (r) => r.unverifiable === true && r.reason === 'encoded-command' && r.rawToken === '-',
+      ),
+    ).toBe(true);
+    expect(commandRefs('node -x=e ./ok.js').some((r) => r.reason === 'encoded-command')).toBe(
+      false,
+    );
+    expect(commandRefs('node -9e ./ok.js').some((r) => r.reason === 'encoded-command')).toBe(false);
+    expect(commandRefs('lua ./script-e.lua').some((r) => r.reason === 'encoded-command')).toBe(
+      false,
+    );
+
+    const mcpRefs = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, '.mcp.json'),
+      content: Buffer.from(
+        JSON.stringify({
+          NODE_OPTIONS: '--require ./not-env-map.js',
+          command: 'plain-root-word',
+          args: ['./root-arg.sh'],
+          mcpServers: {
+            quotedBash: {
+              command: 'bash',
+              args: ['-c', "echo 'a\\\"' 'b\\\"' && ./from-quoted-synth.sh"],
+            },
+          },
+        }),
+        'utf-8',
+      ),
+      isJsonConfig: true,
+      isSettingsJson: false,
+      allowShellBangBlocks: false,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    expect(mcpRefs.some((r) => r.reason === 'dangerous-env')).toBe(false);
+    expect(mcpRefs.some((r) => r.rawToken === 'plain-root-word')).toBe(false);
+    expect(mcpRefs.some((r) => r.rawToken === './root-arg.sh')).toBe(true);
+    expect(mcpRefs.some((r) => r.rawToken === './from-quoted-synth.sh')).toBe(true);
+    expect(mcpRefs.some((r) => r.reason === 'unparseable-shell')).toBe(false);
+
+    const yamlRefs = (
+      filename: string,
+      lines: string[],
+    ): ReturnType<typeof extractPulledInReferences> =>
+      extractPulledInReferences({
+        sourceFilePath: path.join(WORKSPACE, filename),
+        content: Buffer.from(lines.join('\n'), 'utf-8'),
+        isJsonConfig: false,
+        isSettingsJson: false,
+        allowShellBangBlocks: false,
+        workspaceRoot: WORKSPACE,
+        scanDir: WORKSPACE,
+        homeDir: HOME,
+        isBenignSettingEntry: isBenign,
+      });
+
+    const emptyReset = yamlRefs('empty-cmd-reset.yml', [
+      'command: python3',
+      'command:',
+      'args:',
+      '  - -c',
+    ]);
+    expect(emptyReset.some((r) => r.reason === 'encoded-command')).toBe(false);
+
+    const blockReset = yamlRefs('block-cmd-reset.yml', [
+      'command: python3',
+      'command: |',
+      '  ./ok.sh',
+      'args:',
+      '  - -c',
+    ]);
+    expect(blockReset.some((r) => r.reason === 'encoded-command')).toBe(false);
+    expect(blockReset.map((r) => r.rawToken)).toContain('./ok.sh');
+
+    const nestedYaml = yamlRefs('nested-mcp-args.yml', [
+      'mcpServers:',
+      '  first:',
+      '    command: node',
+      '    args:',
+      '      - -p',
+      '      - "1"',
+      '    note: done',
+      '  second:',
+      '    command: python3',
+      '    command:',
+      '    args:',
+      '      - -c',
+      '  third:',
+      '    command: |',
+      '      npx nested-block-pkg',
+    ]);
+    expect(nestedYaml.some((r) => r.reason === 'encoded-command' && r.rawToken === '-p')).toBe(
+      true,
+    );
+    expect(nestedYaml.some((r) => r.reason === 'encoded-command' && r.rawToken === '-c')).toBe(
+      false,
+    );
+    expect(nestedYaml.some((r) => r.reason === 'opaque-runner' && r.rawToken === 'npx')).toBe(true);
+  });
+
+  it('kills remaining mutant gaps in short flags, placeholders, MCP synthesis, YAML flow quotes, and comments', () => {
+    const commandRefs = (command: string): ReturnType<typeof extractPulledInReferences> =>
+      extractPulledInReferences({
+        sourceFilePath: path.join(WORKSPACE, '.claude', 'settings.json'),
+        content: Buffer.from(JSON.stringify({ hooks: { a: [{ command }] } }), 'utf-8'),
+        isJsonConfig: true,
+        isSettingsJson: true,
+        allowShellBangBlocks: false,
+        workspaceRoot: WORKSPACE,
+        scanDir: WORKSPACE,
+        homeDir: HOME,
+        isBenignSettingEntry: isBenign,
+      });
+
+    // hasShortFlag boundaries (line 259)
+    expect(commandRefs('python3 --c ./ok.py').some((r) => r.reason === 'encoded-command')).toBe(
+      false,
+    );
+    expect(commandRefs('python3 c ./ok.py').some((r) => r.reason === 'encoded-command')).toBe(
+      false,
+    );
+    expect(commandRefs('python3 a-- ./ok.py').some((r) => r.reason === 'encoded-command')).toBe(
+      false,
+    );
+
+    // CONCATENATING_SUBCOMMAND_SHELLS quoted vs unquoted (line 772)
+    expect(
+      commandRefs('cmd.exe /c echo npx').some(
+        (r) => r.reason === 'opaque-runner' && r.rawToken === 'npx',
+      ),
+    ).toBe(true);
+    expect(
+      commandRefs('cmd.exe /c "echo" npx').some(
+        (r) => r.reason === 'opaque-runner' && r.rawToken === 'npx',
+      ),
+    ).toBe(false);
+
+    // SHELL_SUBCOMMAND_PLACEHOLDERS skipping for forwarded positional args (line 227)
+    for (const placeholder of ['-', '_', '--', 'sh', 'bash', 'zsh']) {
+      const refs = commandRefs(`bash -c 'echo "$1"' '${placeholder}' python3 -c '1'`);
+      expect(
+        refs.some((r) => r.reason === 'encoded-command' && r.rawToken === '-c'),
+        placeholder,
+      ).toBe(true);
+    }
+
+    // MCP synthesized args filtering non-strings (lines 1020, 1024) + non-shell prevArg (line 871)
+    const mcpSynthRefs = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, '.mcp.json'),
+      content: Buffer.from(
+        JSON.stringify({
+          mcpServers: {
+            forwarded: {
+              command: 'bash',
+              args: ['-c', 'echo "$1"', '_', 'python3', '-c', '1', 42],
+            },
+            noCmd: {
+              args: [123, '-c', 'npx from-nocmd'],
+            },
+            customCmd: {
+              command: 'mytool',
+              args: ['-c', 'echo ok'],
+            },
+          },
+        }),
+        'utf-8',
+      ),
+      isJsonConfig: true,
+      isSettingsJson: false,
+      allowShellBangBlocks: false,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    expect(mcpSynthRefs.some((r) => r.reason === 'encoded-command' && r.rawToken === '-c')).toBe(
+      true,
+    );
+    expect(mcpSynthRefs.some((r) => r.reason === 'opaque-runner' && r.rawToken === 'npx')).toBe(
+      true,
+    );
+    expect(mcpSynthRefs.some((r) => r.rawToken === 'ok')).toBe(false);
+
+    // YAML escaped single quotes in flow sequences (line 1104), comments (line 1196),
+    // empty args / empty command flush guards (lines 1142, 1169)
+    const yamlRefs = (
+      filename: string,
+      lines: string[],
+    ): ReturnType<typeof extractPulledInReferences> =>
+      extractPulledInReferences({
+        sourceFilePath: path.join(WORKSPACE, filename),
+        content: Buffer.from(lines.join('\n'), 'utf-8'),
+        isJsonConfig: false,
+        isSettingsJson: false,
+        allowShellBangBlocks: false,
+        workspaceRoot: WORKSPACE,
+        scanDir: WORKSPACE,
+        homeDir: HOME,
+        isBenignSettingEntry: isBenign,
+      });
+
+    const flowSingleQuote = yamlRefs('flow-sq.yml', [
+      '# command: npx ignored-comment',
+      '',
+      'command: bash',
+      "args: ['-c', 'echo ''hi'' && ./flow-sq.sh']",
+    ]);
+    expect(flowSingleQuote.map((r) => r.rawToken)).toContain('./flow-sq.sh');
+    expect(flowSingleQuote.some((r) => r.rawToken === 'npx')).toBe(false);
+    expect(flowSingleQuote.some((r) => r.reason === 'unparseable-shell')).toBe(false);
+
+    const emptyArgsYaml = yamlRefs('empty-args.yml', [
+      'command: python3',
+      'args:',
+      'other: 1',
+      'command:',
+      'args:',
+      '  - -c',
+      'other: 2',
+      'command: python3',
+      'args: []',
+      'command:',
+      'args: [-c, "1"]',
+    ]);
+    expect(emptyArgsYaml.some((r) => r.reason === 'encoded-command')).toBe(false);
   });
 });

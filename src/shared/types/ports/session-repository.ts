@@ -7,5 +7,5 @@ export interface SessionRepository {
   findByWorkspace(workspacePath: string): Session[];
   findIncomplete(workspacePath: string): Session[];
   updateStatus(id: string, status: SessionStatus): void;
-  updateSdkSessionId(id: string, sdkSessionId: string): void;
+  updateSdkSessionId(id: string, sdkSessionId: string | null): void;
 }

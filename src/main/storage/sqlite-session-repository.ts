@@ -51,7 +51,7 @@ export class SqliteSessionRepository implements SessionRepository {
     stmt.run(status, new Date().toISOString(), id);
   }
 
-  updateSdkSessionId(id: string, sdkSessionId: string): void {
+  updateSdkSessionId(id: string, sdkSessionId: string | null): void {
     const stmt = this.db.prepare(
       'UPDATE sessions SET sdk_session_id = ?, updated_at = ? WHERE id = ?',
     );

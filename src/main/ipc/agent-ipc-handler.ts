@@ -114,22 +114,32 @@ export class AgentIPCHandler implements IPCRegistrar {
       this.cancelActiveOperations();
     });
 
-    ipcMain.on(IPC_CHANNELS.AGENT_CONFIRM, (_event: unknown, approved: unknown) => {
-      if (typeof approved !== 'boolean') {
-        console.warn('[AgentIPC] Ignoring agent:confirm with non-boolean payload');
-        return;
-      }
-      this.router.respondToConfirmation(approved);
-    });
+    ipcMain.on(
+      IPC_CHANNELS.AGENT_CONFIRM,
+      (_event: unknown, approved: unknown, requestId: unknown) => {
+        if (
+          typeof approved !== 'boolean' ||
+          typeof requestId !== 'string' ||
+          requestId.trim() === ''
+        ) {
+          console.warn('[AgentIPC] Ignoring agent:confirm with invalid payload');
+          return;
+        }
+        this.router.respondToConfirmation(approved, requestId.trim());
+      },
+    );
 
-    ipcMain.on(IPC_CHANNELS.AGENT_ANSWER_QUESTIONS, (_event: unknown, answers: unknown) => {
-      const parsedAnswers = parseQuestionAnswers(answers);
-      if (parsedAnswers === null) {
-        console.warn('[AgentIPC] Ignoring agent:answer-questions with invalid payload');
-        return;
-      }
-      this.router.respondToQuestions(parsedAnswers);
-    });
+    ipcMain.on(
+      IPC_CHANNELS.AGENT_ANSWER_QUESTIONS,
+      (_event: unknown, answers: unknown, requestId: unknown) => {
+        const parsedAnswers = parseQuestionAnswers(answers);
+        if (parsedAnswers === null || typeof requestId !== 'string' || requestId.trim() === '') {
+          console.warn('[AgentIPC] Ignoring agent:answer-questions with invalid payload');
+          return;
+        }
+        this.router.respondToQuestions(parsedAnswers, requestId.trim());
+      },
+    );
 
     const auditRepo = this.auditRepo;
     if (auditRepo !== undefined) {

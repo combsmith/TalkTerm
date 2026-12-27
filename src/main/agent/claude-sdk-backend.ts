@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import {
@@ -109,6 +110,7 @@ type SdkCanUseTool = (
 ) => Promise<SdkPermissionResult>;
 
 interface PendingPermission {
+  requestId: string;
   sessionId: string;
   toolName: string;
   input: Record<string, unknown>;
@@ -125,6 +127,32 @@ interface PendingQuestion {
 
 const AUDIT_BLOCKED_MESSAGE = 'Audit logging failed; action blocked for safety.';
 const CREDENTIAL_EXPIRY_WARNING_MS = 72 * 60 * 60 * 1000;
+
+function tryRealpath(targetPath: string): string {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+function isSameOrWithin(parentDir: string, candidateDir: string): boolean {
+  const rel = path.relative(tryRealpath(parentDir), tryRealpath(candidateDir));
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function computeTrustBmadFingerprint(
+  isWorkspaceTrusted: boolean,
+  settingSources: readonly SettingSource[],
+  bmadContext: string | null,
+): string {
+  return crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({ isWorkspaceTrusted, settingSources: [...settingSources], bmadContext }),
+    )
+    .digest('hex');
+}
 
 function extractTargetFromKeys(input: unknown, keys: readonly string[]): string | undefined {
   if (typeof input !== 'object' || input === null || Array.isArray(input)) {
@@ -356,6 +384,8 @@ export class ClaudeSdkBackend implements AgentBackend {
   private lastTurnError = '';
   private readonly sessionHistory = new Map<string, ConversationTurn[]>();
   private readonly sdkSessionIds = new Map<string, string>();
+  private readonly sdkSessionFingerprints = new Map<string, string>();
+  private readonly sessionWorkspaces = new Map<string, string>();
   /** Tool-permission requests awaiting a user decision; the head is the one shown in the UI. */
   private readonly permissionQueue: PendingPermission[] = [];
   /** Native AskUserQuestion requests awaiting user answers; the head is the one shown in the UI. */
@@ -383,6 +413,10 @@ export class ClaudeSdkBackend implements AgentBackend {
     private readonly getPersonaId: () => string = () => 'mary',
     /** Optional custom process spawner (primarily used for real-SDK integration testing). */
     private readonly spawnClaudeCodeProcess?: ClaudeCodeProcessSpawner,
+    /** Persist or clear the trust/BMAD fingerprint bound to an SDK session ID. */
+    private readonly onSdkSessionContext?: (sessionId: string, fingerprint: string | null) => void,
+    /** Load the persisted trust/BMAD fingerprint bound to an SDK session ID. */
+    private readonly getSdkSessionContext?: (sessionId: string) => string | null,
   ) {}
 
   async *startSession(config: AgentSessionConfig): AsyncIterable<AgentEvent> {
@@ -499,10 +533,31 @@ export class ClaudeSdkBackend implements AgentBackend {
     });
   }
 
-  /** Resolve the permission request currently shown to the user, then present the next one. */
-  respondToConfirmation(approved: boolean): void {
-    const current = this.permissionQueue.shift();
-    if (current === undefined) return;
+  /** Clear cached and persisted SDK session state for all sessions bound to a workspace. */
+  invalidateWorkspaceTrust(workspacePath: string): void {
+    const target = tryRealpath(workspacePath);
+    for (const [sessionId, boundWorkspace] of this.sessionWorkspaces.entries()) {
+      if (boundWorkspace === target || isSameOrWithin(target, boundWorkspace)) {
+        this.sdkSessionIds.delete(sessionId);
+        this.sdkSessionFingerprints.delete(sessionId);
+        this.sessionHistory.delete(sessionId);
+        this.onSdkSessionContext?.(sessionId, null);
+      }
+    }
+  }
+
+  /** Resolve the permission request matching `requestId`, then present the next one. */
+  respondToConfirmation(approved: boolean, requestId: string): void {
+    const current = this.permissionQueue[0];
+    if (
+      current === undefined ||
+      typeof requestId !== 'string' ||
+      requestId === '' ||
+      current.requestId !== requestId
+    ) {
+      return;
+    }
+    this.permissionQueue.shift();
     if (approved) {
       try {
         this.recordToolAudit(
@@ -544,10 +599,18 @@ export class ClaudeSdkBackend implements AgentBackend {
     this.presentNextPermission();
   }
 
-  /** Resolve the pending AskUserQuestion request with user-supplied answers. */
-  respondToQuestions(answers: Record<string, string>): void {
-    const pending = this.questionQueue.shift();
-    if (pending === undefined) return;
+  /** Resolve the pending AskUserQuestion request matching `requestId` with user-supplied answers. */
+  respondToQuestions(answers: Record<string, string>, requestId: string): void {
+    const pending = this.questionQueue[0];
+    if (
+      pending === undefined ||
+      typeof requestId !== 'string' ||
+      requestId === '' ||
+      pending.requestId !== requestId
+    ) {
+      return;
+    }
+    this.questionQueue.shift();
     try {
       this.recordToolAudit(
         pending.sessionId,
@@ -621,6 +684,7 @@ export class ClaudeSdkBackend implements AgentBackend {
     if (next === undefined) return;
     this.injectedEvents.push({
       type: 'confirm-request',
+      requestId: next.requestId,
       action: next.toolName,
       description: describeToolRequest(next.toolName, next.input),
     });
@@ -747,7 +811,13 @@ export class ClaudeSdkBackend implements AgentBackend {
         resolve({ behavior: 'deny', message: 'Request was cancelled.', interrupt: true });
         return;
       }
-      const request: PendingPermission = { sessionId, toolName, input, resolve };
+      const request: PendingPermission = {
+        requestId: crypto.randomUUID(),
+        sessionId,
+        toolName,
+        input,
+        resolve,
+      };
       this.permissionQueue.push(request);
       signal.addEventListener(
         'abort',
@@ -770,8 +840,14 @@ export class ClaudeSdkBackend implements AgentBackend {
 
   // eslint-disable-next-line @typescript-eslint/require-await -- will be async when resume uses SDK
   async *resumeSession(sessionId: string): AsyncIterable<AgentEvent> {
-    const persistedSdkId =
-      this.sdkSessionIds.get(sessionId) ?? this.getSdkSessionId?.(sessionId) ?? null;
+    const persistedContext =
+      this.sdkSessionFingerprints.get(sessionId) ??
+      (this.getSdkSessionContext !== undefined ? this.getSdkSessionContext(sessionId) : undefined);
+    const hasInvalidatedContext =
+      this.getSdkSessionContext !== undefined && persistedContext === null;
+    const persistedSdkId = hasInvalidatedContext
+      ? null
+      : (this.sdkSessionIds.get(sessionId) ?? this.getSdkSessionId?.(sessionId) ?? null);
     if (persistedSdkId !== null) {
       this.sdkSessionIds.set(sessionId, persistedSdkId);
       if (!this.sessionHistory.has(sessionId)) {
@@ -873,23 +949,24 @@ export class ClaudeSdkBackend implements AgentBackend {
     if (isWorkspaceTrusted) {
       addCandidate(workspacePath);
     }
+    const hasUntrustedWorkspace =
+      !isWorkspaceTrusted && workspacePath !== undefined && workspacePath !== '';
     // Bundled assets are independent of the launch directory (packaged apps start with cwd '/')
     const bundledRoots = this.getBundledAssetRoots();
     for (const root of bundledRoots) {
+      if (root === '') {
+        continue;
+      }
+      if (hasUntrustedWorkspace && isSameOrWithin(workspacePath, root)) {
+        continue;
+      }
       addCandidate(root);
     }
     // Last resort: launch directory (only when no bundled roots are configured and it is not inside an untrusted workspace)
     if (bundledRoots.every((root) => root === '')) {
       const appRoot = process.cwd();
-      const relToWorkspace =
-        workspacePath !== undefined
-          ? path.relative(path.resolve(workspacePath), path.resolve(appRoot))
-          : '..';
-      const escapesWorkspace =
-        relToWorkspace === '..' ||
-        relToWorkspace.startsWith(`..${path.sep}`) ||
-        path.isAbsolute(relToWorkspace);
-      const aliasesUntrustedWorkspace = workspacePath !== undefined && !escapesWorkspace;
+      const aliasesUntrustedWorkspace =
+        hasUntrustedWorkspace && isSameOrWithin(workspacePath, appRoot);
       if (!aliasesUntrustedWorkspace) {
         addCandidate(appRoot);
       }
@@ -1118,6 +1195,8 @@ export class ClaudeSdkBackend implements AgentBackend {
     const controller = this.abortController ?? new AbortController();
     this.abortController = controller;
 
+    const settingSources = [...this.getSettingSources(config.workspacePath)];
+    const isWorkspaceTrusted = config.workspacePath !== '' && settingSources.includes('project');
     const bmadContext = await this.loadBmadContext(config.workspacePath);
     if (controller.signal.aborted) {
       yield { type: 'complete', summary: 'Cancelled by user' };
@@ -1125,6 +1204,18 @@ export class ClaudeSdkBackend implements AgentBackend {
     }
     const initSessionId =
       config.sessionId !== undefined && config.sessionId !== '' ? config.sessionId : 'session-init';
+    if (config.workspacePath !== '') {
+      this.sessionWorkspaces.set(initSessionId, tryRealpath(config.workspacePath));
+    }
+    const contextFingerprint = computeTrustBmadFingerprint(
+      isWorkspaceTrusted,
+      settingSources,
+      bmadContext,
+    );
+    this.sdkSessionFingerprints.set(initSessionId, contextFingerprint);
+    if (initSessionId !== 'session-init') {
+      this.onSdkSessionContext?.(initSessionId, contextFingerprint);
+    }
     const prompt = 'Hello — I just opened a new session. Please introduce yourself briefly.';
     const options = this.buildSdkOptions(
       apiKey,
@@ -1133,6 +1224,7 @@ export class ClaudeSdkBackend implements AgentBackend {
         maxTurns: 1,
         maxBudgetUsd: config.maxBudgetUsd,
         allowedTools: [],
+        settingSources,
       },
       bmadContext,
       initSessionId,
@@ -1167,15 +1259,41 @@ export class ClaudeSdkBackend implements AgentBackend {
     const maxRetries = 3;
     const initialController = this.abortController ?? new AbortController();
     this.abortController = initialController;
+    const settingSources = [...this.getSettingSources(workspacePath)];
+    const isWorkspaceTrusted =
+      workspacePath !== undefined && workspacePath !== '' && settingSources.includes('project');
     const bmadContext = await this.loadBmadContext(workspacePath);
     if (initialController.signal.aborted) {
       yield { type: 'complete', summary: 'Cancelled by user' };
       return;
     }
-    const persistedSdkId =
+    if (workspacePath !== undefined && workspacePath !== '') {
+      this.sessionWorkspaces.set(sessionId, tryRealpath(workspacePath));
+    }
+    const contextFingerprint = computeTrustBmadFingerprint(
+      isWorkspaceTrusted,
+      settingSources,
+      bmadContext,
+    );
+    const prevFingerprint =
+      this.sdkSessionFingerprints.get(sessionId) ??
+      (this.getSdkSessionContext !== undefined ? this.getSdkSessionContext(sessionId) : undefined);
+    let persistedSdkId =
       this.sdkSessionIds.get(sessionId) ?? this.getSdkSessionId?.(sessionId) ?? null;
+    const contextChanged = prevFingerprint !== undefined && prevFingerprint !== contextFingerprint;
+    if (persistedSdkId !== null && contextChanged) {
+      persistedSdkId = null;
+      this.sdkSessionIds.delete(sessionId);
+      this.sdkSessionFingerprints.delete(sessionId);
+      this.sessionHistory.delete(sessionId);
+      this.onSdkSessionContext?.(sessionId, null);
+    }
     if (persistedSdkId !== null) {
       this.sdkSessionIds.set(sessionId, persistedSdkId);
+    }
+    this.sdkSessionFingerprints.set(sessionId, contextFingerprint);
+    if (sessionId !== 'session-init') {
+      this.onSdkSessionContext?.(sessionId, contextFingerprint);
     }
     let resumeFailed = false;
     this.activeSessionId = sessionId;
@@ -1195,7 +1313,8 @@ export class ClaudeSdkBackend implements AgentBackend {
             maxTurns: 25,
             maxBudgetUsd: 1.0,
             continue: useContinue,
-            ...(useContinue ? { resume: persistedSdkId } : {}),
+            ...(persistedSdkId !== null && !resumeFailed ? { resume: persistedSdkId } : {}),
+            settingSources,
           },
           bmadContext,
           sessionId,

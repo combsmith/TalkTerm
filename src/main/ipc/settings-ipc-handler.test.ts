@@ -298,6 +298,7 @@ describe('SettingsIPCHandler', () => {
       recordDecision: vi.fn().mockReturnValue({ ...assessment, requiresPrompt: false }),
     };
 
+    const onTrustChanged = vi.fn();
     const handler = new SettingsIPCHandler(
       createMockKeyManager(),
       new InMemoryConfigStore(),
@@ -305,6 +306,7 @@ describe('SettingsIPCHandler', () => {
       undefined,
       undefined,
       trustScanner,
+      onTrustChanged,
     );
     handler.register(ipcMain);
 
@@ -316,6 +318,10 @@ describe('SettingsIPCHandler', () => {
     expect(() => assess?.({}, '')).toThrow('Workspace path must be a non-empty string');
 
     expect(setTrust?.({}, '/tmp/ws', 'trust', undefined, 'snap-123')).toEqual({
+      ...assessment,
+      requiresPrompt: false,
+    });
+    expect(onTrustChanged).toHaveBeenCalledWith('/tmp/ws', {
       ...assessment,
       requiresPrompt: false,
     });

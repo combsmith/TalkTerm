@@ -1633,6 +1633,148 @@ describe('ClaudeSdkBackend', () => {
       expect(context).toContain('# Bundled John PM');
       expect(context).not.toContain('Workspace Mary Only');
     });
+
+    it('skips bundledRoots that alias an untrusted workspacePath', async () => {
+      vi.mocked(readContextFile).mockImplementation((filePath: unknown) => {
+        const p = String(filePath).replaceAll('\\', '/');
+        if (p.includes('analyst.md')) {
+          return Promise.resolve('# Untrusted Workspace Agent');
+        }
+        return Promise.reject(new Error('ENOENT'));
+      });
+      const backend = new ClaudeSdkBackend(
+        createMockAuditRepo(),
+        () => 'sk-ant-test-key',
+        () => 'api-key',
+        () => 'User',
+        () => null,
+        undefined,
+        undefined,
+        () => ['/untrusted/ws/sub'],
+        () => [],
+      );
+      await expect(backend.loadBmadContext('/untrusted/ws')).resolves.toBeNull();
+    });
+
+    it('invalidates persisted SDK resume state when workspace trust is revoked or BMAD context changes', async () => {
+      let trusted = true;
+      let workspaceAgentText = '# Trusted Workspace Agent v1';
+      vi.mocked(readContextFile).mockImplementation((filePath: unknown) => {
+        const p = String(filePath).replaceAll('\\', '/');
+        if (p.startsWith('/ws/trust') && p.endsWith('analyst.md')) {
+          return Promise.resolve(workspaceAgentText);
+        }
+        return Promise.reject(new Error('ENOENT'));
+      });
+      const persistedIds = new Map<string, string>();
+      const persistedContexts = new Map<string, string>();
+      const onSdkSessionContext = vi.fn((sid: string, fp: string | null) => {
+        if (fp === null) {
+          persistedContexts.delete(sid);
+          persistedIds.delete(sid);
+        } else {
+          persistedContexts.set(sid, fp);
+        }
+      });
+      const sdkMock = mockSdkModule([
+        {
+          type: 'assistant',
+          message: { content: [{ type: 'text', text: 'Turn 1' }] },
+          session_id: 'sdk-trusted-1',
+        },
+        {
+          type: 'result',
+          subtype: 'success',
+          result: 'Done 1',
+          total_cost_usd: 0,
+          num_turns: 1,
+          session_id: 'sdk-trusted-1',
+        },
+      ]);
+      installSdkMock(sdkMock);
+
+      const backend = new ClaudeSdkBackend(
+        createMockAuditRepo(),
+        () => 'sk-ant-test-key',
+        () => 'api-key',
+        () => 'User',
+        () => null,
+        (sid, sdkId) => {
+          persistedIds.set(sid, sdkId);
+        },
+        (sid) => persistedIds.get(sid) ?? null,
+        () => ['/nonexistent-bundled'],
+        () => (trusted ? ['project'] : []),
+        () => 'mary',
+        undefined,
+        onSdkSessionContext,
+        (sid) => persistedContexts.get(sid) ?? null,
+      );
+
+      await collectEvents(backend.sendMessage('sess-t', 'hi', '/ws/trust'));
+      const firstOpts = (
+        sdkMock.query.mock.calls[0] as [
+          { options: { systemPrompt: { append: string }; settingSources: string[] } },
+        ]
+      )[0].options;
+      expect(firstOpts.settingSources).toEqual(['project']);
+      expect(firstOpts.systemPrompt.append).toContain('# Trusted Workspace Agent v1');
+
+      // Revoke trust — next turn must drop continue/resume and workspace BMAD text.
+      trusted = false;
+      workspaceAgentText = '# Revoked Agent';
+      await collectEvents(backend.sendMessage('sess-t', 'after revoke', '/ws/trust'));
+      const secondOpts = (
+        sdkMock.query.mock.calls[1] as [
+          {
+            options: {
+              continue?: boolean;
+              resume?: string;
+              settingSources: string[];
+              systemPrompt: { append: string };
+            };
+          },
+        ]
+      )[0].options;
+      expect(secondOpts.continue).toBe(false);
+      expect(secondOpts.resume).toBeUndefined();
+      expect(secondOpts.settingSources).toEqual([]);
+      expect(secondOpts.systemPrompt.append).not.toContain('Trusted Workspace Agent v1');
+      expect(onSdkSessionContext).toHaveBeenCalledWith('sess-t', null);
+
+      // Direct invalidation API clears active session mappings and persisted context.
+      backend.invalidateWorkspaceTrust('/ws/trust');
+      expect(persistedIds.has('sess-t')).toBe(false);
+      expect(persistedContexts.has('sess-t')).toBe(false);
+
+      // Cross-restart with missing persisted context refuses stale resume.
+      persistedIds.set('sess-stale', 'sdk-old');
+      const freshBackend = new ClaudeSdkBackend(
+        createMockAuditRepo(),
+        () => 'sk-ant-test-key',
+        () => 'api-key',
+        () => 'User',
+        () => null,
+        (sid, sdkId) => {
+          persistedIds.set(sid, sdkId);
+        },
+        (sid) => persistedIds.get(sid) ?? null,
+        () => ['/nonexistent-bundled'],
+        () => [],
+        () => 'mary',
+        undefined,
+        onSdkSessionContext,
+        (sid) => persistedContexts.get(sid) ?? null,
+      );
+      const resumeEvents = await collectEvents(freshBackend.resumeSession('sess-stale'));
+      expect(resumeEvents[0]).toEqual({ type: 'text', content: 'Resuming session...' });
+      await collectEvents(freshBackend.sendMessage('sess-stale', 'hello', '/ws/trust'));
+      const thirdOpts = (
+        sdkMock.query.mock.calls[2] as [{ options: { continue?: boolean; resume?: string } }]
+      )[0].options;
+      expect(thirdOpts.continue).toBe(false);
+      expect(thirdOpts.resume).toBeUndefined();
+    });
   });
 
   describe('debug logging', () => {
@@ -1862,12 +2004,13 @@ describe('ClaudeSdkBackend', () => {
         for await (const event of backend.sendMessage('sess-perm', 'install deps')) {
           events.push(event);
           if (event.type === 'confirm-request') {
-            backend.respondToConfirmation(true);
+            backend.respondToConfirmation(true, event.requestId);
           }
         }
 
         expect(events).toContainEqual({
           type: 'confirm-request',
+          requestId: expect.any(String) as string,
           action: 'Bash',
           description: 'Bash: npm install',
         });
@@ -1883,7 +2026,7 @@ describe('ClaudeSdkBackend', () => {
 
         for await (const event of backend.sendMessage('sess-perm', 'install deps')) {
           if (event.type === 'confirm-request') {
-            backend.respondToConfirmation(false);
+            backend.respondToConfirmation(false, event.requestId);
           }
         }
 
@@ -1982,7 +2125,7 @@ describe('ClaudeSdkBackend', () => {
           if (event.type === 'confirm-request') {
             prompts.push(event.description);
             // Approve the first, decline the second
-            backend.respondToConfirmation(prompts.length === 1);
+            backend.respondToConfirmation(prompts.length === 1, event.requestId);
           }
         }
 
@@ -2045,7 +2188,9 @@ describe('ClaudeSdkBackend', () => {
         for await (const event of backend.sendMessage('sess-w', 'go')) {
           if (event.type === 'confirm-request') {
             prompts.push(event.description);
-            if (event.description === 'Bash: b') backend.respondToConfirmation(true);
+            if (event.description === 'Bash: b') {
+              backend.respondToConfirmation(true, event.requestId);
+            }
           }
         }
 
@@ -2093,8 +2238,75 @@ describe('ClaudeSdkBackend', () => {
       it('respondToConfirmation is a no-op when nothing is pending', () => {
         const backend = new ClaudeSdkBackend(createMockAuditRepo(), () => 'sk-ant-test-key');
         expect(() => {
-          backend.respondToConfirmation(true);
+          backend.respondToConfirmation(true, 'missing-req');
         }).not.toThrow();
+      });
+
+      it('ignores stale or mismatched requestId on confirm-request and questions-requested', async () => {
+        const first = new AbortController();
+        const decisions: Array<{ tool: string; result: PermissionResult }> = [];
+        const querySpy = vi
+          .fn()
+          .mockImplementation((params: { options: { canUseTool: CanUseToolFn } }) => {
+            async function* gen(): AsyncGenerator<Record<string, unknown>, void> {
+              const a = params.options
+                .canUseTool('Bash', { command: 'first' }, { signal: first.signal })
+                .then((result) => decisions.push({ tool: 'first', result }));
+              const b = params.options
+                .canUseTool('Bash', { command: 'second' }, { signal: new AbortController().signal })
+                .then((result) => decisions.push({ tool: 'second', result }));
+              first.abort();
+              await Promise.all([a, b]);
+              await params.options.canUseTool(
+                'AskUserQuestion',
+                {
+                  questions: [{ question: 'Pick?', header: 'Choice', options: [{ label: 'Yes' }] }],
+                },
+                { signal: new AbortController().signal },
+              );
+              yield { type: 'result', subtype: 'success', result: 'ok', session_id: 's-reqid' };
+            }
+            const g = gen() as AsyncGenerator<Record<string, unknown>, void> & {
+              interrupt: () => Promise<void>;
+            };
+            g.interrupt = vi.fn().mockResolvedValue(undefined);
+            return g;
+          });
+        installSdkMock({ query: querySpy });
+        const backend = new ClaudeSdkBackend(createMockAuditRepo(), () => 'sk-ant-test-key');
+
+        let firstRequestId = '';
+        for await (const event of backend.sendMessage('s-reqid', 'go')) {
+          if (event.type === 'confirm-request') {
+            if (event.description === 'Bash: first') {
+              firstRequestId = event.requestId;
+            } else {
+              // Stale click for the aborted first prompt must not approve the second prompt.
+              backend.respondToConfirmation(true, firstRequestId);
+              backend.respondToConfirmation(true, '');
+              backend.respondToConfirmation(false, event.requestId);
+            }
+          }
+          if (event.type === 'questions-requested') {
+            backend.respondToQuestions({ 'Pick?': 'Yes' }, 'wrong-id');
+            backend.respondToQuestions({ 'Pick?': 'Yes' }, '');
+            backend.respondToQuestions({ 'Pick?': 'Yes' }, event.requestId);
+          }
+        }
+        expect(decisions).toEqual([
+          {
+            tool: 'first',
+            result: { behavior: 'deny', message: 'Request was cancelled.', interrupt: true },
+          },
+          {
+            tool: 'second',
+            result: {
+              behavior: 'deny',
+              message: 'The user declined this action.',
+              interrupt: true,
+            },
+          },
+        ]);
       });
 
       it('describes file-based and unnamed tool requests', async () => {
@@ -2134,7 +2346,7 @@ describe('ClaudeSdkBackend', () => {
         for await (const event of backend.sendMessage('sess-d', 'go')) {
           if (event.type === 'confirm-request') {
             descriptions.push(event.description);
-            backend.respondToConfirmation(true);
+            backend.respondToConfirmation(true, event.requestId);
           }
         }
 
@@ -2233,7 +2445,7 @@ describe('ClaudeSdkBackend', () => {
       )) {
         if (event.type === 'confirm-request') {
           prompts.push(event.description);
-          backend.respondToConfirmation(false);
+          backend.respondToConfirmation(false, event.requestId);
         }
       }
       return { prompts, decision, options };
@@ -2814,7 +3026,7 @@ describe('ClaudeSdkBackend', () => {
         for await (const event of backend.sendMessage('s-fc', 'go', ws)) {
           events.push(event);
           if (event.type === 'confirm-request') {
-            backend.respondToConfirmation(true);
+            backend.respondToConfirmation(true, event.requestId);
           }
         }
 
@@ -2870,7 +3082,7 @@ describe('ClaudeSdkBackend', () => {
           if (event.type === 'confirm-request') {
             confirmDescriptions.push(event.description);
             confirms += 1;
-            backend.respondToConfirmation(confirms === 1);
+            backend.respondToConfirmation(confirms === 1, event.requestId);
           }
         }
         expect(confirmDescriptions).toContain('Bash: echo hi');
@@ -3067,7 +3279,10 @@ describe('ClaudeSdkBackend', () => {
       for await (const event of backend.sendMessage('s-q', 'ask')) {
         events.push(event);
         if (event.type === 'questions-requested') {
-          backend.respondToQuestions({ 'Which framework?': 'React', 'Need auth?': 'Yes' });
+          backend.respondToQuestions(
+            { 'Which framework?': 'React', 'Need auth?': 'Yes' },
+            event.requestId,
+          );
         }
       }
 
@@ -3124,7 +3339,7 @@ describe('ClaudeSdkBackend', () => {
       for await (const event of backend.sendMessage('s-q-fail', 'ask')) {
         failEvents.push(event);
         if (event.type === 'questions-requested') {
-          backend.respondToQuestions({ 'Which framework?': 'React' });
+          backend.respondToQuestions({ 'Which framework?': 'React' }, event.requestId);
         }
       }
       expect(decisions).toEqual([
@@ -3170,7 +3385,7 @@ describe('ClaudeSdkBackend', () => {
       ]);
       // Calling respondToQuestions when nothing is pending is a no-op
       expect(() => {
-        backend.respondToQuestions({ a: 'b' });
+        backend.respondToQuestions({ a: 'b' }, 'missing-q');
       }).not.toThrow();
     });
 
@@ -3203,7 +3418,7 @@ describe('ClaudeSdkBackend', () => {
       for await (const event of backend.sendMessage('s-plan', 'plan it')) {
         events.push(event);
         if (event.type === 'confirm-request') {
-          backend.respondToConfirmation(true);
+          backend.respondToConfirmation(true, event.requestId);
         }
       }
       expect(events).toContainEqual({ type: 'plan-proposed', planMarkdown });

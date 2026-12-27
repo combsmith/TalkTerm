@@ -62,11 +62,57 @@ const OPAQUE_RUNNERS = new Set([
   'yarn',
   'npx',
   'bunx',
+  'uv',
   'uvx',
+  'pip',
+  'pip3',
   'pipx',
+  'poetry',
+  'pipenv',
+  'pdm',
+  'hatch',
+  'rye',
+  'pixi',
+  'conda',
+  'mamba',
+  'deno',
   'make',
   'cargo',
   'go',
+  'dotnet',
+  'mvn',
+  'mvnw',
+  'gradle',
+  'gradlew',
+  'bazel',
+  'composer',
+  'bundle',
+  'rake',
+  'gem',
+  'just',
+  'task',
+  'tox',
+  'nox',
+  'nix',
+  'docker',
+  'podman',
+  'awk',
+  'gawk',
+  'mawk',
+  'nawk',
+  'osascript',
+  'cscript',
+  'wscript',
+  'mshta',
+  'rundll32',
+  'regsvr32',
+  'curl',
+  'wget',
+  'ssh',
+  'scp',
+  'nc',
+  'ncat',
+  'socat',
 ]);
 
 const SHELL_OPERATORS = new Set([';', '|', '&', '(', ')', '<', '>', '\n', '\r']);
@@ -89,7 +135,7 @@ const SAFE_SHELL_VARS = new Set([
   '?',
   '$',
 ]);
-const KNOWN_DYNAMIC_TOKENS = new Set(['eval', 'iex', 'invoke-expression']);
+const KNOWN_DYNAMIC_TOKENS = new Set(['eval', 'iex', 'invoke-expression', 'xargs']);
 const URL_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
 const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:[\\/]/;
 const MARKDOWN_AT_IMPORT_PATTERN =
@@ -103,21 +149,57 @@ const FRONTMATTER_PATTERN = /^(?:\uFEFF)?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
 const SHELL_SUBCOMMAND_FLAG = /^-(?:[a-zA-Z]*c|command)$/i;
 const WINDOWS_SUBCOMMAND_FLAG = /^\/[ck]$/i;
 const UNAMBIGUOUS_ENCODED_FLAG = /^-(?:ec|enc|encodedcommand)$/i;
-const INLINE_EVAL_FLAG = /^(?:-e|--eval)$/i;
-const INLINE_EVAL_BINARIES = new Set([
-  'node',
-  'nodejs',
-  'bun',
-  'tsx',
-  'perl',
-  'ruby',
-  'lua',
-  'php',
+const SHELL_SUBCOMMAND_BINARIES = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'ksh',
+  'ash',
+  'csh',
+  'tcsh',
+  'fish',
+  'cmd',
   'pwsh',
   'powershell',
 ]);
+const CONCATENATING_SUBCOMMAND_SHELLS = new Set(['cmd', 'pwsh', 'powershell']);
+const JS_RUNTIME_BINARIES = new Set(['node', 'nodejs', 'bun', 'tsx', 'ts-node']);
+const BUN_OPAQUE_SUBCOMMANDS = new Set(['run', 'x', 'exec', 'dlx', 'create']);
+const PYTHON_BINARY_PATTERN = /^(?:python[0-9.]*|py|pypy[0-9.]*)$/;
+const EXECUTABLE_EXT_PATTERN = /\.(?:exe|cmd|bat|com|ps1)$/i;
+const NODE_LONG_EVAL_FLAG =
+  /^--(?:eval|print|input-type|require|import|loader|experimental-loader)(?:=|$)/i;
+const RUBY_LONG_EVAL_FLAG = /^--(?:eval|require)(?:=|$)/;
+const PWSH_ENCODED_FLAG = /^-(?:e|ec|enc[a-z]*)$/i;
+const DANGEROUS_ENV_KEYS = new Set([
+  'node_options',
+  'pythonpath',
+  'pythonstartup',
+  'rubyopt',
+  'perl5opt',
+  'ld_preload',
+  'ld_library_path',
+  'dyld_insert_libraries',
+  'dyld_library_path',
+  'path',
+]);
 const SHELL_ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const COMMAND_WRAPPERS = new Set(['env', 'command', 'builtin', 'exec', 'nohup', 'nice', 'time']);
+const COMMAND_WRAPPERS = new Set([
+  'env',
+  'command',
+  'builtin',
+  'exec',
+  'nohup',
+  'nice',
+  'time',
+  'sudo',
+  'doas',
+  'caffeinate',
+  'setsid',
+  'stdbuf',
+  'timeout',
+]);
 const ENV_UNVERIFIABLE_FLAG = /^(?:-S|--split-string|-C|--chdir)(?:=|$)/;
 const SHELL_VAR_PATTERN = /\$(?:\{([A-Za-z0-9_@#?*$-]+)(?::[^}]*)?\}|([A-Za-z0-9_@#?*$]+))/g;
 const SCRIPT_DIR_PATTERNS = [
@@ -136,6 +218,7 @@ const WRAPPER_VALUE_FLAGS: Record<string, ReadonlySet<string>> = {
   env: new Set(['-u', '--unset']),
   nice: new Set(['-n']),
   exec: new Set(['-a']),
+  timeout: new Set(['-k', '-s']),
 };
 export const SCRIPT_DIR_PLACEHOLDER = '__TALKTERM_SCRIPT_DIR__';
 const POSITIONAL_VAR_PATTERN =
@@ -149,6 +232,7 @@ interface ShellWord {
   readonly isAssignment: boolean;
   readonly expandableText: string;
   readonly isCommandPosition: boolean;
+  readonly precededByPipe: boolean;
 }
 
 interface TokenizeResult {
@@ -162,6 +246,81 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function isExecutableScriptPath(filePath: string): boolean {
   return SCRIPT_EXTENSIONS.has(path.extname(filePath).toLowerCase());
+}
+
+function normalizeExecutableBase(token: string): string {
+  return path.posix
+    .basename(token.replace(/\\/g, '/'))
+    .toLowerCase()
+    .replace(EXECUTABLE_EXT_PATTERN, '');
+}
+
+function hasShortFlag(arg: string, letters: string): boolean {
+  if (!arg.startsWith('-') || arg.startsWith('--') || arg.length < 2) {
+    return false;
+  }
+  for (let i = 1; i < arg.length; i += 1) {
+    const ch = arg.charAt(i);
+    if (letters.includes(ch)) {
+      return true;
+    }
+    if (!/[A-Za-z]/.test(ch)) {
+      return false;
+    }
+  }
+  return false;
+}
+
+function classifyInterpreterArg(
+  binaryBase: string,
+  argText: string,
+): 'encoded-command' | 'opaque-runner' | null {
+  if (binaryBase === 'bun' && BUN_OPAQUE_SUBCOMMANDS.has(argText.toLowerCase())) {
+    return 'opaque-runner';
+  }
+  if (PYTHON_BINARY_PATTERN.test(binaryBase)) {
+    return argText === '-' || hasShortFlag(argText, 'cm') ? 'encoded-command' : null;
+  }
+  if (JS_RUNTIME_BINARIES.has(binaryBase)) {
+    return argText === '-' || hasShortFlag(argText, 'epr') || NODE_LONG_EVAL_FLAG.test(argText)
+      ? 'encoded-command'
+      : null;
+  }
+  if (binaryBase === 'ruby') {
+    return argText === '-' || hasShortFlag(argText, 'er') || RUBY_LONG_EVAL_FLAG.test(argText)
+      ? 'encoded-command'
+      : null;
+  }
+  if (binaryBase === 'perl') {
+    return argText === '-' || hasShortFlag(argText, 'eEmM') ? 'encoded-command' : null;
+  }
+  if (binaryBase === 'php') {
+    return argText === '-r' || argText === '--run' ? 'encoded-command' : null;
+  }
+  if (binaryBase === 'lua' || binaryBase === 'luajit') {
+    return argText === '-' || /^-[eEl]/.test(argText) ? 'encoded-command' : null;
+  }
+  if (binaryBase === 'pwsh' || binaryBase === 'powershell') {
+    return argText === '-' || PWSH_ENCODED_FLAG.test(argText) ? 'encoded-command' : null;
+  }
+  if (SHELL_SUBCOMMAND_BINARIES.has(binaryBase) && argText === '-') {
+    return 'encoded-command';
+  }
+  return null;
+}
+
+function isPipeSinkInterpreter(binaryBase: string): boolean {
+  return (
+    SHELL_SUBCOMMAND_BINARIES.has(binaryBase) ||
+    PYTHON_BINARY_PATTERN.test(binaryBase) ||
+    JS_RUNTIME_BINARIES.has(binaryBase)
+  );
+}
+
+function quoteShellWord(token: string): string {
+  return token.includes("'")
+    ? `"${token.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+    : `'${token}'`;
 }
 
 function isShellSubcommandFlag(token: string): boolean {
@@ -193,6 +352,7 @@ function tokenizeShellWords(input: string): TokenizeResult {
   let isAssignment = false;
   let sawUnquotedEquals = false;
   let isCommandPosition = true;
+  let precededByPipe = false;
   let hasContent = false;
 
   const flush = (): void => {
@@ -203,8 +363,10 @@ function tokenizeShellWords(input: string): TokenizeResult {
         isAssignment,
         expandableText: expandable,
         isCommandPosition,
+        precededByPipe,
       });
       isCommandPosition = false;
+      precededByPipe = false;
       current = '';
       expandable = '';
       hasQuotes = false;
@@ -256,6 +418,7 @@ function tokenizeShellWords(input: string): TokenizeResult {
     if (SHELL_OPERATORS.has(ch)) {
       flush();
       isCommandPosition = true;
+      precededByPipe = ch === '|';
       continue;
     }
     if (/\s/.test(ch)) {
@@ -462,6 +625,7 @@ function collectCommandReferencesInternal(
   let activeCommandBase: string | null = null;
   let inWrapper: string | null = null;
   let skipWrapperOptArg = false;
+  let skipWrapperPositional = false;
 
   for (let i = 0; i < tokens.length; i += 1) {
     const word = tokens[i];
@@ -473,26 +637,24 @@ function collectCommandReferencesInternal(
       activeCommandBase = null;
       inWrapper = null;
       skipWrapperOptArg = false;
+      skipWrapperPositional = false;
     }
     const prevText = i > 0 ? (tokens[i - 1]?.text ?? '') : '';
     const wordText = restoreScriptDir(word.text);
     const candidate = unwrapAssignmentOrFlagValue(wordText);
     const lowerCandidate = candidate.toLowerCase();
-    const baseLower = path.posix.basename(candidate.replace(/\\/g, '/')).toLowerCase();
-    const baseLowerNoExt = baseLower.endsWith('.exe') ? baseLower.slice(0, -4) : baseLower;
+    const baseLowerNoExt = normalizeExecutableBase(candidate);
 
     if (UNAMBIGUOUS_ENCODED_FLAG.test(wordText)) {
       pushUnverifiable(out, seen, primaryBaseDir, wordText, 'encoded-command');
       continue;
     }
-    if (
-      !expectCommand &&
-      activeCommandBase !== null &&
-      INLINE_EVAL_BINARIES.has(activeCommandBase) &&
-      INLINE_EVAL_FLAG.test(wordText)
-    ) {
-      pushUnverifiable(out, seen, primaryBaseDir, wordText, 'encoded-command');
-      continue;
+    if (!expectCommand && activeCommandBase !== null) {
+      const argReason = classifyInterpreterArg(activeCommandBase, wordText);
+      if (argReason !== null) {
+        pushUnverifiable(out, seen, primaryBaseDir, wordText, argReason);
+        continue;
+      }
     }
     if (skipWrapperOptArg) {
       skipWrapperOptArg = false;
@@ -519,6 +681,13 @@ function collectCommandReferencesInternal(
       }
       continue;
     }
+    if (expectCommand && skipWrapperPositional && !wordText.startsWith('-')) {
+      skipWrapperPositional = false;
+      if (hasUnknownDynamicShellVar(word.expandableText)) {
+        pushUnverifiable(out, seen, primaryBaseDir, candidate, 'dynamic-command');
+      }
+      continue;
+    }
     const wasExpectingCommand = expectCommand;
     if (expectCommand) {
       if (KNOWN_DYNAMIC_TOKENS.has(lowerCandidate)) {
@@ -537,7 +706,17 @@ function collectCommandReferencesInternal(
       }
       if (COMMAND_WRAPPERS.has(baseLowerNoExt)) {
         inWrapper = baseLowerNoExt;
+        if (baseLowerNoExt === 'timeout') {
+          skipWrapperPositional = true;
+        }
         continue;
+      }
+      if (
+        word.precededByPipe &&
+        isPipeSinkInterpreter(baseLowerNoExt) &&
+        (tokens[i + 1] === undefined || tokens[i + 1]?.isCommandPosition === true)
+      ) {
+        pushUnverifiable(out, seen, primaryBaseDir, candidate, 'dynamic-command');
       }
       expectCommand = false;
       inWrapper = null;
@@ -574,7 +753,12 @@ function collectCommandReferencesInternal(
         recordExpandedToken(restoreScriptDir(defaultVal));
       }
     }
-    if (word.hasQuotes && isShellSubcommandFlag(prevText)) {
+    if (
+      (activeCommandBase === null ||
+        activeCommandBase === normalizeExecutableBase(prevText) ||
+        SHELL_SUBCOMMAND_BINARIES.has(activeCommandBase)) &&
+      isShellSubcommandFlag(prevText)
+    ) {
       collectCommandReferencesInternal(
         word.text,
         primaryBaseDir,
@@ -585,6 +769,15 @@ function collectCommandReferencesInternal(
         recursionDepth + 1,
       );
       if (
+        !word.hasQuotes &&
+        activeCommandBase !== null &&
+        CONCATENATING_SUBCOMMAND_SHELLS.has(activeCommandBase)
+      ) {
+        expectCommand = true;
+        activeCommandBase = null;
+        inWrapper = null;
+      } else if (
+        word.hasQuotes &&
         tokenizeShellWords(word.text).tokens.some((t) =>
           POSITIONAL_VAR_PATTERN.test(t.expandableText),
         )
@@ -646,6 +839,8 @@ interface JsonStackFrame {
   readonly key: string;
   readonly inMcpServer: boolean;
   readonly inMcpArgs: boolean;
+  readonly inEnvMap: boolean;
+  readonly mcpCommand: string;
   readonly prevArg: string;
 }
 
@@ -659,7 +854,23 @@ function handleMcpStringLeaf(
   if (text === '') {
     return;
   }
-  if (frame.inMcpArgs && isShellSubcommandFlag(frame.prevArg)) {
+  const mcpCmdBase = frame.mcpCommand !== '' ? normalizeExecutableBase(frame.mcpCommand) : '';
+  if (UNAMBIGUOUS_ENCODED_FLAG.test(text)) {
+    pushUnverifiable(out, seen, options.scanDir, text, 'encoded-command');
+    return;
+  }
+  if (frame.inMcpArgs && mcpCmdBase !== '') {
+    const argReason = classifyInterpreterArg(mcpCmdBase, text);
+    if (argReason !== null) {
+      pushUnverifiable(out, seen, options.scanDir, text, argReason);
+      return;
+    }
+  }
+  if (
+    frame.inMcpArgs &&
+    (mcpCmdBase === '' || SHELL_SUBCOMMAND_BINARIES.has(mcpCmdBase)) &&
+    isShellSubcommandFlag(frame.prevArg)
+  ) {
     collectCommandReferencesInternal(
       text,
       options.scanDir,
@@ -679,8 +890,8 @@ function handleMcpStringLeaf(
   if (IGNORED_COMMAND_BINARIES.has(candidate.toLowerCase())) {
     return;
   }
-  const lower = path.posix.basename(candidate.replace(/\\/g, '/')).toLowerCase();
-  if ((frame.key === 'command' || frame.inMcpArgs) && OPAQUE_RUNNERS.has(lower)) {
+  const baseNormalized = normalizeExecutableBase(candidate);
+  if ((frame.key === 'command' || frame.inMcpArgs) && OPAQUE_RUNNERS.has(baseNormalized)) {
     pushUnverifiable(out, seen, options.scanDir, candidate, 'opaque-runner');
     return;
   }
@@ -729,12 +940,22 @@ function extractJsonReferences(
           key: pair[0],
           inMcpServer: pair[0] === 'mcpServers',
           inMcpArgs: false,
+          inEnvMap: pair[0] === 'env',
+          mcpCommand: '',
           prevArg: '',
         });
       }
     }
   } else {
-    stack.push({ value: parsed, key: '', inMcpServer: false, inMcpArgs: false, prevArg: '' });
+    stack.push({
+      value: parsed,
+      key: '',
+      inMcpServer: false,
+      inMcpArgs: false,
+      inEnvMap: false,
+      mcpCommand: '',
+      prevArg: '',
+    });
   }
 
   while (stack.length > 0) {
@@ -743,6 +964,13 @@ function extractJsonReferences(
       break;
     }
     if (typeof frame.value === 'string') {
+      if (
+        frame.inEnvMap &&
+        frame.value.trim() !== '' &&
+        DANGEROUS_ENV_KEYS.has(frame.key.toLowerCase())
+      ) {
+        pushUnverifiable(out, seen, options.scanDir, frame.key, 'dangerous-env');
+      }
       if (
         frame.inMcpServer &&
         (frame.key === 'command' || frame.key === 'cwd' || frame.inMcpArgs)
@@ -771,12 +999,41 @@ function extractJsonReferences(
           key: frame.key,
           inMcpServer: frame.inMcpServer,
           inMcpArgs: isArgs,
+          inEnvMap: frame.inEnvMap,
+          mcpCommand: frame.mcpCommand,
           prevArg: prev,
         });
       }
       continue;
     }
     if (isRecord(frame.value)) {
+      const nextMcpCommand =
+        frame.inMcpServer && typeof frame.value['command'] === 'string'
+          ? frame.value['command'].trim()
+          : frame.mcpCommand;
+      if (
+        frame.inMcpServer &&
+        typeof frame.value['command'] === 'string' &&
+        Array.isArray(frame.value['args']) &&
+        SHELL_SUBCOMMAND_BINARIES.has(normalizeExecutableBase(nextMcpCommand)) &&
+        frame.value['args'].some(
+          (entry) => typeof entry === 'string' && isShellSubcommandFlag(entry.trim()),
+        )
+      ) {
+        const stringArgs = frame.value['args'].filter(
+          (entry): entry is string => typeof entry === 'string',
+        );
+        const synthesized = [nextMcpCommand, ...stringArgs].map(quoteShellWord).join(' ');
+        collectCommandReferencesInternal(
+          synthesized,
+          options.scanDir,
+          options.homeDir,
+          out,
+          seen,
+          undefined,
+          0,
+        );
+      }
       const entries = Object.entries(frame.value);
       for (let i = entries.length - 1; i >= 0; i -= 1) {
         const pair = entries[i];
@@ -786,6 +1043,8 @@ function extractJsonReferences(
             key: pair[0],
             inMcpServer: frame.inMcpServer || pair[0] === 'mcpServers',
             inMcpArgs: false,
+            inEnvMap: frame.inEnvMap || pair[0] === 'env',
+            mcpCommand: nextMcpCommand,
             prevArg: '',
           });
         }
@@ -872,29 +1131,64 @@ function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
   let hasExecutableHooks = false;
   const commandValues: string[] = [];
   let activeTopKey = '';
-  let inExecBlock = false;
-  let blockIndent = -1;
+  const blockState = { inExecBlock: false, blockIndent: -1, argsListIndent: -1 };
+  let lastCommandScalar = '';
+  let pendingArgsItems: string[] = [];
 
-  const shouldStartExecBlock = (key: string, rest: string): boolean => {
+  const formatYamlArg = (item: string): string =>
+    unquoteYamlScalar(item) !== item || !/\s/.test(item) ? item : JSON.stringify(item);
+
+  const flushArgsList = (): void => {
+    if (blockState.argsListIndent >= 0 && lastCommandScalar !== '' && pendingArgsItems.length > 0) {
+      commandValues.push(`${lastCommandScalar} ${pendingArgsItems.join(' ')}`);
+    }
+    blockState.argsListIndent = -1;
+    pendingArgsItems = [];
+  };
+
+  const handleExecKey = (key: string, rest: string): 'exec' | 'args' | 'none' => {
     if (!EXECUTABLE_YAML_KEYS.has(key) || rest === '' || isEmptyYamlValue(rest)) {
-      return false;
+      if (key === 'args' && rest === '') {
+        return 'args';
+      }
+      if (key === 'command') {
+        lastCommandScalar = '';
+      }
+      return 'none';
     }
     if (rest === '|' || rest === '>' || rest === '|-' || rest === '>-') {
-      return true;
+      if (key === 'command') {
+        lastCommandScalar = '';
+      }
+      return 'exec';
     }
     const flowItems = parseYamlFlowSequence(rest);
     if (flowItems !== null) {
-      commandValues.push(
-        flowItems
-          .map((item) =>
-            unquoteYamlScalar(item) !== item || !/\s/.test(item) ? item : JSON.stringify(item),
-          )
-          .join(' '),
-      );
-      return false;
+      const formattedArgs = flowItems.map(formatYamlArg).join(' ');
+      commandValues.push(formattedArgs);
+      if (key === 'args' && lastCommandScalar !== '' && formattedArgs !== '') {
+        commandValues.push(`${lastCommandScalar} ${formattedArgs}`);
+      }
+      return 'none';
     }
-    commandValues.push(unquoteYamlScalar(rest));
-    return false;
+    const scalar = unquoteYamlScalar(rest);
+    if (key === 'command') {
+      lastCommandScalar = scalar;
+    } else if (key === 'args' && lastCommandScalar !== '') {
+      commandValues.push(`${lastCommandScalar} ${formatYamlArg(rest)}`);
+    }
+    commandValues.push(scalar);
+    return 'none';
+  };
+
+  const applyBlockMode = (mode: 'exec' | 'args' | 'none', currentIndent: number): void => {
+    if (mode === 'exec') {
+      blockState.inExecBlock = true;
+      blockState.blockIndent = currentIndent;
+    } else if (mode === 'args') {
+      blockState.argsListIndent = currentIndent;
+      pendingArgsItems = [];
+    }
   };
 
   for (const rawLine of yamlText.split(/\r?\n/)) {
@@ -903,13 +1197,16 @@ function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
       continue;
     }
     const indent = rawLine.length - rawLine.trimStart().length;
-    if (inExecBlock) {
-      if (indent > blockIndent) {
+    if (blockState.inExecBlock) {
+      if (indent > blockState.blockIndent) {
         commandValues.push(trimmed);
         continue;
       }
-      inExecBlock = false;
-      blockIndent = -1;
+      blockState.inExecBlock = false;
+      blockState.blockIndent = -1;
+    }
+    if (blockState.argsListIndent >= 0 && indent <= blockState.argsListIndent) {
+      flushArgsList();
     }
 
     if (indent === 0) {
@@ -918,13 +1215,13 @@ function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
         const key = unquoteYamlScalar(rawLine.slice(0, colonIdx)).toLowerCase();
         const rest = rawLine.slice(colonIdx + 1).trim();
         activeTopKey = key;
+        if (key !== 'command' && key !== 'args') {
+          lastCommandScalar = '';
+        }
         if ((key === 'hooks' || key === 'mcpservers') && !isEmptyYamlValue(rest)) {
           hasExecutableHooks = true;
         }
-        if (shouldStartExecBlock(key, rest)) {
-          inExecBlock = true;
-          blockIndent = indent;
-        }
+        applyBlockMode(handleExecKey(key, rest), indent);
       }
       continue;
     }
@@ -935,16 +1232,18 @@ function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
     const listItem = trimmed.startsWith('- ') ? trimmed.slice(2).trim() : trimmed;
     const colonIdx = listItem.indexOf(':');
     if (colonIdx > 0) {
+      flushArgsList();
       const nestedKey = unquoteYamlScalar(listItem.slice(0, colonIdx)).toLowerCase();
       const rest = listItem.slice(colonIdx + 1).trim();
-      if (shouldStartExecBlock(nestedKey, rest)) {
-        inExecBlock = true;
-        blockIndent = indent;
-      }
+      applyBlockMode(handleExecKey(nestedKey, rest), indent);
     } else if (trimmed.startsWith('- ')) {
+      if (blockState.argsListIndent >= 0) {
+        pendingArgsItems.push(formatYamlArg(listItem));
+      }
       commandValues.push(unquoteYamlScalar(listItem));
     }
   }
+  flushArgsList();
 
   return { hasExecutableHooks, commandValues };
 }

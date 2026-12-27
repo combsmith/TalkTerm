@@ -136,10 +136,12 @@ export function ConversationView({
     recoveryOptions: RecoveryOption[];
   } | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<{
+    requestId: string;
     action: string;
     description: string;
   } | null>(null);
   const pendingConfirmRef = useRef<{
+    requestId: string;
     action: string;
     description: string;
   } | null>(null);
@@ -675,7 +677,11 @@ export function ConversationView({
           clearPendingTimers();
           pendingTextRef.current = '';
           turnActiveRef.current = false;
-          const confirmRequest = { action: event.action, description: event.description };
+          const confirmRequest = {
+            requestId: event.requestId,
+            action: event.action,
+            description: event.description,
+          };
           pendingConfirmRef.current = confirmRequest;
           avatarStateRef.current = 'ready';
           setAvatarState('ready');
@@ -927,7 +933,7 @@ export function ConversationView({
       setAvatarState('thinking');
       setCaption(null);
       setIsCaptionVisible(false);
-      window.electronAPI.answerAgentQuestions(answers);
+      window.electronAPI.answerAgentQuestions(answers, pendingRequestId);
       return;
     }
 
@@ -1053,30 +1059,36 @@ export function ConversationView({
       });
   }
 
-  /** Handle confirmation for destructive actions (ConfirmPlan) — resolves the pending SDK permission */
+  /** Handle confirmation for destructive actions (ConfirmPlan) — resolves the matching SDK permission */
   function handleConfirmApprove(): void {
+    const current = pendingConfirmRef.current;
+    if (current === null) return;
     pendingNativePlanRef.current = false;
     pendingConfirmRef.current = null;
     setPendingConfirm(null);
     turnActiveRef.current = true;
-    window.electronAPI.respondToConfirmation(true);
+    window.electronAPI.respondToConfirmation(true, current.requestId);
     setAvatarState('thinking');
     setCaption(null);
     setIsCaptionVisible(false);
   }
   function handleConfirmModify(): void {
+    const current = pendingConfirmRef.current;
+    if (current === null) return;
     pendingNativePlanRef.current = false;
     pendingConfirmRef.current = null;
     setPendingConfirm(null);
-    window.electronAPI.respondToConfirmation(false);
+    window.electronAPI.respondToConfirmation(false, current.requestId);
     setCaption('What would you like to change?');
     setIsCaptionVisible(true);
   }
   function handleConfirmCancel(): void {
+    const current = pendingConfirmRef.current;
+    if (current === null) return;
     pendingNativePlanRef.current = false;
     pendingConfirmRef.current = null;
     setPendingConfirm(null);
-    window.electronAPI.respondToConfirmation(false);
+    window.electronAPI.respondToConfirmation(false, current.requestId);
     window.electronAPI.cancelAgent();
     setCaption('Action cancelled.');
     setIsCaptionVisible(true);

@@ -191,6 +191,29 @@ function bootstrap(): void {
   );
 
   // 4. Agent backend
+  const readSessionTrustContexts = (): Record<string, string> => {
+    const raw = configStore.get('sdkSessionTrustContexts');
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      return {};
+    }
+    const map: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v === 'string') {
+        map[k] = v;
+      }
+    }
+    return map;
+  };
+  const writeSessionTrustContext = (sessionId: string, fingerprint: string | null): void => {
+    const contexts = readSessionTrustContexts();
+    if (fingerprint === null) {
+      const next = Object.fromEntries(Object.entries(contexts).filter(([k]) => k !== sessionId));
+      sessionRepo.updateSdkSessionId(sessionId, null);
+      configStore.set('sdkSessionTrustContexts', next);
+      return;
+    }
+    configStore.set('sdkSessionTrustContexts', { ...contexts, [sessionId]: fingerprint });
+  };
   const agentBackend = new ClaudeSdkBackend(
     auditRepo,
     () => {
@@ -234,6 +257,12 @@ function bootstrap(): void {
         profile.avatarPersonaId !== ''
         ? profile.avatarPersonaId
         : 'mary';
+    },
+    undefined,
+    writeSessionTrustContext,
+    (sessionId: string): string | null => {
+      const contexts = readSessionTrustContexts();
+      return Object.hasOwn(contexts, sessionId) ? (contexts[sessionId] ?? null) : null;
     },
   );
   const agentRouter = new AgentMessageRouter(agentBackend);
@@ -280,6 +309,14 @@ function bootstrap(): void {
       return result.canceled ? [] : result.filePaths;
     },
     trustScanner,
+    (wsPath, assessment) => {
+      if (!assessment.settingSources.includes('project')) {
+        agentBackend.invalidateWorkspaceTrust(wsPath);
+        for (const session of sessionRepo.findByWorkspace(path.resolve(wsPath))) {
+          writeSessionTrustContext(session.id, null);
+        }
+      }
+    },
   );
   const sessionHandler = new SessionIPCHandler(sessionRepo, configStore, keyManager, agentRouter);
   const sherpaOnnxStt = new SherpaOnnxStt();

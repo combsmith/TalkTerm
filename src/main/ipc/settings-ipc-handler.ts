@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { MVP_PERSONAS } from '../../shared/types/domain/avatar-persona';
 import { IPC_CHANNELS } from '../../shared/types/domain/ipc-channels';
+import type { WorkspaceTrustAssessment } from '../../shared/types/domain/workspace-trust';
 import type { KeyManager } from '../security/safe-storage-key-manager';
 import type { WorkspaceTrustScanner } from '../security/workspace-trust-scanner';
 import type { ConfigStore } from '../storage/electron-config-store';
@@ -23,6 +24,10 @@ export class SettingsIPCHandler implements IPCRegistrar {
       WorkspaceTrustScanner,
       'assess' | 'recordDecision'
     >,
+    private readonly onWorkspaceTrustChanged?: (
+      workspacePath: string,
+      assessment: WorkspaceTrustAssessment,
+    ) => void,
   ) {}
 
   register(ipcMain: IPCMain): void {
@@ -173,19 +178,24 @@ export class SettingsIPCHandler implements IPCRegistrar {
             sessionId !== undefined ? validateString(sessionId, 'Session ID') : undefined;
           if (decision === 'trust') {
             const validSnapshot = validateString(expectedSnapshotSha256, 'Assessment snapshot');
-            return trustScanner.recordDecision(
+            const trustedAssessment = trustScanner.recordDecision(
               validPath,
               'trust',
               validSessionId ?? 'workspace-trust',
               validSnapshot,
             );
+            this.onWorkspaceTrustChanged?.(validPath, trustedAssessment);
+            return trustedAssessment;
           }
           if (expectedSnapshotSha256 !== undefined) {
             validateString(expectedSnapshotSha256, 'Assessment snapshot');
           }
-          return validSessionId !== undefined
-            ? trustScanner.recordDecision(validPath, 'ignore', validSessionId)
-            : trustScanner.recordDecision(validPath, 'ignore');
+          const ignoredAssessment =
+            validSessionId !== undefined
+              ? trustScanner.recordDecision(validPath, 'ignore', validSessionId)
+              : trustScanner.recordDecision(validPath, 'ignore');
+          this.onWorkspaceTrustChanged?.(validPath, ignoredAssessment);
+          return ignoredAssessment;
         },
       );
     }

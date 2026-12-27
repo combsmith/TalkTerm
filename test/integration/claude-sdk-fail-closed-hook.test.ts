@@ -421,7 +421,7 @@ describe('ClaudeSdkBackend fail-closed hooks against real unmocked Claude Agent 
     for await (const event of backend.sendMessage(session.id, 'run command')) {
       events.push(event);
       if (event.type === 'confirm-request') {
-        backend.respondToConfirmation(true);
+        backend.respondToConfirmation(true, event.requestId);
       }
     }
 

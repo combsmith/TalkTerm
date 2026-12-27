@@ -605,6 +605,7 @@ describe('ConversationView', () => {
     render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
     simulateAgentEvent({
       type: 'confirm-request',
+      requestId: 'c-1',
       action: 'delete-file',
       description: 'Delete important-file.ts',
     });
@@ -618,11 +619,12 @@ describe('ConversationView', () => {
     render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
     simulateAgentEvent({
       type: 'confirm-request',
+      requestId: 'c-2',
       action: 'delete-file',
       description: 'Delete dangerous thing',
     });
     await user.click(screen.getByText('Cancel'));
-    expect(mockRespondToConfirmation).toHaveBeenCalledWith(false);
+    expect(mockRespondToConfirmation).toHaveBeenCalledWith(false, 'c-2');
     expect(mockCancelAgent).toHaveBeenCalled();
     expect(screen.queryByText('Approve')).not.toBeInTheDocument();
   });
@@ -632,11 +634,12 @@ describe('ConversationView', () => {
     render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
     simulateAgentEvent({
       type: 'confirm-request',
+      requestId: 'c-3',
       action: 'Bash',
       description: 'Bash: npm install',
     });
     await user.click(screen.getByText('Approve'));
-    expect(mockRespondToConfirmation).toHaveBeenCalledWith(true);
+    expect(mockRespondToConfirmation).toHaveBeenCalledWith(true, 'c-3');
     expect(mockSendAgentMessage).not.toHaveBeenCalled();
     expect(screen.queryByText('Approve')).not.toBeInTheDocument();
     expect(screen.getByLabelText(/avatar is thinking/i)).toBeInTheDocument();
@@ -647,11 +650,12 @@ describe('ConversationView', () => {
     render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
     simulateAgentEvent({
       type: 'confirm-request',
+      requestId: 'c-4',
       action: 'rename-file',
       description: 'Rename old.ts to new.ts',
     });
     await user.click(screen.getByText('Modify'));
-    expect(mockRespondToConfirmation).toHaveBeenCalledWith(false);
+    expect(mockRespondToConfirmation).toHaveBeenCalledWith(false, 'c-4');
     expect(screen.queryByText('Rename old.ts to new.ts')).not.toBeInTheDocument();
     expect(screen.getByText('What would you like to change?')).toBeInTheDocument();
   });
@@ -1510,10 +1514,13 @@ describe('ConversationView', () => {
     await user.click(screen.getByRole('button', { name: /submit all answers/i }));
     await user.click(screen.getByRole('button', { name: /send to mary/i }));
 
-    expect(mockAnswerAgentQuestions).toHaveBeenCalledWith({
-      'Which framework do you prefer?': 'React',
-      'Which CSS approach?': 'Tailwind',
-    });
+    expect(mockAnswerAgentQuestions).toHaveBeenCalledWith(
+      {
+        'Which framework do you prefer?': 'React',
+        'Which CSS approach?': 'Tailwind',
+      },
+      'req-1',
+    );
     expect(mockSendAgentMessage).not.toHaveBeenCalled();
     expect(screen.queryByTestId('question-card-stack')).not.toBeInTheDocument();
 
@@ -1556,6 +1563,7 @@ describe('ConversationView', () => {
 
     simulateAgentEvent({
       type: 'confirm-request',
+      requestId: 'c-plan',
       action: 'ExitPlanMode',
       description: 'ExitPlanMode: ExitPlanMode',
     });
@@ -1604,6 +1612,7 @@ describe('ConversationView', () => {
 
     simulateAgentEvent({
       type: 'confirm-request',
+      requestId: 'c-free-form',
       action: 'Bash',
       description: 'Run rm -rf temp',
     });
@@ -1652,6 +1661,7 @@ describe('ConversationView', () => {
 
     simulateAgentEvent({
       type: 'confirm-request',
+      requestId: 'c-stop',
       action: 'Bash',
       description: 'Delete cache folder',
     });
@@ -1746,6 +1756,7 @@ describe('ConversationView', () => {
     simulateAgentEvent({ type: 'text', content: 'Draft text before confirm' });
     simulateAgentEvent({
       type: 'confirm-request',
+      requestId: 'c-timer',
       action: 'Bash',
       description: 'Apply migration',
     });
@@ -1989,9 +2000,12 @@ describe('ConversationView', () => {
     await user.click(screen.getByRole('button', { name: /submit all answers/i }));
     await user.click(screen.getByRole('button', { name: /send to mary/i }));
 
-    expect(mockAnswerAgentQuestions).toHaveBeenCalledWith({
-      'Which framework?': 'React',
-      'Which test runner?': 'Vitest',
-    });
+    expect(mockAnswerAgentQuestions).toHaveBeenCalledWith(
+      {
+        'Which framework?': 'React',
+        'Which test runner?': 'Vitest',
+      },
+      'req-preserve',
+    );
   });
 });

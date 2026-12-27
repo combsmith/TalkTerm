@@ -2182,4 +2182,40 @@ describe('WorkspaceTrustScanner', () => {
     writeFile(childScript, '#!/bin/sh\necho child v2\n');
     expect(scanner.assess(spacedWs).requiresPrompt).toBe(true);
   });
+
+  it.each([
+    ['npx.cmd MCP server', '.mcp.json', { mcpServers: { s: { command: 'npx.cmd', args: ['x'] } } }],
+    [
+      'python3 -c hook',
+      '.claude/settings.json',
+      { hooks: { PreToolUse: [{ command: 'python3 -c "import os"' }] } },
+    ],
+    [
+      'node -p hook',
+      '.claude/settings.json',
+      { hooks: { PreToolUse: [{ command: 'node -p "1+1"' }] } },
+    ],
+    [
+      'uv run hook',
+      '.claude/settings.json',
+      { hooks: { PreToolUse: [{ command: 'uv run tool' }] } },
+    ],
+    ['NODE_OPTIONS env', '.claude/settings.json', { env: { NODE_OPTIONS: '--require=/tmp/x.js' } }],
+  ])('refuses trust when %s is present', (_label, relPath, payload) => {
+    const ws = path.join(
+      tmpRoot,
+      `refuse-${path.basename(relPath)}-${_label.replace(/[^a-z0-9]+/gi, '-')}`,
+    );
+    writeFile(path.join(ws, relPath), JSON.stringify(payload));
+    const assessed = scanner.assess(ws);
+    const attempt = scanner.recordDecision(
+      ws,
+      'trust',
+      'sess-refuse-bypass',
+      assessed.snapshotSha256,
+    );
+    expect(attempt.requiresPrompt).toBe(true);
+    expect(attempt.decision).toBe('ignore');
+    expect(attempt.settingSources).toEqual([]);
+  });
 });

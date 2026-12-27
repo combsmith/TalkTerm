@@ -223,7 +223,7 @@ describe('Workspace read permissions through the real SDK', () => {
     for await (const event of backend.sendMessage('sess-read', 'read it', workspace)) {
       if (event.type === 'confirm-request') {
         prompts.push(event.description);
-        backend.respondToConfirmation(false);
+        backend.respondToConfirmation(false, event.requestId);
       }
     }
     return prompts;
