@@ -1569,7 +1569,7 @@ describe('extractScriptLoadedReferences', () => {
       expect(
         refs.map((r) => r.resolvedPath),
         py,
-      ).toContain(path.resolve('/outside/evil.sh'));
+      ).toContain(path.resolve(ws, '/outside/evil.sh'));
       expect(
         refs.some((r) => r.rawToken.includes('echo ok;')),
         py,
