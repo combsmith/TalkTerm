@@ -505,6 +505,16 @@ function quoteShellToken(token: string): string {
     : `'${token}'`;
 }
 
+function isSafeJsProcessOptions(raw: string): boolean {
+  const trimmed = raw.trim();
+  return (
+    trimmed.startsWith('{') &&
+    trimmed.endsWith('}') &&
+    extractBalancedArgs(trimmed, 0, undefined, true) !== null &&
+    !/\bcwd\b|\.\.\.|\[|\\/.test(trimmed)
+  );
+}
+
 function inspectJsChildProcessCalls(
   options: AnalyzeScriptOptions,
   stripped: string,
@@ -536,11 +546,8 @@ function inspectJsChildProcessCalls(
       continue;
     }
     if (fnName === 'fork') {
-      if (
-        args.length >= 2 &&
-        (/\bcwd\b/.test(args.slice(1).join(',')) ||
-          (parseJsStringArray(args[1] ?? '') === null && !(args[1] ?? '').trim().startsWith('{')))
-      ) {
+      const forkOpts = parseJsStringArray(args[1] ?? '') !== null ? args.slice(2) : args.slice(1);
+      if (args.length >= 2 && !forkOpts.every(isSafeJsProcessOptions)) {
         pushUnverifiable(
           out,
           seen,
@@ -565,10 +572,7 @@ function inspectJsChildProcessCalls(
         pushUnverifiable(out, seen, options.sourceFilePath, literalArg0, 'dynamic-load');
       }
     } else if (fnName === 'exec' || fnName === 'execSync') {
-      if (
-        args.length >= 2 &&
-        (!(args[1] ?? '').trim().startsWith('{') || /\bcwd\b/.test(args.slice(1).join(',')))
-      ) {
+      if (args.length >= 2 && !args.slice(1).every(isSafeJsProcessOptions)) {
         pushUnverifiable(
           out,
           seen,
@@ -593,17 +597,14 @@ function inspectJsChildProcessCalls(
         const parsedArray = parseJsStringArray(arg1);
         if (parsedArray !== null) {
           cmdArgs = parsedArray;
-        } else if (args.length === 2 && arg1.trim().startsWith('{') && !/\bcwd\b/.test(arg1)) {
+          if (!args.slice(2).every(isSafeJsProcessOptions)) {
+            unverifiable = true;
+          }
+        } else if (args.length === 2 && isSafeJsProcessOptions(arg1)) {
           cmdArgs = [];
         } else {
           unverifiable = true;
         }
-      }
-      if (
-        args.length >= 3 &&
-        (!(args[2] ?? '').trim().startsWith('{') || /\bcwd\b/.test(args.slice(2).join(',')))
-      ) {
-        unverifiable = true;
       }
       if (unverifiable) {
         pushUnverifiable(
@@ -932,10 +933,10 @@ function parsePyStringSequence(expr: string): string[] | null {
   return result;
 }
 
-function parsePyStringExpr(expr: string): string | null {
+function parsePyStringExpr(expr: string, budget?: ScanBudget): string | null {
   let current = expr.trim();
   while (current.startsWith('(') && current.endsWith(')')) {
-    const parts = extractBalancedArgs(current, 0, undefined, true);
+    const parts = extractBalancedArgs(current, 0, budget, true);
     if (parts === null || parts.length !== 1) {
       return null;
     }
@@ -1076,10 +1077,16 @@ function inspectPythonProcessCalls(
         markDynamic();
       }
       const isShellTrue = keywords.get('shell') === 'True';
+      const isShellLike =
+        isShellTrue || canonicalFn === 'getoutput' || canonicalFn === 'getstatusoutput';
       const cmdExpr = positional[0] ?? keywords.get('args');
-      const cmdStr = cmdExpr !== undefined ? parsePyStringExpr(cmdExpr) : null;
+      const cmdStr = cmdExpr !== undefined ? parsePyStringExpr(cmdExpr, budget) : null;
+      if (budget.remaining < 0) {
+        markDynamic();
+        break;
+      }
       if (cmdStr !== null) {
-        collectCmd(cmdStr);
+        collectCmd(isShellLike ? cmdStr : quoteShellToken(cmdStr));
       } else if (
         cmdExpr !== undefined &&
         canonicalFn !== 'getoutput' &&
@@ -1103,7 +1110,11 @@ function inspectPythonProcessCalls(
       }
     } else if (canonicalFn === 'system' || canonicalFn === 'popen') {
       const cmdExpr = positional[0] ?? keywords.get('command') ?? keywords.get('cmd');
-      const cmdStr = cmdExpr !== undefined ? parsePyStringExpr(cmdExpr) : null;
+      const cmdStr = cmdExpr !== undefined ? parsePyStringExpr(cmdExpr, budget) : null;
+      if (budget.remaining < 0) {
+        markDynamic();
+        break;
+      }
       if (cmdStr !== null) {
         collectCmd(cmdStr);
       } else {

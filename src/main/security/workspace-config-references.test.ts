@@ -2984,4 +2984,25 @@ describe('extractPulledInReferences', () => {
       ).toBe(true);
     }
   });
+
+  it('preserves stdin pipe-sink detection across redirection targets', () => {
+    for (const cmd of [
+      "printf 'import worker' | python3 > log",
+      "printf 'import worker' | python3 -u > log",
+      "printf 'import worker' | FOO=1 env python3 > log",
+    ]) {
+      const refs = collectShellCommandRefs(cmd, WORKSPACE, HOME);
+      expect(
+        refs.some((r) => r.unverifiable === true && r.reason === 'dynamic-command'),
+        cmd,
+      ).toBe(true);
+    }
+    const explicitScript = collectShellCommandRefs(
+      "printf 'x' | python3 > log ./scripts/worker.py",
+      WORKSPACE,
+      HOME,
+    );
+    expect(explicitScript.map((r) => r.rawToken)).toContain('./scripts/worker.py');
+    expect(explicitScript.some((r) => r.reason === 'dynamic-command')).toBe(false);
+  });
 });

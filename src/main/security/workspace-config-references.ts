@@ -787,6 +787,19 @@ function extractParameterDefaultValues(expandableText: string): string[] {
   return defaults;
 }
 
+function hasNonRedirectInterpreterOperand(tokens: readonly ShellWord[], startIdx: number): boolean {
+  for (let j = startIdx; j < tokens.length; j += 1) {
+    const next = tokens[j];
+    if (next === undefined || next.isCommandPosition) {
+      break;
+    }
+    if (!next.isRedirectTarget && !next.text.startsWith('-')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function collectCommandReferencesInternal(
   rawCommandText: string,
   primaryBaseDir: string,
@@ -853,6 +866,7 @@ function collectCommandReferencesInternal(
     return false;
   };
   let expectCommand = true;
+  let pipePending = false;
   let activeCommandBase: string | null = null;
   let pastInterpreterOptions = false;
   let sawInterpreterScript = false;
@@ -867,6 +881,7 @@ function collectCommandReferencesInternal(
     }
     if (word.isCommandPosition) {
       expectCommand = true;
+      pipePending = word.precededByPipe;
       activeCommandBase = null;
       pastInterpreterOptions = false;
       sawInterpreterScript = false;
@@ -940,6 +955,7 @@ function collectCommandReferencesInternal(
       if (KNOWN_DYNAMIC_TOKENS.has(lowerCandidate)) {
         pushUnverifiable(out, seen, primaryBaseDir, candidate, 'dynamic-command');
         expectCommand = false;
+        pipePending = false;
         inWrapper = null;
         activeCommandBase = baseLowerNoExt;
         continue;
@@ -947,6 +963,7 @@ function collectCommandReferencesInternal(
       if (OPAQUE_RUNNERS.has(baseLowerNoExt)) {
         pushUnverifiable(out, seen, primaryBaseDir, candidate, 'opaque-runner');
         expectCommand = false;
+        pipePending = false;
         inWrapper = null;
         activeCommandBase = baseLowerNoExt;
         continue;
@@ -959,13 +976,14 @@ function collectCommandReferencesInternal(
         continue;
       }
       if (
-        word.precededByPipe &&
+        pipePending &&
         isPipeSinkInterpreter(baseLowerNoExt) &&
-        (tokens[i + 1] === undefined || tokens[i + 1]?.isCommandPosition === true)
+        !hasNonRedirectInterpreterOperand(tokens, i + 1)
       ) {
         pushUnverifiable(out, seen, primaryBaseDir, candidate, 'dynamic-command');
       }
       expectCommand = false;
+      pipePending = false;
       inWrapper = null;
       activeCommandBase = baseLowerNoExt;
     }
@@ -1021,6 +1039,7 @@ function collectCommandReferencesInternal(
         CONCATENATING_SUBCOMMAND_SHELLS.has(activeCommandBase)
       ) {
         expectCommand = true;
+        pipePending = false;
         activeCommandBase = null;
         inWrapper = null;
       } else if (
@@ -1031,6 +1050,7 @@ function collectCommandReferencesInternal(
       ) {
         pushUnverifiable(out, seen, primaryBaseDir, wordText, 'dynamic-command');
         expectCommand = true;
+        pipePending = false;
         activeCommandBase = null;
         inWrapper = null;
         const nextWord = tokens[i + 1];

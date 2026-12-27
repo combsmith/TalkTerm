@@ -1672,4 +1672,80 @@ describe('extractScriptLoadedReferences', () => {
       ).toContain(path.resolve(ws, expected));
     }
   });
+
+  it('rejects JS child_process options with spreads, computed keys, or trailing expressions', () => {
+    const ws = path.join(os.tmpdir(), 'talkterm-js-opts-virtual');
+    for (const snippet of [
+      "spawn('node', ['child.js'], { ...opts })",
+      "spawn('node', ['child.js'], { [k]: '/tmp' })",
+      "spawn('node', ['child.js'], { a: 1 } || opts)",
+      "exec('./a.sh', { ...opts })",
+      "execFileSync('./a.sh', ['x'], { ...opts })",
+      "fork('./w.js', { ...opts })",
+      "fork('./w.js', ['a'], { ...opts })",
+    ]) {
+      const refs = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'opts.js'),
+        content: Buffer.from(snippet, 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs,
+      });
+      expect(
+        refs.some((r) => r.unverifiable === true && r.reason === 'dynamic-load'),
+        snippet,
+      ).toBe(true);
+    }
+  });
+
+  it('bounds nested parenthesis unwrapping in Python process calls', () => {
+    const ws = path.join(os.tmpdir(), 'talkterm-py-paren-bomb-virtual');
+    const nested = `import subprocess\nsubprocess.run(${'('.repeat(25_000)}'./a.sh'${')'.repeat(25_001)})\n`;
+    const startMs = Date.now();
+    const refs = extractScriptLoadedReferences({
+      sourceFilePath: path.join(ws, 'bomb.py'),
+      content: Buffer.from(nested, 'utf-8'),
+      scanDir: ws,
+      homeDir: ws,
+      collectShellCommandRefs,
+    });
+    expect(Date.now() - startMs).toBeLessThan(500);
+    expect(refs.some((r) => r.unverifiable === true && r.reason === 'dynamic-load')).toBe(true);
+  });
+
+  it('preserves literal executable paths when shell is false and splits getoutput/getstatusoutput', () => {
+    const ws = path.join(os.tmpdir(), 'talkterm-py-literal-path-virtual');
+    const literalRefs = extractScriptLoadedReferences({
+      sourceFilePath: path.join(ws, 'literal.py'),
+      content: Buffer.from("import subprocess\nsubprocess.run(('./scripts/real hook'))\n", 'utf-8'),
+      scanDir: ws,
+      homeDir: ws,
+      collectShellCommandRefs,
+    });
+    expect(literalRefs.map((r) => r.resolvedPath)).toContain(path.resolve(ws, 'scripts/real hook'));
+    expect(literalRefs.map((r) => r.resolvedPath)).not.toContain(path.resolve(ws, 'scripts/real'));
+
+    const shellLikeRefs = extractScriptLoadedReferences({
+      sourceFilePath: path.join(ws, 'shell-like.py'),
+      content: Buffer.from(
+        [
+          'import subprocess',
+          "subprocess.getoutput('./scripts/g1.sh && ./scripts/g2.sh')",
+          "subprocess.getstatusoutput('./scripts/s1.sh && ./scripts/s2.sh')",
+        ].join('\n'),
+        'utf-8',
+      ),
+      scanDir: ws,
+      homeDir: ws,
+      collectShellCommandRefs,
+    });
+    expect(shellLikeRefs.map((r) => r.resolvedPath)).toEqual(
+      expect.arrayContaining([
+        path.resolve(ws, 'scripts/g1.sh'),
+        path.resolve(ws, 'scripts/g2.sh'),
+        path.resolve(ws, 'scripts/s1.sh'),
+        path.resolve(ws, 'scripts/s2.sh'),
+      ]),
+    );
+  });
 });
