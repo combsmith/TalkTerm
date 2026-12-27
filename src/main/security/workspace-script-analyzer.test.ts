@@ -741,6 +741,7 @@ describe('extractScriptLoadedReferences', () => {
     fs.writeFileSync(path.join(relPyDir, '__init__.py'), '', 'utf-8');
     fs.writeFileSync(path.join(relPyDir, 'a.py'), 'A = 1\n', 'utf-8');
     fs.writeFileSync(path.join(relPyDir, 'b.py'), 'B = 2\n', 'utf-8');
+    fs.writeFileSync(path.join(workspaceDir, 'parent_mod.py'), 'P = 3\n', 'utf-8');
 
     const pyChain = extractScriptLoadedReferences({
       sourceFilePath: path.join(relPyDir, 'main.py'),
@@ -751,7 +752,9 @@ describe('extractScriptLoadedReferences', () => {
           'import pkg.sub',
           'import pkg.missing',
           'from pkg.missing_sub import y',
-          'from . import a, b',
+          'from . import a, b, *, missing_rel',
+          'from .. import parent_mod',
+          'helper = Path(__file__).parent / "helper.py"',
         ].join('\n'),
         'utf-8',
       ),
@@ -765,8 +768,38 @@ describe('extractScriptLoadedReferences', () => {
     expect(pyChainPaths).toContain(path.join(pkgDir, 'sub.py'));
     expect(pyChainPaths).toContain(path.join(pkgDir, 'missing'));
     expect(pyChainPaths).toContain(path.join(pkgDir, 'missing_sub'));
-    expect(pyChainPaths).toContain(path.join(relPyDir, '__init__.py'));
-    expect(pyChainPaths).toContain(path.join(relPyDir, 'a.py'));
+    expect(pyChain).toContainEqual({
+      rawToken: '.',
+      resolvedPath: path.join(relPyDir, '__init__.py'),
+      executesCommands: true,
+      explicit: true,
+    });
+    expect(pyChain).toContainEqual({
+      rawToken: '.a',
+      resolvedPath: path.join(relPyDir, 'a.py'),
+      executesCommands: true,
+      explicit: true,
+    });
+    expect(pyChain).toContainEqual({
+      rawToken: '.missing_rel',
+      resolvedPath: path.join(relPyDir, 'missing_rel'),
+      executesCommands: true,
+      explicit: true,
+      probeExtensions: ['.py', '/__init__.py'],
+    });
+    expect(pyChain).toContainEqual({
+      rawToken: '..parent_mod',
+      resolvedPath: path.join(workspaceDir, 'parent_mod.py'),
+      executesCommands: true,
+      explicit: true,
+    });
+    expect(pyChain).toContainEqual({
+      rawToken: 'helper.py',
+      resolvedPath: path.resolve(relPyDir, 'helper.py'),
+      executesCommands: true,
+      explicit: true,
+    });
+    expect(pyChain.some((r) => r.rawToken === '.*')).toBe(false);
     expect(pyChainPaths).toContain(path.join(relPyDir, 'b.py'));
 
     // PRRT_kwDORsnIRM7JOlFU: formatFilePath preserves Python language on extensionless symlink target.
@@ -863,5 +896,56 @@ describe('extractScriptLoadedReferences', () => {
       },
     });
     expect(shSeen).toEqual(['echo "a # b"', "echo 'c # d'", 'echo x', 'echo y;']);
+
+    // CodeRabbit round-5: unsupported JS escape sequences fail closed as dynamic-load.
+    for (const escapedCall of [
+      "execFileSync('/bin/sh', ['./\\u0063hild.sh']);",
+      "exec('./\\x63hild.sh');",
+      "exec('./a\\nb.sh');",
+      "exec('./trailing\\');",
+    ]) {
+      const escRes = extractScriptLoadedReferences({
+        sourceFilePath: path.join(workspaceDir, 'tools', 'esc.js'),
+        content: Buffer.from(escapedCall, 'utf-8'),
+        scanDir: workspaceDir,
+        homeDir,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(
+        escRes.some((r) => r.unverifiable === true && r.reason === 'dynamic-load'),
+        escapedCall,
+      ).toBe(true);
+    }
+
+    // CodeRabbit round-5: repeated unmatched exec( scans stay linear via shared character budget.
+    const slashSeen: string[] = [];
+    extractScriptLoadedReferences({
+      sourceFilePath: path.join(workspaceDir, 'tools', 'slash.js'),
+      content: Buffer.from("exec('./a\\/b.sh');", 'utf-8'),
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: (cmd) => {
+        slashSeen.push(cmd);
+        return [];
+      },
+    });
+    expect(slashSeen).toEqual(['./a/b.sh']);
+
+    const startMs = Date.now();
+    const bomb = `const s = "${'exec('.repeat(15_000)}"; exec('./never-reached.sh');`;
+    const bombSeen: string[] = [];
+    const bombRes = extractScriptLoadedReferences({
+      sourceFilePath: path.join(workspaceDir, 'tools', 'bomb.js'),
+      content: Buffer.from(bomb, 'utf-8'),
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: (cmd) => {
+        bombSeen.push(cmd);
+        return dummyShellCollector(cmd, workspaceDir, homeDir);
+      },
+    });
+    expect(Date.now() - startMs).toBeLessThan(1000);
+    expect(bombSeen).not.toContain('./never-reached.sh');
+    expect(bombRes.some((r) => r.unverifiable === true && r.reason === 'dynamic-load')).toBe(true);
   });
 });

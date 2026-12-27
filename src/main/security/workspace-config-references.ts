@@ -132,10 +132,10 @@ const EXECUTABLE_YAML_KEYS = new Set(['hooks', 'mcpservers', 'command', 'args', 
 
 const DOUBLE_QUOTED_ESCAPES = new Set(['"', '\\', '$']);
 const UNQUOTED_ESCAPES = new Set(['"', "'", '\\', ' ', '$']);
-const WRAPPER_VALUE_FLAGS: Record<string, string> = {
-  env: '-u',
-  nice: '-n',
-  exec: '-a',
+const WRAPPER_VALUE_FLAGS: Record<string, ReadonlySet<string>> = {
+  env: new Set(['-u', '--unset']),
+  nice: new Set(['-n']),
+  exec: new Set(['-a']),
 };
 export const SCRIPT_DIR_PLACEHOLDER = '__TALKTERM_SCRIPT_DIR__';
 const POSITIONAL_VAR_PATTERN =
@@ -146,6 +146,7 @@ const SHELL_SUBCOMMAND_PLACEHOLDERS = new Set(['-', '_', '--', 'sh', 'bash', 'zs
 interface ShellWord {
   readonly text: string;
   readonly hasQuotes: boolean;
+  readonly isAssignment: boolean;
   readonly expandableText: string;
   readonly isCommandPosition: boolean;
 }
@@ -189,16 +190,26 @@ function tokenizeShellWords(input: string): TokenizeResult {
   let expandable = '';
   let quote: "'" | '"' | null = null;
   let hasQuotes = false;
+  let isAssignment = false;
+  let sawUnquotedEquals = false;
   let isCommandPosition = true;
   let hasContent = false;
 
   const flush = (): void => {
     if (hasContent) {
-      tokens.push({ text: current, hasQuotes, expandableText: expandable, isCommandPosition });
+      tokens.push({
+        text: current,
+        hasQuotes,
+        isAssignment,
+        expandableText: expandable,
+        isCommandPosition,
+      });
       isCommandPosition = false;
       current = '';
       expandable = '';
       hasQuotes = false;
+      isAssignment = false;
+      sawUnquotedEquals = false;
       hasContent = false;
     }
   };
@@ -250,6 +261,10 @@ function tokenizeShellWords(input: string): TokenizeResult {
     if (/\s/.test(ch)) {
       flush();
       continue;
+    }
+    if (ch === '=' && !sawUnquotedEquals) {
+      sawUnquotedEquals = true;
+      isAssignment = !hasQuotes && current !== '';
     }
     current += ch;
     expandable += ch;
@@ -486,7 +501,7 @@ function collectCommandReferencesInternal(
       }
       continue;
     }
-    if (expectCommand && !word.hasQuotes && SHELL_ENV_ASSIGNMENT.test(wordText)) {
+    if (expectCommand && word.isAssignment && SHELL_ENV_ASSIGNMENT.test(wordText)) {
       if (hasUnknownDynamicShellVar(word.expandableText)) {
         pushUnverifiable(out, seen, primaryBaseDir, candidate, 'dynamic-command');
         continue;
@@ -499,7 +514,7 @@ function collectCommandReferencesInternal(
         pushUnverifiable(out, seen, primaryBaseDir, wordText, 'dynamic-command');
         continue;
       }
-      if (WRAPPER_VALUE_FLAGS[inWrapper] === wordText) {
+      if (WRAPPER_VALUE_FLAGS[inWrapper]?.has(wordText) === true) {
         skipWrapperOptArg = true;
       }
       continue;

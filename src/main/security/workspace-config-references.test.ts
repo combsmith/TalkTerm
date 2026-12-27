@@ -1574,5 +1574,31 @@ describe('extractPulledInReferences', () => {
       'docs/after-fence.md',
       'docs/after-inline.md',
     ]);
+
+    // CodeRabbit round-5: quoted assignment values & env --unset keep command position.
+    for (const cmd of [
+      'CI="1" npm run hook',
+      "CI='a b' npm run hook",
+      'FOO=a="b" npm run hook',
+      'env --unset FOO npm run hook',
+      'env --unset=FOO npm run hook',
+    ]) {
+      expect(
+        collectShellCommandRefs(cmd, WORKSPACE, HOME).some(
+          (r) => r.unverifiable === true && r.reason === 'opaque-runner' && r.rawToken === 'npm',
+        ),
+        cmd,
+      ).toBe(true);
+    }
+    expect(
+      collectShellCommandRefs("CI''=1 npm run hook", WORKSPACE, HOME).some(
+        (r) => r.reason === 'opaque-runner',
+      ),
+    ).toBe(false);
+    expect(
+      collectShellCommandRefs('=1 npm run hook', WORKSPACE, HOME).some(
+        (r) => r.reason === 'opaque-runner',
+      ),
+    ).toBe(false);
   });
 });

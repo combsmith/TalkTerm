@@ -270,13 +270,29 @@ function analyzeShellScript(
   }
 }
 
-function extractBalancedArgs(source: string, openParenIdx: number): string[] | null {
+interface ScanBudget {
+  remaining: number;
+}
+
+const SAFE_JS_ESCAPES = new Set(["'", '"', '\\', '/']);
+
+function extractBalancedArgs(
+  source: string,
+  openParenIdx: number,
+  budget?: ScanBudget,
+): string[] | null {
   let depth = 0;
   let quote: "'" | '"' | '`' | null = null;
   let start = openParenIdx + 1;
   const args: string[] = [];
 
   for (let i = openParenIdx; i < source.length; i += 1) {
+    if (budget !== undefined) {
+      budget.remaining -= 1;
+      if (budget.remaining < 0) {
+        return null;
+      }
+    }
     const ch = source.charAt(i);
     if (quote !== null) {
       if (ch === '\\' && i + 1 < source.length) {
@@ -327,8 +343,15 @@ function parseQuotedJsString(expr: string): string | null {
   let inner = '';
   for (let i = 1; i < trimmed.length - 1; i += 1) {
     const ch = trimmed.charAt(i);
-    if (ch === '\\' && i + 1 < trimmed.length - 1) {
-      inner += trimmed.charAt(i + 1);
+    if (ch === '\\') {
+      if (i + 1 >= trimmed.length - 1) {
+        return null;
+      }
+      const next = trimmed.charAt(i + 1);
+      if (!SAFE_JS_ESCAPES.has(next)) {
+        return null;
+      }
+      inner += next;
       i += 1;
       continue;
     }
@@ -373,12 +396,13 @@ function inspectJsChildProcessCalls(
   out: PulledInReference[],
   seen: Set<string>,
 ): void {
+  const budget: ScanBudget = { remaining: Math.max(stripped.length * 2, 4096) };
   JS_CHILD_PROCESS_CALL_PATTERN.lastIndex = 0;
   let match = JS_CHILD_PROCESS_CALL_PATTERN.exec(stripped);
   while (match !== null) {
     const fnName = match[1] ?? '';
     const openParenIdx = stripped.indexOf('(', match.index);
-    const args = extractBalancedArgs(stripped, openParenIdx);
+    const args = extractBalancedArgs(stripped, openParenIdx, budget);
     const rawArg0 = args?.[0];
     const literalArg0 = rawArg0 !== undefined ? parseQuotedJsString(rawArg0) : null;
     if (args === null || literalArg0 === null) {
@@ -389,6 +413,9 @@ function inspectJsChildProcessCalls(
         path.basename(options.sourceFilePath),
         'dynamic-load',
       );
+      if (budget.remaining < 0) {
+        break;
+      }
       match = JS_CHILD_PROCESS_CALL_PATTERN.exec(stripped);
       continue;
     }
