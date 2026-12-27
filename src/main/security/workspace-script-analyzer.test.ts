@@ -525,12 +525,10 @@ describe('extractScriptLoadedReferences', () => {
           'C=./lib/common.sh',
           "D=''",
           'E="x"',
-          'F=\'y"',
-          'G="z\'',
           'source "${A}"',
           'source $B',
           'source $C',
-          'echo $D $E $F $G $UNSET',
+          'echo $D $E $UNSET',
           'echo node python3',
         ].join('\n'),
         'utf-8',
@@ -544,9 +542,24 @@ describe('extractScriptLoadedReferences', () => {
       'source "./lib/common.sh"',
       'source ./lib/common.sh',
       'source ./lib/common.sh',
-      'echo  x \'y" "z\' $UNSET',
+      'echo  x $UNSET',
       'echo node python3',
     ]);
+
+    for (const assignLine of ['F=\'y"', 'G="z\''] as const) {
+      const seenMismatch: string[] = [];
+      extractScriptLoadedReferences({
+        sourceFilePath: path.join(workspaceDir, 'mismatch-quote'),
+        content: Buffer.from(assignLine, 'utf-8'),
+        scanDir: workspaceDir,
+        homeDir,
+        collectShellCommandRefs: (cmd, primary, home, fallback) => {
+          seenMismatch.push(cmd);
+          return dummyShellCollector(cmd, primary, home, fallback);
+        },
+      });
+      expect(seenMismatch).toEqual([]);
+    }
 
     // Single-line python3 shebang without newline
     expect(
@@ -1058,7 +1071,19 @@ describe('extractScriptLoadedReferences', () => {
       expect(
         nonFirstDirnameRefs.some((r) => r.unverifiable === true && r.reason === 'dynamic-load'),
       ).toBe(true);
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
 
+  it('tracks Python subprocess and os process calls with aliases and rejects unsafe variants', () => {
+    const dummyShellCollector = (
+      commandText: string,
+      primaryBaseDir: string,
+      homeDirArg: string,
+    ): PulledInReference[] => collectShellCommandRefs(commandText, primaryBaseDir, homeDirArg);
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'talkterm-py-proc-'));
+    try {
       // PRRT_kwDORsnIRM7JRHyu: Python subprocess and os process calls.
       const pyRefs = extractScriptLoadedReferences({
         sourceFilePath: path.join(ws, 'hook.py'),
@@ -1184,34 +1209,54 @@ describe('extractScriptLoadedReferences', () => {
         collectShellCommandRefs: dummyShellCollector,
       });
       expect(pyEsc.map((r) => r.resolvedPath)).toContain(path.resolve(ws, 'py-esc.sh'));
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
 
-      // Unclosed / budget-exhausted scans on path.join( and subprocess.run(.
-      const jsJoinBomb = extractScriptLoadedReferences({
-        sourceFilePath: path.join(ws, 'join-bomb.js'),
-        content: Buffer.from(
-          `const s = "${'path.join('.repeat(15_000)}"; path.join(__dirname, 'never.js');`,
-          'utf-8',
-        ),
-        scanDir: ws,
-        homeDir: ws,
-        collectShellCommandRefs: dummyShellCollector,
-      });
-      expect(jsJoinBomb.some((r) => r.reason === 'dynamic-load')).toBe(true);
-      expect(jsJoinBomb.some((r) => r.rawToken === 'never.js')).toBe(false);
+  it('aborts path.join and subprocess scans when budget is exhausted', () => {
+    const dummyShellCollector = (
+      commandText: string,
+      primaryBaseDir: string,
+      homeDirArg: string,
+    ): PulledInReference[] => collectShellCommandRefs(commandText, primaryBaseDir, homeDirArg);
+    const ws = path.join(os.tmpdir(), 'talkterm-budget-bomb-virtual');
+    // Unclosed / budget-exhausted scans on path.join( and subprocess.run(.
+    const jsJoinBomb = extractScriptLoadedReferences({
+      sourceFilePath: path.join(ws, 'join-bomb.js'),
+      content: Buffer.from(
+        `const s = "${'path.join('.repeat(15_000)}"; path.join(__dirname, 'never.js');`,
+        'utf-8',
+      ),
+      scanDir: ws,
+      homeDir: ws,
+      collectShellCommandRefs: dummyShellCollector,
+    });
+    expect(jsJoinBomb.some((r) => r.reason === 'dynamic-load')).toBe(true);
+    expect(jsJoinBomb.some((r) => r.rawToken === 'never.js')).toBe(false);
 
-      const pyBomb = extractScriptLoadedReferences({
-        sourceFilePath: path.join(ws, 'py-bomb.py'),
-        content: Buffer.from(
-          `import subprocess\ns = "${'subprocess.run('.repeat(15_000)}"\nsubprocess.run('./never.sh')\n`,
-          'utf-8',
-        ),
-        scanDir: ws,
-        homeDir: ws,
-        collectShellCommandRefs: dummyShellCollector,
-      });
-      expect(pyBomb.some((r) => r.reason === 'dynamic-load')).toBe(true);
-      expect(pyBomb.some((r) => r.rawToken === './never.sh')).toBe(false);
+    const pyBomb = extractScriptLoadedReferences({
+      sourceFilePath: path.join(ws, 'py-bomb.py'),
+      content: Buffer.from(
+        `import subprocess\ns = "${'subprocess.run('.repeat(15_000)}"\nsubprocess.run('./never.sh')\n`,
+        'utf-8',
+      ),
+      scanDir: ws,
+      homeDir: ws,
+      collectShellCommandRefs: dummyShellCollector,
+    });
+    expect(pyBomb.some((r) => r.reason === 'dynamic-load')).toBe(true);
+    expect(pyBomb.some((r) => r.rawToken === './never.sh')).toBe(false);
+  });
 
+  it('handles empty path.join segments, bad Python call sequences, tab imports, and shebang precedence', () => {
+    const dummyShellCollector = (
+      commandText: string,
+      primaryBaseDir: string,
+      homeDirArg: string,
+    ): PulledInReference[] => collectShellCommandRefs(commandText, primaryBaseDir, homeDirArg);
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'talkterm-py-seq-'));
+    try {
       // Kill remaining mutant gaps in path.join empty segments, Python sequence delimiters,
       // getoutput list rejection, empty subprocess.run(), trailing `as`, and tab-separated from-imports.
       const emptyJoin = extractScriptLoadedReferences({
@@ -1299,6 +1344,118 @@ describe('extractScriptLoadedReferences', () => {
         collectShellCommandRefs: dummyShellCollector,
       });
       expect(pyInSh.map((r) => r.resolvedPath)).toContain(path.join(ws, 'worker.py'));
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('joins shell backslash-newline continuations before comment stripping', () => {
+    const ws = path.join(os.tmpdir(), 'talkterm-shell-cont-virtual');
+    // PRRT_kwDORsnIRM7JSv0f: join shell backslash-newline continuations before comment stripping.
+    for (const [label, body, expected] of [
+      ['lf', 'echo value\\\n#tag; . ./child-lf.sh\n', 'child-lf.sh'],
+      ['crlf', 'echo value\\\r\n#tag; . ./child-crlf.sh\n', 'child-crlf.sh'],
+      ['cr', 'echo value\\\r#tag; . ./child-cr.sh\n', 'child-cr.sh'],
+      ['single-quote', "'val\\\n#notcomment' ; . ./sq.sh\n", 'sq.sh'],
+      ['double-quote', '"val\\\n#notcomment" ; . ./dq.sh\n', 'dq.sh'],
+      ['comment-trailing-bs', '# comment ending with \\\n. ./executed.sh\n', 'executed.sh'],
+    ] as const) {
+      const res = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, `cont-${label}.sh`),
+        content: Buffer.from(body, 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs,
+      });
+      expect(
+        res.map((r) => r.resolvedPath),
+        label,
+      ).toContain(path.resolve(ws, expected));
+    }
+    const escBackslashRes = extractScriptLoadedReferences({
+      sourceFilePath: path.join(ws, 'esc-bs.sh'),
+      content: Buffer.from('echo \\\\\n# . ./ignored.sh\n', 'utf-8'),
+      scanDir: ws,
+      homeDir: ws,
+      collectShellCommandRefs,
+    });
+    expect(escBackslashRes.map((r) => r.rawToken)).not.toContain('./ignored.sh');
+
+    // Kill splitLogicalShellLines CR/CRLF/LF continuation, comment, and EOF-backslash mutants.
+    const seenLogical: string[] = [];
+    extractScriptLoadedReferences({
+      sourceFilePath: path.join(ws, 'logical-lines.sh'),
+      content: Buffer.from(
+        'echo a\\\r\nb; echo c\\\rd; echo e\\\nf\r\n# c1\r# c2\nA=1\rB=2\recho $A $B\\',
+        'utf-8',
+      ),
+      scanDir: ws,
+      homeDir: ws,
+      collectShellCommandRefs: (cmd, primary, home, fallback) => {
+        seenLogical.push(cmd);
+        return collectShellCommandRefs(cmd, primary, home, fallback);
+      },
+    });
+    expect(seenLogical).toEqual(['echo ab; echo cd; echo ef', 'echo 1 2\\']);
+  });
+
+  it('overrides shebang language detection when explicitLanguage is provided', () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'talkterm-explicit-lang-'));
+    try {
+      // PRRT_kwDORsnIRM7JSv0e: explicitLanguage overrides shebang detection.
+      const pyShebangAsShell = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'polyglot.sh'),
+        content: Buffer.from('#!/usr/bin/env python3\n. ./child.sh\n', 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs,
+        explicitLanguage: 'shell',
+      });
+      expect(pyShebangAsShell.map((r) => r.resolvedPath)).toContain(path.resolve(ws, 'child.sh'));
+
+      const pyShebangAuto = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'polyglot.sh'),
+        content: Buffer.from('#!/usr/bin/env python3\n. ./child.sh\n', 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs,
+      });
+      expect(pyShebangAuto.map((r) => r.resolvedPath)).not.toContain(path.resolve(ws, 'child.sh'));
+
+      fs.writeFileSync(path.join(ws, 'helper.py'), 'x = 1\n', 'utf-8');
+      const shShebangAsPy = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'as-py.sh'),
+        content: Buffer.from('#!/bin/sh\nimport helper\n', 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs,
+        explicitLanguage: 'python',
+      });
+      expect(shShebangAsPy.map((r) => r.resolvedPath)).toContain(path.join(ws, 'helper.py'));
+
+      const shShebangAsJs = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'as-js.sh'),
+        content: Buffer.from("#!/bin/sh\nimport './helper.js'\n", 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs,
+        explicitLanguage: 'js',
+      });
+      expect(shShebangAsJs.map((r) => r.resolvedPath)).toContain(path.resolve(ws, 'helper.js'));
+
+      const shShebangAsUnknown = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'as-unknown.sh'),
+        content: Buffer.from('#!/bin/sh\necho hi\n', 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs,
+        explicitLanguage: 'unknown',
+      });
+      expect(
+        shShebangAsUnknown.some(
+          (r) => r.unverifiable === true && r.reason === 'unsupported-script',
+        ),
+      ).toBe(true);
     } finally {
       fs.rmSync(ws, { recursive: true, force: true });
     }

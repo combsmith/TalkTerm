@@ -6,6 +6,7 @@ import {
   normalizeScriptDirExpressions,
   SCRIPT_DIR_PLACEHOLDER,
   type PulledInReference,
+  type ScriptLanguage,
 } from './workspace-config-references';
 
 export type ShellCommandRefCollector = (
@@ -22,6 +23,7 @@ export interface AnalyzeScriptOptions {
   readonly scanDir: string;
   readonly homeDir: string;
   readonly collectShellCommandRefs: ShellCommandRefCollector;
+  readonly explicitLanguage?: ScriptLanguage;
 }
 
 const NON_SCRIPT_DATA_EXTENSIONS = new Set([
@@ -219,20 +221,63 @@ function stripHashComments(line: string): string {
   );
 }
 
-const SHELL_TOKEN_OR_COMMENT_PATTERN =
-  /("(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S])|(?:^|[\s;|&()])#[^\r\n]*/g;
+function splitLogicalShellLines(text: string): string[] {
+  const lines: string[] = [];
+  let current = '';
+  let quote: "'" | '"' | null = null;
 
-function stripShellComments(line: string): string {
-  return line.replace(
-    SHELL_TOKEN_OR_COMMENT_PATTERN,
-    (match: string, token: string | undefined): string => {
-      if (token !== undefined) {
-        return token;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charAt(i);
+    if (quote === "'") {
+      current += ch;
+      if (ch === "'") {
+        quote = null;
       }
-      const first = match.charAt(0);
-      return first === '#' ? '' : first;
-    },
-  );
+      continue;
+    }
+    if (ch === '\\' && i + 1 < text.length) {
+      const next = text.charAt(i + 1);
+      if (next === '\n' || next === '\r') {
+        i += next === '\r' && text.charAt(i + 2) === '\n' ? 2 : 1;
+        continue;
+      }
+      current += ch + next;
+      i += 1;
+      continue;
+    }
+    if (quote === '"') {
+      current += ch;
+      if (ch === '"') {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (
+      ch === '#' &&
+      (current.length === 0 || /[\s;|&()]/.test(current.charAt(current.length - 1)))
+    ) {
+      while (i + 1 < text.length && text.charAt(i + 1) !== '\n' && text.charAt(i + 1) !== '\r') {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && text.charAt(i + 1) === '\n') {
+        i += 1;
+      }
+      lines.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  lines.push(current);
+  return lines;
 }
 
 function pushUnique(out: PulledInReference[], seen: Set<string>, ref: PulledInReference): void {
@@ -280,11 +325,8 @@ function analyzeShellScript(
   const scriptDirPosix = scriptDir.replace(/\\/g, '/');
   const staticVars = new Map<string, string>();
 
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = normalizeScriptDirExpressions(
-      stripShellComments(rawLine),
-      SCRIPT_DIR_PLACEHOLDER,
-    ).trim();
+  for (const rawLine of splitLogicalShellLines(text)) {
+    const line = normalizeScriptDirExpressions(rawLine, SCRIPT_DIR_PLACEHOLDER).trim();
     if (line === '') {
       continue;
     }
@@ -1194,7 +1236,9 @@ export function extractScriptLoadedReferences(options: AnalyzeScriptOptions): Pu
     return out;
   }
   const text = options.content.toString('utf-8');
-  const language = detectLanguage(options.formatFilePath ?? options.sourceFilePath, text);
+  const language =
+    options.explicitLanguage ??
+    detectLanguage(options.formatFilePath ?? options.sourceFilePath, text);
   if (language === 'js') {
     analyzeJsScript(options, text, out, seen);
   } else if (language === 'python') {

@@ -2324,7 +2324,9 @@ describe('WorkspaceTrustScanner', () => {
     fs.symlinkSync('../../_bmad/parent.sh', path.join(parentRoot, '.claude', 'rules', 'p.md'));
     const assessedParent = scanner.assess(childWs);
     expect(assessedParent.findings.some((f) => f.relativePath.endsWith('p.md'))).toBe(true);
+  });
 
+  it('still inspects native settings.json hooks for always-mode aliases under agents/skills/commands', () => {
     // PRRT_kwDORsnIRM7JSGJG: always-mode aliases under agents/skills/commands still inspect native settings.json hooks.
     for (const aliasDir of ['agents', 'skills', 'commands']) {
       const wsAlias = path.join(tmpRoot, `symlink-alias-${aliasDir}`);
@@ -2353,5 +2355,197 @@ describe('WorkspaceTrustScanner', () => {
       writeFile(childPath, '#!/bin/sh\necho child v2\n');
       expect(scanner.assess(wsAlias).requiresPrompt, aliasDir).toBe(true);
     }
+  });
+
+  it('overrides script shebangs when invoked with an explicit interpreter', () => {
+    // PRRT_kwDORsnIRM7JSv0e: explicit interpreter overrides script shebang end-to-end.
+    const wsInterp = path.join(tmpRoot, 'explicit-interpreter');
+    const interpChild = path.join(wsInterp, 'scripts', 'child.sh');
+    writeFile(interpChild, '#!/bin/sh\necho child v1\n');
+    writeFile(path.join(wsInterp, 'scripts', 'hook.sh'), '#!/usr/bin/env python3\n. ./child.sh\n');
+    writeFile(
+      path.join(wsInterp, '.claude', 'settings.json'),
+      JSON.stringify({ hooks: { SessionStart: [{ command: 'sh ./scripts/hook.sh' }] } }),
+    );
+    const assessedInterp = scanner.assess(wsInterp);
+    expect(assessedInterp.findings.some((f) => f.relativePath === 'scripts/child.sh')).toBe(true);
+    const trustedInterp = scanner.recordDecision(
+      wsInterp,
+      'trust',
+      'sess-interp',
+      assessedInterp.snapshotSha256,
+    );
+    expect(trustedInterp.decision).toBe('trust');
+    writeFile(interpChild, '#!/bin/sh\necho child v2\n');
+    const reAssessedInterp = scanner.assess(wsInterp);
+    expect(reAssessedInterp.requiresPrompt).toBe(true);
+    expect(reAssessedInterp.snapshotSha256).not.toBe(assessedInterp.snapshotSha256);
+
+    // Dual invocation (direct + explicit sh) in both orders still fingerprints child.sh.
+    for (const [label, cmds] of [
+      ['direct-then-sh', ['./scripts/dual.sh', 'sh ./scripts/dual.sh']],
+      ['sh-then-direct', ['sh ./scripts/dual.sh', './scripts/dual.sh']],
+    ] as const) {
+      const wsDual = path.join(tmpRoot, `dual-${label}`);
+      writeFile(path.join(wsDual, 'scripts', 'child.sh'), '#!/bin/sh\necho v1\n');
+      writeFile(path.join(wsDual, 'scripts', 'dual.sh'), '#!/usr/bin/env python3\n. ./child.sh\n');
+      writeFile(
+        path.join(wsDual, '.claude', 'settings.json'),
+        JSON.stringify({ hooks: { SessionStart: cmds.map((command) => ({ command })) } }),
+      );
+      expect(
+        scanner.assess(wsDual).findings.some((f) => f.relativePath === 'scripts/child.sh'),
+        label,
+      ).toBe(true);
+    }
+
+    // Explicit sh on a data extension (.md) still analyzes it as shell.
+    const wsMdSh = path.join(tmpRoot, 'sh-on-md');
+    writeFile(path.join(wsMdSh, 'scripts', 'child.sh'), '#!/bin/sh\necho v1\n');
+    writeFile(path.join(wsMdSh, 'scripts', 'notes.md'), '. ./child.sh\n');
+    writeFile(
+      path.join(wsMdSh, '.claude', 'settings.json'),
+      JSON.stringify({ hooks: { SessionStart: [{ command: 'sh ./scripts/notes.md' }] } }),
+    );
+    expect(scanner.assess(wsMdSh).findings.some((f) => f.relativePath === 'scripts/child.sh')).toBe(
+      true,
+    );
+
+    // Symlink target invoked via explicit sh still fingerprints sourced child.sh.
+    const wsLinkSh = path.join(tmpRoot, 'sh-on-symlink');
+    writeFile(path.join(wsLinkSh, 'scripts', 'child.sh'), '#!/bin/sh\necho v1\n');
+    writeFile(path.join(wsLinkSh, 'scripts', 'real.py'), '#!/usr/bin/env python3\n. ./child.sh\n');
+    fs.symlinkSync('real.py', path.join(wsLinkSh, 'scripts', 'link-hook.sh'));
+    writeFile(
+      path.join(wsLinkSh, '.claude', 'settings.json'),
+      JSON.stringify({ hooks: { SessionStart: [{ command: 'sh ./scripts/link-hook.sh' }] } }),
+    );
+    expect(
+      scanner.assess(wsLinkSh).findings.some((f) => f.relativePath === 'scripts/child.sh'),
+    ).toBe(true);
+
+    // Unsupported explicit interpreter (ruby) fails closed as unverified.
+    const wsRuby = path.join(tmpRoot, 'ruby-hook');
+    writeFile(path.join(wsRuby, 'scripts', 'hook.sh'), '#!/bin/sh\necho hi\n');
+    writeFile(
+      path.join(wsRuby, '.claude', 'settings.json'),
+      JSON.stringify({ hooks: { SessionStart: [{ command: 'ruby ./scripts/hook.sh' }] } }),
+    );
+    const assessedRuby = scanner.assess(wsRuby);
+    expect(
+      scanner.recordDecision(wsRuby, 'trust', 'sess-ruby', assessedRuby.snapshotSha256).decision,
+    ).toBe('ignore');
+  });
+
+  it('handles CLAUDE_CONFIG_DIR whitespace, broken explicit-sh symlinks, and depth-limited dual invocations', () => {
+    // Kill CLAUDE_CONFIG_DIR whitespace/null mutants and ensureScriptModeQueued broken-symlink/depth mutants.
+    const prevClaudeCfg = process.env['CLAUDE_CONFIG_DIR'];
+    try {
+      const wsCfg = path.join(tmpRoot, 'claude-cfg-dir-ws');
+      const cfgDir = path.join(wsCfg, '.claude');
+      writeFile(
+        path.join(cfgDir, 'settings.json'),
+        JSON.stringify({ hooks: { SessionStart: [{ command: 'echo ok' }] } }),
+      );
+      process.env['CLAUDE_CONFIG_DIR'] = '   ';
+      const blankCfgScanner = new WorkspaceTrustScanner(configStore, auditRepo, {
+        homeDir: path.join(tmpRoot, 'other-home'),
+      });
+      expect(blankCfgScanner.assess(wsCfg).findings.length).toBeGreaterThan(0);
+
+      process.env['CLAUDE_CONFIG_DIR'] = `  ${cfgDir}  `;
+      const paddedCfgScanner = new WorkspaceTrustScanner(configStore, auditRepo, {
+        homeDir: path.join(tmpRoot, 'other-home'),
+      });
+      expect(paddedCfgScanner.assess(wsCfg).findings).toHaveLength(0);
+    } finally {
+      if (prevClaudeCfg === undefined) {
+        delete process.env['CLAUDE_CONFIG_DIR'];
+      } else {
+        process.env['CLAUDE_CONFIG_DIR'] = prevClaudeCfg;
+      }
+    }
+
+    const wsBrokenSh = path.join(tmpRoot, 'broken-sh-link');
+    fs.mkdirSync(path.join(wsBrokenSh, 'scripts'), { recursive: true });
+    fs.symlinkSync('missing.sh', path.join(wsBrokenSh, 'scripts', 'broken.sh'));
+    writeFile(
+      path.join(wsBrokenSh, '.claude', 'settings.json'),
+      JSON.stringify({ hooks: { SessionStart: [{ command: 'sh ./scripts/broken.sh' }] } }),
+    );
+    const assessedBroken = scanner.assess(wsBrokenSh);
+    expect(
+      scanner.recordDecision(wsBrokenSh, 'trust', 'sess-broken', assessedBroken.snapshotSha256)
+        .decision,
+    ).toBe('ignore');
+
+    const wsDepthSh = path.join(tmpRoot, 'depth-sh-dual');
+    writeFile(path.join(wsDepthSh, 'scripts', 'deep-child.sh'), '#!/bin/sh\necho deep\n');
+    writeFile(
+      path.join(wsDepthSh, 'scripts', 'dual.sh'),
+      '#!/usr/bin/env python3\n. ./deep-child.sh\n',
+    );
+    writeFile(path.join(wsDepthSh, 'scripts', 's4.sh'), '#!/bin/sh\nsh ./dual.sh\n');
+    writeFile(path.join(wsDepthSh, 'scripts', 's3.sh'), '#!/bin/sh\n./s4.sh\n');
+    writeFile(path.join(wsDepthSh, 'scripts', 's2.sh'), '#!/bin/sh\n./s3.sh\n');
+    writeFile(path.join(wsDepthSh, 'scripts', 's1.sh'), '#!/bin/sh\n./s2.sh\n');
+    writeFile(
+      path.join(wsDepthSh, '.claude', 'settings.json'),
+      JSON.stringify({
+        hooks: { SessionStart: [{ command: './scripts/s1.sh' }] },
+      }),
+    );
+    const assessedDepth = scanner.assess(wsDepthSh);
+    expect(assessedDepth.findings.some((f) => f.relativePath.endsWith('#ref-depth'))).toBe(true);
+    expect(
+      scanner.recordDecision(wsDepthSh, 'trust', 'sess-depth', assessedDepth.snapshotSha256)
+        .decision,
+    ).toBe('ignore');
+  });
+
+  it('treats unknown or non-object settings.json as executable and ignores malformed persisted trust entries', () => {
+    // Kill settings.json unknown-key / non-object and persisted trust store validation mutants.
+    for (const [label, payload] of [
+      ['unknown-plan-obj', { customTool: { defaultMode: 'plan' } }],
+      ['empty-array', []],
+      ['perms-array', { permissions: [] }],
+      ['perms-deny-mixed', { permissions: { deny: ['ok', 123] } }],
+      ['perms-extra-disable', { permissions: { extraKey: 'disable' } }],
+      ['attribution-mixed', { attribution: { a: 'ok', b: 123 } }],
+    ] as const) {
+      const wsSetting = path.join(tmpRoot, `setting-${label}`);
+      writeFile(path.join(wsSetting, '.claude', 'settings.json'), JSON.stringify(payload));
+      expect(scanner.assess(wsSetting).findings[0]?.executesCommands, label).toBe(true);
+    }
+
+    const wsBadStore = path.join(tmpRoot, 'bad-store');
+    const badFile = path.join(wsBadStore, 'CLAUDE.md');
+    writeFile(badFile, '# Rules\n');
+    const otherPrimitive = path.join(tmpRoot, 'other-primitive');
+    const otherNonString = path.join(tmpRoot, 'other-non-string');
+    configStore.set('trustedWorkspaceConfigs', {
+      [otherPrimitive]: 'not-an-object',
+      [otherNonString]: { decision: 'trust', fingerprints: { '/x': 123 } },
+    });
+    const assessedBadStore = scanner.assess(wsBadStore);
+    scanner.recordDecision(wsBadStore, 'ignore', 'sess-bad-store', assessedBadStore.snapshotSha256);
+    const cleanedStore = configStore.get('trustedWorkspaceConfigs') as Record<string, unknown>;
+    expect(Object.hasOwn(cleanedStore, otherPrimitive)).toBe(false);
+    expect(Object.hasOwn(cleanedStore, otherNonString)).toBe(false);
+
+    const wsUnverifiedSaved = path.join(tmpRoot, 'unverified-saved-trust');
+    const brokenLink = path.join(wsUnverifiedSaved, '.claude', 'settings.json');
+    fs.mkdirSync(path.dirname(brokenLink), { recursive: true });
+    fs.symlinkSync('missing.json', brokenLink);
+    const assessedBrokenSaved = scanner.assess(wsUnverifiedSaved);
+    configStore.set('trustedWorkspaceConfigs', {
+      [path.resolve(wsUnverifiedSaved)]: {
+        decision: 'trust',
+        fingerprints: Object.fromEntries(
+          assessedBrokenSaved.findings.map((f) => [f.filePath, f.sha256]),
+        ),
+      },
+    });
+    expect(scanner.assess(wsUnverifiedSaved).requiresPrompt).toBe(true);
   });
 });

@@ -17,6 +17,7 @@ import {
   hasExecutableFrontmatter,
   isExecutableScriptPath,
   type PulledInReference,
+  type ScriptLanguage,
 } from './workspace-config-references';
 import { extractScriptLoadedReferences, isAnalyzableScript } from './workspace-script-analyzer';
 
@@ -99,6 +100,7 @@ interface ScanContext {
   readonly homeDir: string;
   readonly findings: UntrustedConfigFinding[];
   readonly recordedPaths: Set<string>;
+  readonly analyzedScriptModes: Set<string>;
   readonly refBudget: ScanBudget;
   unverified: boolean;
 }
@@ -111,6 +113,7 @@ interface PendingReferenceScan {
   readonly refDepth: number;
   readonly pulledInAsExecutable: boolean;
   readonly configFormatPath?: string;
+  readonly explicitLanguage?: ScriptLanguage;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -753,6 +756,7 @@ function recordCandidateFile(
   pendingRefs: PendingReferenceScan[],
   enforceContainmentForSymlink: boolean,
   configFormatPath?: string,
+  explicitLanguage?: ScriptLanguage,
 ): void {
   if (ctx.recordedPaths.has(filePath)) {
     return;
@@ -821,6 +825,7 @@ function recordCandidateFile(
     plainSummary: describeFinding(classification.kind, executesCommands),
     executesCommands,
   });
+  ctx.analyzedScriptModes.add(`${filePath}\0${explicitLanguage ?? 'auto'}`);
   pendingRefs.push({
     sourceFilePath: filePath,
     content: result.content,
@@ -829,7 +834,50 @@ function recordCandidateFile(
     refDepth,
     pulledInAsExecutable: executesCommands,
     ...(configFormatPath !== undefined ? { configFormatPath } : {}),
+    ...(explicitLanguage !== undefined ? { explicitLanguage } : {}),
   });
+}
+
+function ensureScriptModeQueued(
+  targetPath: string,
+  explicitLanguage: ScriptLanguage | undefined,
+  item: PendingReferenceScan,
+  ctx: ScanContext,
+  pendingRefs: PendingReferenceScan[],
+): void {
+  const modeKey = `${targetPath}\0${explicitLanguage ?? 'auto'}`;
+  const result = readCandidateFile(targetPath);
+  if (result.status === 'file') {
+    ctx.analyzedScriptModes.add(modeKey);
+    pendingRefs.push({
+      sourceFilePath: targetPath,
+      content: result.content,
+      kind: item.kind,
+      anchorRoot: item.anchorRoot,
+      refDepth: item.refDepth + 1,
+      pulledInAsExecutable: true,
+      ...(explicitLanguage !== undefined ? { explicitLanguage } : {}),
+    });
+  } else if (result.status === 'symlink') {
+    const fp = fingerprintSymlink(targetPath, result.linkTarget);
+    if (!fp.unverifiable && fp.content !== undefined && fp.canonicalTarget !== undefined) {
+      const canonicalWorkspace = tryRealpath(ctx.resolvedWorkspace) ?? ctx.resolvedWorkspace;
+      const normalizedTarget = isWithinPath(canonicalWorkspace, fp.canonicalTarget)
+        ? path.join(ctx.resolvedWorkspace, path.relative(canonicalWorkspace, fp.canonicalTarget))
+        : fp.canonicalTarget;
+      ctx.analyzedScriptModes.add(modeKey);
+      pendingRefs.push({
+        sourceFilePath: normalizedTarget,
+        content: fp.content,
+        kind: item.kind,
+        anchorRoot: item.anchorRoot,
+        refDepth: item.refDepth + 1,
+        pulledInAsExecutable: true,
+        configFormatPath: targetPath,
+        ...(explicitLanguage !== undefined ? { explicitLanguage } : {}),
+      });
+    }
+  }
 }
 
 function inspectIntermediateDirectories(
@@ -932,7 +980,10 @@ function processPulledInReferences(ctx: ScanContext, pendingRefs: PendingReferen
     const formatPath = item.configFormatPath ?? item.sourceFilePath;
     const isJsonConfig = path.extname(formatPath).toLowerCase() === '.json';
     const allowShellBangBlocks = item.kind === 'claude-commands' || item.kind === 'claude-skills';
-    const isScript = isAnalyzableScript(formatPath, item.content, item.pulledInAsExecutable);
+    const isScript =
+      item.explicitLanguage !== undefined ||
+      isAnalyzableScript(formatPath, item.content, item.pulledInAsExecutable);
+    ctx.analyzedScriptModes.add(`${item.sourceFilePath}\0${item.explicitLanguage ?? 'auto'}`);
     const refs = isScript
       ? extractScriptLoadedReferences({
           sourceFilePath: item.sourceFilePath,
@@ -941,6 +992,9 @@ function processPulledInReferences(ctx: ScanContext, pendingRefs: PendingReferen
           scanDir: item.anchorRoot,
           homeDir: ctx.homeDir,
           collectShellCommandRefs,
+          ...(item.explicitLanguage !== undefined
+            ? { explicitLanguage: item.explicitLanguage }
+            : {}),
         })
       : extractPulledInReferences({
           sourceFilePath: item.sourceFilePath,
@@ -1055,7 +1109,15 @@ function processPulledInReferences(ctx: ScanContext, pendingRefs: PendingReferen
           ctx,
           pendingRefs,
           true,
+          undefined,
+          ref.explicitLanguage,
         );
+        if (
+          ref.executesCommands &&
+          !ctx.analyzedScriptModes.has(`${resolvedTargetPath}\0${ref.explicitLanguage ?? 'auto'}`)
+        ) {
+          ensureScriptModeQueued(resolvedTargetPath, ref.explicitLanguage, item, ctx, pendingRefs);
+        }
         if (!alreadyRecorded && ctx.findings.length === beforeCount) {
           const dirState = inspectDirectory(resolvedTargetPath);
           if (dirState.status === 'directory') {
@@ -1515,6 +1577,7 @@ export class WorkspaceTrustScanner {
       homeDir: this.homeDir,
       findings: [],
       recordedPaths: new Set<string>(),
+      analyzedScriptModes: new Set<string>(),
       refBudget: { remaining: MAX_REFERENCE_BUDGET, truncated: false },
       unverified: false,
     };

@@ -1,5 +1,7 @@
 import path from 'node:path';
 
+export type ScriptLanguage = 'js' | 'python' | 'shell' | 'unknown';
+
 export interface PulledInReference {
   readonly resolvedPath: string;
   readonly rawToken: string;
@@ -9,6 +11,7 @@ export interface PulledInReference {
   readonly reason?: string;
   readonly probeExtensions?: readonly string[];
   readonly fallbackBaseDir?: string;
+  readonly explicitLanguage?: ScriptLanguage;
 }
 
 export interface ExtractReferencesOptions {
@@ -174,6 +177,15 @@ const PYTHON_BINARY_PATTERN = /^(?:python[0-9.]*|py|pypy[0-9.]*)$/;
 const EXECUTABLE_EXT_PATTERN = /\.(?:exe|cmd|bat|com|ps1)$/i;
 const NODE_LONG_EVAL_FLAG =
   /^--(?:eval|print|input-type|require|import|loader|experimental-loader)(?:=|$)/i;
+const NODE_PATH_VALUE_FLAGS = new Set([
+  '--env-file',
+  '--env-file-if-exists',
+  '--redirect-warnings',
+  '--diagnostic-dir',
+  '--prof-process',
+  '-c',
+  '--conditions',
+]);
 const RUBY_LONG_EVAL_FLAG = /^--(?:eval|require)(?:=|$)/;
 const PWSH_ENCODED_FLAG = /^-(?:e|ec|enc[a-z]*)$/i;
 const DANGEROUS_ENV_KEYS = new Set([
@@ -312,6 +324,32 @@ function classifyInterpreterArg(
     return 'encoded-command';
   }
   return null;
+}
+
+function interpreterLanguageForBinary(binaryBase: string): ScriptLanguage | null {
+  if (SHELL_SUBCOMMAND_BINARIES.has(binaryBase) || binaryBase === 'source' || binaryBase === '.') {
+    return 'shell';
+  }
+  if (PYTHON_BINARY_PATTERN.test(binaryBase)) {
+    return 'python';
+  }
+  if (JS_RUNTIME_BINARIES.has(binaryBase)) {
+    return 'js';
+  }
+  if (
+    binaryBase === 'ruby' ||
+    binaryBase === 'perl' ||
+    binaryBase === 'php' ||
+    binaryBase === 'lua' ||
+    binaryBase === 'luajit'
+  ) {
+    return 'unknown';
+  }
+  return null;
+}
+
+function isNonScriptFlagOperand(binaryBase: string, prevToken: string): boolean {
+  return JS_RUNTIME_BINARIES.has(binaryBase) && NODE_PATH_VALUE_FLAGS.has(prevToken.toLowerCase());
 }
 
 function isInterpreterScriptOperand(binaryBase: string, token: string, prevToken: string): boolean {
@@ -531,7 +569,7 @@ function pushUniqueRef(out: PulledInReference[], seen: Set<string>, ref: PulledI
   const key =
     ref.unverifiable === true
       ? `unverifiable:${ref.reason ?? 'unknown'}:${ref.rawToken}`
-      : `ref:${ref.resolvedPath}:${String(ref.explicit)}:${String(ref.executesCommands)}`;
+      : `ref:${ref.resolvedPath}:${String(ref.explicit)}:${String(ref.executesCommands)}:${ref.explicitLanguage ?? ''}`;
   if (!seen.has(key)) {
     seen.add(key);
     out.push(ref);
@@ -642,7 +680,7 @@ function collectCommandReferencesInternal(
   }
 
   const projectDir = fallbackBaseDir ?? primaryBaseDir;
-  const recordExpandedToken = (token: string): void => {
+  const recordExpandedToken = (token: string, explicitLanguage?: ScriptLanguage): boolean => {
     const expanded = expandTokenPath(token, primaryBaseDir, homeDir, projectDir);
     if (expanded !== null) {
       pushUniqueRef(out, seen, {
@@ -653,12 +691,16 @@ function collectCommandReferencesInternal(
         ...(fallbackBaseDir !== undefined && expanded.fromProjectVar !== true
           ? { fallbackBaseDir }
           : {}),
+        ...(explicitLanguage !== undefined ? { explicitLanguage } : {}),
       });
+      return true;
     }
+    return false;
   };
   let expectCommand = true;
   let activeCommandBase: string | null = null;
   let pastInterpreterOptions = false;
+  let sawInterpreterScript = false;
   let inWrapper: string | null = null;
   let skipWrapperOptArg = false;
   let skipWrapperPositional = false;
@@ -672,6 +714,7 @@ function collectCommandReferencesInternal(
       expectCommand = true;
       activeCommandBase = null;
       pastInterpreterOptions = false;
+      sawInterpreterScript = false;
       inWrapper = null;
       skipWrapperOptArg = false;
       skipWrapperPositional = false;
@@ -850,7 +893,17 @@ function collectCommandReferencesInternal(
       continue;
     }
 
-    recordExpandedToken(candidate);
+    const cmdLang =
+      !wasExpectingCommand &&
+      !sawInterpreterScript &&
+      activeCommandBase !== null &&
+      !wordText.startsWith('-') &&
+      !isNonScriptFlagOperand(activeCommandBase, prevText)
+        ? interpreterLanguageForBinary(activeCommandBase)
+        : null;
+    if (recordExpandedToken(candidate, cmdLang ?? undefined) && cmdLang !== null) {
+      sawInterpreterScript = true;
+    }
   }
 }
 
@@ -883,6 +936,7 @@ interface JsonStackFrame {
   readonly mcpCommand: string;
   readonly prevArg: string;
   readonly pastInterpreterOptions: boolean;
+  readonly isInterpreterScriptArg: boolean;
 }
 
 function handleMcpStringLeaf(
@@ -938,11 +992,16 @@ function handleMcpStringLeaf(
   }
   const expanded = expandTokenPath(candidate, options.scanDir, options.homeDir);
   if (expanded !== null) {
+    const explicitLanguage =
+      frame.isInterpreterScriptArg && mcpCmdBase !== ''
+        ? interpreterLanguageForBinary(mcpCmdBase)
+        : null;
     pushUniqueRef(out, seen, {
       rawToken: candidate,
       resolvedPath: expanded.resolvedPath,
       executesCommands: true,
       explicit: expanded.explicit,
+      ...(explicitLanguage !== null ? { explicitLanguage } : {}),
     });
     return;
   }
@@ -985,6 +1044,7 @@ function extractJsonReferences(
           mcpCommand: '',
           prevArg: '',
           pastInterpreterOptions: false,
+          isInterpreterScriptArg: false,
         });
       }
     }
@@ -998,6 +1058,7 @@ function extractJsonReferences(
       mcpCommand: '',
       prevArg: '',
       pastInterpreterOptions: false,
+      isInterpreterScriptArg: false,
     });
   }
 
@@ -1034,8 +1095,10 @@ function extractJsonReferences(
     }
     if (Array.isArray(frame.value)) {
       const isArgs = frame.inMcpServer && frame.key === 'args';
+      const mcpBase = normalizeExecutableBase(frame.mcpCommand);
       const pastFlags: boolean[] = [];
       let pastOptions = false;
+      let firstScriptArgIdx = -1;
       for (let i = 0; i < frame.value.length; i += 1) {
         pastFlags.push(pastOptions);
         if (isArgs && typeof frame.value[i] === 'string') {
@@ -1044,7 +1107,16 @@ function extractJsonReferences(
             i > 0 && typeof frame.value[i - 1] === 'string'
               ? (frame.value[i - 1] as string).trim()
               : '';
-          if (isInterpreterScriptOperand(normalizeExecutableBase(frame.mcpCommand), item, prev)) {
+          if (
+            firstScriptArgIdx === -1 &&
+            !item.startsWith('-') &&
+            !isNonScriptFlagOperand(mcpBase, prev) &&
+            expandTokenPath(unwrapAssignmentOrFlagValue(item), options.scanDir, options.homeDir) !==
+              null
+          ) {
+            firstScriptArgIdx = i;
+          }
+          if (isInterpreterScriptOperand(mcpBase, item, prev)) {
             pastOptions = true;
           }
         }
@@ -1061,6 +1133,7 @@ function extractJsonReferences(
           mcpCommand: frame.mcpCommand,
           prevArg: prev,
           pastInterpreterOptions: pastFlags[i] ?? false,
+          isInterpreterScriptArg: i === firstScriptArgIdx,
         });
       }
       continue;
@@ -1106,6 +1179,7 @@ function extractJsonReferences(
             mcpCommand: nextMcpCommand,
             prevArg: '',
             pastInterpreterOptions: false,
+            isInterpreterScriptArg: false,
           });
         }
       }
@@ -1210,7 +1284,7 @@ function hasUnquotedYamlKey(line: string): boolean {
 function advanceYamlFlowState(
   state: { flowQuote: "'" | '"' | null; flowDepth: number },
   chunk: string,
-): void {
+): string {
   for (let i = 0; i < chunk.length; i += 1) {
     const ch = chunk.charAt(i);
     if (state.flowQuote !== null) {
@@ -1227,6 +1301,9 @@ function advanceYamlFlowState(
       }
       continue;
     }
+    if (ch === '#' && i > 0 && /\s/.test(chunk.charAt(i - 1))) {
+      return chunk.slice(0, i).trimEnd();
+    }
     if (ch === '"' || ch === "'") {
       state.flowQuote = ch;
     } else if (ch === '[') {
@@ -1235,6 +1312,7 @@ function advanceYamlFlowState(
       state.flowDepth = Math.max(0, state.flowDepth - 1);
     }
   }
+  return chunk;
 }
 
 function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
@@ -1314,11 +1392,6 @@ function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
       }
       return 'exec';
     }
-    const flowItems = parseYamlFlowSequence(rest);
-    if (flowItems !== null) {
-      emitFlowItems(key, flowItems);
-      return 'none';
-    }
     if (rest.startsWith('[')) {
       return 'flow';
     }
@@ -1330,6 +1403,26 @@ function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
     }
     commandValues.push(scalar);
     return 'none';
+  };
+
+  const resetFlowState = (): void => {
+    blockState.flowKey = '';
+    blockState.flowIndent = -1;
+    blockState.flowBuffer = '';
+    blockState.flowQuote = null;
+    blockState.flowDepth = 0;
+  };
+
+  const tryFinishFlow = (): void => {
+    if (blockState.flowQuote === null && blockState.flowDepth === 0) {
+      const items = parseYamlFlowSequence(blockState.flowBuffer);
+      if (items !== null) {
+        emitFlowItems(blockState.flowKey, items);
+      } else {
+        commandValues.push(unquoteYamlScalar(blockState.flowBuffer));
+      }
+      resetFlowState();
+    }
   };
 
   const applyBlockMode = (
@@ -1354,16 +1447,16 @@ function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
     } else if (mode === 'flow') {
       blockState.flowKey = key;
       blockState.flowIndent = currentIndent;
-      blockState.flowBuffer = rest;
       blockState.flowQuote = null;
       blockState.flowDepth = 0;
-      advanceYamlFlowState(blockState, rest);
+      blockState.flowBuffer = advanceYamlFlowState(blockState, rest);
+      tryFinishFlow();
     }
   };
 
   for (const rawLine of yamlText.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
-    if (trimmed === '' || trimmed.startsWith('#')) {
+    if (trimmed === '' || (blockState.flowQuote === null && trimmed.startsWith('#'))) {
       continue;
     }
     const indent = rawLine.length - rawLine.trimStart().length;
@@ -1377,28 +1470,18 @@ function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
     }
     if (blockState.flowKey !== '') {
       if (
+        blockState.flowQuote === null &&
         indent <= blockState.flowIndent &&
         !trimmed.startsWith(']') &&
         hasUnquotedYamlKey(trimmed)
       ) {
         commandValues.push(unquoteYamlScalar(blockState.flowBuffer));
-        blockState.flowKey = '';
-        blockState.flowIndent = -1;
-        blockState.flowBuffer = '';
+        resetFlowState();
       } else {
-        blockState.flowBuffer = `${blockState.flowBuffer} ${trimmed}`;
-        advanceYamlFlowState(blockState, trimmed);
-        if (blockState.flowQuote === null && blockState.flowDepth === 0) {
-          const items = parseYamlFlowSequence(blockState.flowBuffer);
-          if (items !== null) {
-            emitFlowItems(blockState.flowKey, items);
-          } else {
-            commandValues.push(unquoteYamlScalar(blockState.flowBuffer));
-          }
-          blockState.flowKey = '';
-          blockState.flowIndent = -1;
-          blockState.flowBuffer = '';
-        }
+        const stripped = advanceYamlFlowState(blockState, trimmed);
+        blockState.flowBuffer =
+          stripped === '' ? blockState.flowBuffer : `${blockState.flowBuffer} ${stripped}`;
+        tryFinishFlow();
         continue;
       }
     }

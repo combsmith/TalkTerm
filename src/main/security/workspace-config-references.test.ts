@@ -288,6 +288,7 @@ describe('extractPulledInReferences', () => {
         resolvedPath: path.resolve(WORKSPACE, 'scripts/status.sh'),
         executesCommands: true,
         explicit: true,
+        explicitLanguage: 'shell',
       },
     ]);
 
@@ -871,6 +872,7 @@ describe('extractPulledInReferences', () => {
           executesCommands: true,
           explicit: true,
           fallbackBaseDir: WORKSPACE,
+          explicitLanguage: 'shell',
         },
       ]);
     }
@@ -1114,12 +1116,14 @@ describe('extractPulledInReferences', () => {
         resolvedPath: path.resolve(WORKSPACE, 'x.sh'),
         executesCommands: true,
         explicit: true,
+        explicitLanguage: 'shell',
       },
       {
         rawToken: '$CLAUDE_PROJECT_DIR',
         resolvedPath: path.resolve(WORKSPACE),
         executesCommands: true,
         explicit: true,
+        explicitLanguage: 'shell',
       },
     ]);
 
@@ -1420,6 +1424,7 @@ describe('extractPulledInReferences', () => {
         resolvedPath: path.resolve(spacedDir, 'scripts/hook.ps1'),
         executesCommands: true,
         explicit: true,
+        explicitLanguage: 'shell',
       },
     ]);
     const nestedSpacedRefs = collectShellCommandRefs(
@@ -1433,6 +1438,7 @@ describe('extractPulledInReferences', () => {
         resolvedPath: path.resolve(spacedDir, 'scripts/hook.ps1'),
         executesCommands: true,
         explicit: true,
+        explicitLanguage: 'shell',
       },
     ]);
 
@@ -2525,6 +2531,23 @@ describe('extractPulledInReferences', () => {
       HOME,
     );
     expect(realCommentControl.map((r) => r.rawToken)).not.toContain('./scripts/ignored-comment.sh');
+  });
+
+  it('scans large multi-line YAML flow sequences in linear time', () => {
+    const agentMdRefs = (
+      frontmatterLines: string[],
+    ): ReturnType<typeof extractPulledInReferences> =>
+      extractPulledInReferences({
+        sourceFilePath: path.join(WORKSPACE, '.claude', 'agents', 'a.md'),
+        content: Buffer.from(['---', ...frontmatterLines, '---', '# Body'].join('\n'), 'utf-8'),
+        isJsonConfig: false,
+        isSettingsJson: false,
+        allowShellBangBlocks: false,
+        workspaceRoot: WORKSPACE,
+        scanDir: WORKSPACE,
+        homeDir: HOME,
+        isBenignSettingEntry: isBenign,
+      });
 
     // PRRT_kwDORsnIRM7JSGI9: linear O(n) incremental flow continuation scanning.
     const startMs = Date.now();
@@ -2532,6 +2555,23 @@ describe('extractPulledInReferences', () => {
     const linearFlowRefs = agentMdRefs(manyLines);
     expect(Date.now() - startMs).toBeLessThan(1500);
     expect(linearFlowRefs.some((r) => r.reason === 'unterminated-quote')).toBe(false);
+  });
+
+  it('handles escaped flow quotes, YAML flow comments, and explicit interpreter semantics', () => {
+    const agentMdRefs = (
+      frontmatterLines: string[],
+    ): ReturnType<typeof extractPulledInReferences> =>
+      extractPulledInReferences({
+        sourceFilePath: path.join(WORKSPACE, '.claude', 'agents', 'a.md'),
+        content: Buffer.from(['---', ...frontmatterLines, '---', '# Body'].join('\n'), 'utf-8'),
+        isJsonConfig: false,
+        isSettingsJson: false,
+        allowShellBangBlocks: false,
+        workspaceRoot: WORKSPACE,
+        scanDir: WORKSPACE,
+        homeDir: HOME,
+        isBenignSettingEntry: isBenign,
+      });
 
     const escapedFlowRefs = agentMdRefs([
       'args: [',
@@ -2560,5 +2600,100 @@ describe('extractPulledInReferences', () => {
     expect(agentMdRefs(['command:', '  ./scripts/has:colon.sh']).map((r) => r.rawToken)).toContain(
       './scripts/has:colon.sh',
     );
+
+    // PRRT_kwDORsnIRM7JSv0c: ignore YAML comments outside quotes while tracking flow depth.
+    const commentFlowRefs = agentMdRefs([
+      'args: [',
+      '  ./scripts/child.sh, # [',
+      '  harmless',
+      ']',
+    ]);
+    expect(commentFlowRefs.map((r) => r.rawToken)).toContain('./scripts/child.sh');
+    expect(commentFlowRefs.map((r) => r.rawToken)).not.toContain('./scripts/child.sh,');
+    expect(commentFlowRefs.some((r) => r.reason === 'unterminated-quote')).toBe(false);
+
+    const singleLineFlowComment = agentMdRefs(['args: [./scripts/one.sh, harmless] # [trailing']);
+    expect(singleLineFlowComment.map((r) => r.rawToken)).toContain('./scripts/one.sh');
+    expect(singleLineFlowComment.some((r) => r.rawToken.includes('trailing'))).toBe(false);
+
+    const quotedHashFlow = agentMdRefs([
+      'args: [',
+      '  "a # [ b",',
+      "  'c # [ d',",
+      '  "line1',
+      '# [still-quoted",',
+      '  ./foo#bar.sh,',
+      '  ./scripts/after-hash.sh',
+      ']',
+    ]);
+    expect(quotedHashFlow.map((r) => r.rawToken)).toEqual(
+      expect.arrayContaining(['./foo#bar.sh', './scripts/after-hash.sh']),
+    );
+    expect(quotedHashFlow.some((r) => r.reason === 'unterminated-quote')).toBe(false);
+
+    // PRRT_kwDORsnIRM7JSv0e: preserve explicit interpreter semantics on PulledInReference.
+    const shRefs = collectShellCommandRefs('sh -e ./scripts/hook.sh ./arg.py', WORKSPACE, HOME);
+    expect(shRefs.find((r) => r.rawToken === './scripts/hook.sh')?.explicitLanguage).toBe('shell');
+    expect(shRefs.find((r) => r.rawToken === './arg.py')?.explicitLanguage).toBeUndefined();
+
+    expect(
+      collectShellCommandRefs('sh ./scripts/hook.sh', WORKSPACE, HOME)[0]?.explicitLanguage,
+    ).toBe('shell');
+    expect(
+      collectShellCommandRefs('. ./scripts/hook.sh', WORKSPACE, HOME)[0]?.explicitLanguage,
+    ).toBe('shell');
+    expect(
+      collectShellCommandRefs('source ./scripts/hook.sh', WORKSPACE, HOME)[0]?.explicitLanguage,
+    ).toBe('shell');
+    expect(
+      collectShellCommandRefs('python3 -u ./scripts/hook.sh', WORKSPACE, HOME).find(
+        (r) => r.rawToken === './scripts/hook.sh',
+      )?.explicitLanguage,
+    ).toBe('python');
+    expect(
+      collectShellCommandRefs('node ./scripts/hook.sh', WORKSPACE, HOME).find(
+        (r) => r.rawToken === './scripts/hook.sh',
+      )?.explicitLanguage,
+    ).toBe('js');
+    const nodeEnvRefs = collectShellCommandRefs(
+      'node --env-file ./cfg.env ./scripts/hook.sh',
+      WORKSPACE,
+      HOME,
+    );
+    expect(nodeEnvRefs.find((r) => r.rawToken === './cfg.env')?.explicitLanguage).toBeUndefined();
+    expect(nodeEnvRefs.find((r) => r.rawToken === './scripts/hook.sh')?.explicitLanguage).toBe(
+      'js',
+    );
+    expect(
+      collectShellCommandRefs('ruby ./scripts/hook.sh', WORKSPACE, HOME).find(
+        (r) => r.rawToken === './scripts/hook.sh',
+      )?.explicitLanguage,
+    ).toBe('unknown');
+    expect(
+      collectShellCommandRefs('./scripts/hook.sh', WORKSPACE, HOME)[0]?.explicitLanguage,
+    ).toBeUndefined();
+
+    const mcpShRefs = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, '.mcp.json'),
+      content: Buffer.from(
+        JSON.stringify({
+          mcpServers: {
+            runner: { command: 'sh', args: ['-e', './scripts/hook.sh', './arg.py'] },
+          },
+        }),
+        'utf-8',
+      ),
+      isJsonConfig: true,
+      isSettingsJson: false,
+      allowShellBangBlocks: false,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    expect(mcpShRefs.find((r) => r.rawToken === './scripts/hook.sh')?.explicitLanguage).toBe(
+      'shell',
+    );
+    expect(mcpShRefs.find((r) => r.rawToken === './arg.py')?.explicitLanguage).toBeUndefined();
   });
 });
