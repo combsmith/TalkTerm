@@ -110,6 +110,7 @@ interface PendingReferenceScan {
   readonly anchorRoot: string;
   readonly refDepth: number;
   readonly pulledInAsExecutable: boolean;
+  readonly configFormatPath?: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -623,6 +624,7 @@ function recordSymlinkEntry(
         ctx,
         pendingRefs,
         enforceContainmentForSymlink,
+        filePath,
       );
     } else {
       pendingRefs.push({
@@ -632,6 +634,7 @@ function recordSymlinkEntry(
         anchorRoot,
         refDepth,
         pulledInAsExecutable: symlinkExecutes,
+        configFormatPath: filePath,
       });
     }
   }
@@ -645,6 +648,7 @@ function recordCandidateFile(
   ctx: ScanContext,
   pendingRefs: PendingReferenceScan[],
   enforceContainmentForSymlink: boolean,
+  configFormatPath?: string,
 ): void {
   if (ctx.recordedPaths.has(filePath)) {
     return;
@@ -720,6 +724,7 @@ function recordCandidateFile(
     anchorRoot,
     refDepth,
     pulledInAsExecutable: executesCommands,
+    ...(configFormatPath !== undefined ? { configFormatPath } : {}),
   });
 }
 
@@ -815,9 +820,10 @@ function processPulledInReferences(ctx: ScanContext, pendingRefs: PendingReferen
     if (item.refDepth >= MAX_REFERENCE_DEPTH) {
       continue;
     }
-    const isJsonConfig = path.extname(item.sourceFilePath).toLowerCase() === '.json';
+    const formatPath = item.configFormatPath ?? item.sourceFilePath;
+    const isJsonConfig = path.extname(formatPath).toLowerCase() === '.json';
     const allowShellBangBlocks = item.kind === 'claude-commands' || item.kind === 'claude-skills';
-    const refs = isAnalyzableScript(item.sourceFilePath, item.content, item.pulledInAsExecutable)
+    const refs = isAnalyzableScript(formatPath, item.content, item.pulledInAsExecutable)
       ? extractScriptLoadedReferences({
           sourceFilePath: item.sourceFilePath,
           content: item.content,
@@ -829,7 +835,7 @@ function processPulledInReferences(ctx: ScanContext, pendingRefs: PendingReferen
           sourceFilePath: item.sourceFilePath,
           content: item.content,
           isJsonConfig,
-          isSettingsJson: isSettingsJsonPath(item.sourceFilePath),
+          isSettingsJson: isSettingsJsonPath(formatPath),
           allowShellBangBlocks,
           workspaceRoot: ctx.resolvedWorkspace,
           scanDir: item.anchorRoot,

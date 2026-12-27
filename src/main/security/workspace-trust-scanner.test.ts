@@ -2014,4 +2014,32 @@ describe('WorkspaceTrustScanner', () => {
       }
     }
   });
+
+  it('preserves JSON settings classification when .claude/settings.json symlinks to a target without a .json extension', () => {
+    const extlessSettings = path.join(workspaceDir, 'configs', 'raw-settings');
+    const hookScript = path.join(workspaceDir, 'scripts', 'extless-cfg-hook.sh');
+    writeFile(hookScript, '#!/bin/sh\necho v1\n');
+    writeFile(
+      extlessSettings,
+      JSON.stringify({ hooks: { PreToolUse: [{ command: './scripts/extless-cfg-hook.sh' }] } }),
+    );
+    fs.mkdirSync(path.join(workspaceDir, '.claude'), { recursive: true });
+    fs.symlinkSync(extlessSettings, path.join(workspaceDir, '.claude', 'settings.json'));
+
+    const initial = scanner.assess(workspaceDir);
+    const byRel = new Map(initial.findings.map((f) => [f.relativePath, f]));
+    expect(byRel.has('configs/raw-settings')).toBe(true);
+    expect(byRel.has('scripts/extless-cfg-hook.sh')).toBe(true);
+
+    const trusted = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-extless-symlink',
+      initial.snapshotSha256,
+    );
+    expect(trusted.requiresPrompt).toBe(false);
+
+    writeFile(hookScript, '#!/bin/sh\necho v2\n');
+    expect(scanner.assess(workspaceDir).requiresPrompt).toBe(true);
+  });
 });

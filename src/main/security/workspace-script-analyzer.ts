@@ -94,8 +94,9 @@ const PYTHON_STDLIB_MODULES = new Set([
 const STATIC_SHELL_ASSIGNMENT =
   /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=('[^']*'|"[^"$`\\]*"|[^\s;|&()$]+)\s*$/;
 const JS_STATIC_MODULE_PATTERNS = [
-  /\b(?:import|export)\s+(?:[^'"]*?\s+from\s+)?(['"])([^'"]+)\1/g,
-  /\b(?:require(?:\.resolve)?|import)\s*\(\s*(['"])([^'"]+)\1\s*\)/g,
+  /\bimport\s*(['"])([^'"\r\n]+)\1/g,
+  /(?<!\.)\bfrom\s*(['"])([^'"\r\n]+)\1/g,
+  /\b(?:require(?:\.resolve)?|import)\s*\(\s*(['"])([^'"\r\n]+)\1\s*\)/g,
 ];
 const JS_DYNAMIC_EXEC_PATTERN =
   /\b(?:eval|Function)\s*\(|\bvm\.runIn[A-Za-z]+\s*\(|\b(?:exec|execSync|spawn|spawnSync|execFile|execFileSync|fork)\s*\(\s*(?![\s'"])/;
@@ -104,8 +105,8 @@ const JS_PATH_JOIN_PATTERN =
   /\bpath\.(?:join|resolve)\s*\(\s*(?:__dirname|import\.meta\.dirname)\s*,\s*(['"])([^'"]+)\1/g;
 const JS_NEW_URL_PATTERN = /\bnew\s+URL\s*\(\s*(['"])([^'"]+)\1\s*,\s*import\.meta\.url\s*\)/g;
 const PY_DYNAMIC_PATTERN = /\b(?:eval|exec|__import__|importlib\.import_module)\s*\(/;
-const PY_FROM_IMPORT_PATTERN = /^\s*from\s+(\.*)([A-Za-z0-9_.]*)\s+import\s+(.+)$/;
-const PY_IMPORT_PATTERN = /^\s*import\s+([A-Za-z0-9_.,\s]+)$/;
+const PY_MODULE_CHARS_PATTERN = /^[A-Za-z0-9_.]+$/;
+const PY_IMPORT_LIST_CHARS_PATTERN = /^[A-Za-z0-9_.,\s]+$/;
 const PY_PATHLIB_PATTERN = /Path\s*\(\s*__file__\s*\)\.parent\s*\/\s*(['"])([^'"]+)\1/g;
 const PY_OS_PATH_PATTERN =
   /os\.path\.join\s*\(\s*os\.path\.dirname\s*\(\s*__file__\s*\)\s*,\s*(['"])([^'"]+)\1/g;
@@ -156,7 +157,7 @@ function stripJsComments(source: string): string {
   );
 }
 
-const HASH_COMMENT_OR_STRING_PATTERN = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|#.*$/g;
+const HASH_COMMENT_OR_STRING_PATTERN = /("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')|#[^\r\n]*/g;
 
 function stripHashComments(line: string): string {
   return line.replace(
@@ -314,6 +315,57 @@ function findLocalPythonModule(rootMod: string, scriptDir: string, scanDir: stri
   return null;
 }
 
+function stripPythonAsAlias(clause: string): string {
+  const tokens = clause.trim().split(/\s+/);
+  const asIndex = tokens.indexOf('as');
+  return (asIndex >= 0 ? tokens.slice(0, asIndex) : tokens).join('');
+}
+
+function parsePythonFromImport(
+  line: string,
+): { readonly dots: string; readonly mod: string; readonly imported: string } | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('from ') && !trimmed.startsWith('from\t')) {
+    return null;
+  }
+  const afterFrom = trimmed.slice(4).trimStart();
+  const wsIdx = afterFrom.search(/\s/);
+  if (wsIdx <= 0) {
+    return null;
+  }
+  const spec = afterFrom.slice(0, wsIdx);
+  const afterSpec = afterFrom.slice(wsIdx).trimStart();
+  if (!afterSpec.startsWith('import ') && !afterSpec.startsWith('import\t')) {
+    return null;
+  }
+  const imported = afterSpec.slice(6).trim();
+  if (imported === '') {
+    return null;
+  }
+  let dotCount = 0;
+  while (dotCount < spec.length && spec.charAt(dotCount) === '.') {
+    dotCount += 1;
+  }
+  const dots = spec.slice(0, dotCount);
+  const mod = spec.slice(dotCount);
+  if (mod !== '' && !PY_MODULE_CHARS_PATTERN.test(mod)) {
+    return null;
+  }
+  return { dots, mod, imported };
+}
+
+function parsePythonPlainImport(line: string): string | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('import ') && !trimmed.startsWith('import\t')) {
+    return null;
+  }
+  const rest = trimmed.slice(6).trim();
+  if (rest === '' || !PY_IMPORT_LIST_CHARS_PATTERN.test(rest)) {
+    return null;
+  }
+  return rest;
+}
+
 function analyzePythonScript(
   options: AnalyzeScriptOptions,
   text: string,
@@ -335,20 +387,13 @@ function analyzePythonScript(
   }
 
   for (const line of cleanedLines) {
-    const fromMatch = PY_FROM_IMPORT_PATTERN.exec(line);
+    const fromMatch = parsePythonFromImport(line);
     if (fromMatch !== null) {
-      const dots = fromMatch[1] ?? '';
-      const mod = fromMatch[2] ?? '';
-      const imported = fromMatch[3] ?? '';
+      const { dots, mod, imported } = fromMatch;
       if (dots.length > 0) {
         const upDirs = dots.length > 1 ? '../'.repeat(dots.length - 1) : './';
         const targetMod =
-          mod !== ''
-            ? mod.replace(/\./g, '/')
-            : (imported
-                .split(',')[0]
-                ?.trim()
-                .split(/\s+as\s+/)[0] ?? '');
+          mod !== '' ? mod.replace(/\./g, '/') : stripPythonAsAlias(imported.split(',')[0] ?? '');
         if (targetMod !== '' && targetMod !== '*') {
           pushUnique(out, seen, {
             rawToken: `${dots}${mod}`,
@@ -375,10 +420,10 @@ function analyzePythonScript(
       continue;
     }
 
-    const importMatch = PY_IMPORT_PATTERN.exec(line);
-    if (importMatch !== null) {
-      for (const rawPart of (importMatch[1] ?? '').split(',')) {
-        const mod = rawPart.trim().split(/\s+as\s+/)[0] ?? '';
+    const importList = parsePythonPlainImport(line);
+    if (importList !== null) {
+      for (const rawPart of importList.split(',')) {
+        const mod = stripPythonAsAlias(rawPart);
         const rootMod = mod.split('.')[0] ?? '';
         if (rootMod === '') {
           continue;

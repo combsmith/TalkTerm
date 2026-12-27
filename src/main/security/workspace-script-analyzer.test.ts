@@ -348,6 +348,7 @@ describe('extractScriptLoadedReferences', () => {
     expect(shRefs[0]?.resolvedPath).toBe(path.join(workspaceDir, 'lib', 'common.sh'));
 
     // JS re-export, require.resolve, dynamic import with literal, import.meta.dirname, abs import, node builtin, template literal comment safety, dedup, and dynamic exec variants
+    const absModPath = path.join(workspaceDir, 'abs-mod.js').replace(/\\/g, '/');
     const jsVariants = extractScriptLoadedReferences({
       sourceFilePath: path.join(workspaceDir, 'variants.js'),
       content: Buffer.from(
@@ -357,8 +358,10 @@ describe('extractScriptLoadedReferences', () => {
           "const r = require.resolve('./res');",
           "const d = import('./static-dyn.mjs');",
           "const m = path.resolve(import.meta.dirname, 'meta.js');",
-          "import '/abs/mod.js';",
+          `import '${absModPath}';`,
           "import 'sqlite';",
+          "const af = Array.from('not-a-module');",
+          "const ofr = obj.from('not-a-module');",
           'const tpl = `// not a comment ${1}`;',
           '/* block */ const ok = 1;',
         ].join('\n'),
@@ -374,7 +377,7 @@ describe('extractScriptLoadedReferences', () => {
     expect(jsResolved).toContain(path.resolve(workspaceDir, 'res'));
     expect(jsResolved).toContain(path.resolve(workspaceDir, 'static-dyn.mjs'));
     expect(jsResolved).toContain(path.resolve(workspaceDir, 'meta.js'));
-    expect(jsResolved).toContain(path.resolve('/abs/mod.js'));
+    expect(jsResolved).toContain(path.resolve(absModPath));
     expect(jsVariants.some((r) => r.unverifiable === true)).toBe(false);
 
     for (const snippet of [
@@ -600,6 +603,12 @@ describe('extractScriptLoadedReferences', () => {
           "x = 'from fake import thing'",
           "y = 'import fake'",
           'from  .  import  submod   as   alias',
+          'from\t.tabsub\timport\tx',
+          'import\tos',
+          'from .bad-char import x',
+          'from .only_spec',
+          'from . import   ',
+          'import bad-char',
           'from . import   , ',
           'from .sub import a, b',
           'from ..up import c',
@@ -617,6 +626,7 @@ describe('extractScriptLoadedReferences', () => {
     });
     expect(pyEdge.map((r) => r.resolvedPath)).toEqual([
       path.resolve(pySubDir, 'submod'),
+      path.resolve(pySubDir, 'tabsub'),
       path.resolve(pySubDir, 'sub'),
       path.resolve(workspaceDir, 'p1', 'up'),
       path.resolve(pySubDir, 'p1.py'),
