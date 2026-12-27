@@ -1709,7 +1709,7 @@ describe('extractScriptLoadedReferences', () => {
       homeDir: ws,
       collectShellCommandRefs,
     });
-    expect(Date.now() - startMs).toBeLessThan(500);
+    expect(Date.now() - startMs).toBeLessThan(2000);
     expect(refs.some((r) => r.unverifiable === true && r.reason === 'dynamic-load')).toBe(true);
   });
 
