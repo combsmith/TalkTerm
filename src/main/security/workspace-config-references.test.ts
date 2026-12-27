@@ -2501,5 +2501,64 @@ describe('extractPulledInReferences', () => {
     expect(nextScriptAndCwd.map((r) => r.rawToken)).toEqual(
       expect.arrayContaining(['./scripts/next-script.sh', './scripts/next-cwd']),
     );
+
+    // PRRT_kwDORsnIRM7JSGI5: backslash-newline continuations precede comment detection.
+    const continuedRefs = collectShellCommandRefs(
+      'echo value\\\n#tag; . ./scripts/child.sh',
+      WORKSPACE,
+      HOME,
+    );
+    expect(continuedRefs.map((r) => r.resolvedPath)).toContain(
+      path.resolve(WORKSPACE, 'scripts/child.sh'),
+    );
+    const continuedCrlfRefs = collectShellCommandRefs(
+      'echo value\\\r\n#tag; . ./scripts/child-crlf.sh',
+      WORKSPACE,
+      HOME,
+    );
+    expect(continuedCrlfRefs.map((r) => r.resolvedPath)).toContain(
+      path.resolve(WORKSPACE, 'scripts/child-crlf.sh'),
+    );
+    const realCommentControl = collectShellCommandRefs(
+      'echo value\n#tag; . ./scripts/ignored-comment.sh',
+      WORKSPACE,
+      HOME,
+    );
+    expect(realCommentControl.map((r) => r.rawToken)).not.toContain('./scripts/ignored-comment.sh');
+
+    // PRRT_kwDORsnIRM7JSGI9: linear O(n) incremental flow continuation scanning.
+    const startMs = Date.now();
+    const manyLines = ['args: [ "x]', ...Array.from({ length: 8_000 }, () => '  x]'), '  x"]'];
+    const linearFlowRefs = agentMdRefs(manyLines);
+    expect(Date.now() - startMs).toBeLessThan(1500);
+    expect(linearFlowRefs.some((r) => r.reason === 'unterminated-quote')).toBe(false);
+
+    const escapedFlowRefs = agentMdRefs([
+      'args: [',
+      '  "a\\"]",',
+      "  'c'']',",
+      '  "./scripts/escaped-flow.sh"',
+      ']',
+    ]);
+    expect(escapedFlowRefs.map((r) => r.rawToken)).toContain('./scripts/escaped-flow.sh');
+
+    // Kill remaining line-continuation (LF vs CR vs CRLF), escaped-space before #, and hasUnquotedYamlKey mutants.
+    expect(
+      collectShellCommandRefs('echo ;\\\n./after-lf.sh', WORKSPACE, HOME).map((r) => r.rawToken),
+    ).toContain('./after-lf.sh');
+    expect(
+      collectShellCommandRefs('echo ;\\\r./after-cr.sh', WORKSPACE, HOME).map((r) => r.rawToken),
+    ).toContain('./after-cr.sh');
+    expect(
+      collectShellCommandRefs('echo \\ #notcomment; ./after-esc-sp.sh', WORKSPACE, HOME).map(
+        (r) => r.rawToken,
+      ),
+    ).toContain('./after-esc-sp.sh');
+    expect(
+      agentMdRefs(['command:', "  './scripts/quoted:colon.sh'"]).map((r) => r.rawToken),
+    ).toContain('./scripts/quoted:colon.sh');
+    expect(agentMdRefs(['command:', '  ./scripts/has:colon.sh']).map((r) => r.rawToken)).toContain(
+      './scripts/has:colon.sh',
+    );
   });
 });

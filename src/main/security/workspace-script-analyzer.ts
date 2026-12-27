@@ -184,9 +184,6 @@ function detectLanguage(filePath: string, text: string): 'js' | 'python' | 'shel
   if (ext === '.py') {
     return 'python';
   }
-  if (SHELL_EXTENSIONS.has(ext)) {
-    return 'shell';
-  }
   if (text.startsWith('#!')) {
     const firstLine = text.slice(0, text.indexOf('\n') === -1 ? text.length : text.indexOf('\n'));
     if (/\b(?:node|nodejs|tsx|ts-node|bun|deno)\b/i.test(firstLine)) {
@@ -200,7 +197,7 @@ function detectLanguage(filePath: string, text: string): 'js' | 'python' | 'shel
     }
     return 'unknown';
   }
-  return ext === '' ? 'shell' : 'unknown';
+  return SHELL_EXTENSIONS.has(ext) || ext === '' ? 'shell' : 'unknown';
 }
 
 const JS_STRING_OR_COMMENT_PATTERN =

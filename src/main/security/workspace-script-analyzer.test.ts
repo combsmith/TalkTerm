@@ -1288,6 +1288,17 @@ describe('extractScriptLoadedReferences', () => {
         collectShellCommandRefs: dummyShellCollector,
       });
       expect(unknownImportFn.some((r) => r.rawToken === './not-tracked.sh')).toBe(false);
+
+      // PRRT_kwDORsnIRM7JSGJB: supported shebangs take precedence over shell extensions (.sh).
+      fs.writeFileSync(path.join(ws, 'worker.py'), 'def run(): pass\n', 'utf-8');
+      const pyInSh = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'hook.sh'),
+        content: Buffer.from('#!/usr/bin/env python3\nimport worker\n', 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(pyInSh.map((r) => r.resolvedPath)).toContain(path.join(ws, 'worker.py'));
     } finally {
       fs.rmSync(ws, { recursive: true, force: true });
     }

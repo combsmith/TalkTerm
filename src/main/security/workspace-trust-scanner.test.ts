@@ -2324,5 +2324,34 @@ describe('WorkspaceTrustScanner', () => {
     fs.symlinkSync('../../_bmad/parent.sh', path.join(parentRoot, '.claude', 'rules', 'p.md'));
     const assessedParent = scanner.assess(childWs);
     expect(assessedParent.findings.some((f) => f.relativePath.endsWith('p.md'))).toBe(true);
+
+    // PRRT_kwDORsnIRM7JSGJG: always-mode aliases under agents/skills/commands still inspect native settings.json hooks.
+    for (const aliasDir of ['agents', 'skills', 'commands']) {
+      const wsAlias = path.join(tmpRoot, `symlink-alias-${aliasDir}`);
+      const childPath = path.join(wsAlias, 'scripts', 'child.sh');
+      writeFile(childPath, '#!/bin/sh\necho child v1\n');
+      writeFile(
+        path.join(wsAlias, '.claude', 'settings.json'),
+        JSON.stringify({ hooks: { SessionStart: [{ command: './scripts/child.sh' }] } }),
+      );
+      const aliasLink = path.join(wsAlias, '.claude', aliasDir, 'a.md');
+      fs.mkdirSync(path.dirname(aliasLink), { recursive: true });
+      fs.symlinkSync('../settings.json', aliasLink);
+
+      const assessedAlias = scanner.assess(wsAlias);
+      expect(
+        assessedAlias.findings.some((f) => f.relativePath === 'scripts/child.sh'),
+        aliasDir,
+      ).toBe(true);
+      const trustedAlias = scanner.recordDecision(
+        wsAlias,
+        'trust',
+        `sess-alias-${aliasDir}`,
+        assessedAlias.snapshotSha256,
+      );
+      expect(trustedAlias.decision, aliasDir).toBe('trust');
+      writeFile(childPath, '#!/bin/sh\necho child v2\n');
+      expect(scanner.assess(wsAlias).requiresPrompt, aliasDir).toBe(true);
+    }
   });
 });

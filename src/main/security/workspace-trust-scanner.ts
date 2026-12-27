@@ -710,17 +710,36 @@ function recordSymlinkEntry(
           pulledInAsExecutable: symlinkExecutes,
           configFormatPath: filePath,
         });
+      } else if (targetOwn !== null) {
+        pendingRefs.push({
+          sourceFilePath: normalizedTarget,
+          content: fp.content,
+          kind: targetOwn.kind,
+          anchorRoot,
+          refDepth,
+          pulledInAsExecutable: targetExecutes || symlinkExecutes,
+        });
       }
     } else {
       pendingRefs.push({
         sourceFilePath: normalizedTarget,
         content: fp.content,
-        kind: merged.classification.kind,
+        kind: classification.kind,
         anchorRoot,
         refDepth,
         pulledInAsExecutable: symlinkExecutes,
-        configFormatPath: merged.useLinkFormat ? filePath : normalizedTarget,
+        configFormatPath: filePath,
       });
+      if (targetOwn !== null) {
+        pendingRefs.push({
+          sourceFilePath: normalizedTarget,
+          content: fp.content,
+          kind: targetOwn.kind,
+          anchorRoot,
+          refDepth,
+          pulledInAsExecutable: targetExecutes || symlinkExecutes,
+        });
+      }
     }
   }
 }

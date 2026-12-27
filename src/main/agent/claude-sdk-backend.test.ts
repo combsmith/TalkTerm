@@ -1849,10 +1849,17 @@ describe('ClaudeSdkBackend', () => {
         () => ['/nonexistent-bundled'],
         () => ['project'],
         () => 'mary',
+        undefined,
+        (_sid, fp) => {
+          if (fp === null) {
+            throw new Error('sqlite write failed');
+          }
+        },
       );
 
       const events: AgentEvent[] = [];
       let revoked = false;
+      let revokeError: unknown = null;
       for await (const ev of backend.sendMessage('sess-revoke', 'run it', '/ws/revoke')) {
         events.push(ev);
         if (ev.type === 'confirm-request') {
@@ -1863,7 +1870,11 @@ describe('ClaudeSdkBackend', () => {
         }
         if (!revoked && permRequestId !== '' && questionRequestId !== '') {
           revoked = true;
-          backend.invalidateWorkspaceTrust('/ws/revoke');
+          try {
+            backend.invalidateWorkspaceTrust('/ws/revoke');
+          } catch (err: unknown) {
+            revokeError = err;
+          }
         }
       }
       if (permRequestId !== '') {
@@ -1874,6 +1885,7 @@ describe('ClaudeSdkBackend', () => {
       }
 
       const [permResult, questionResult] = await Promise.all([permPromise, questionPromise]);
+      expect(revokeError).toBeInstanceOf(Error);
       expect(permRequestId).not.toBe('');
       expect(questionRequestId).not.toBe('');
       expect(permResult).toMatchObject({

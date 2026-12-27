@@ -543,7 +543,6 @@ export class ClaudeSdkBackend implements AgentBackend {
         this.sdkSessionIds.delete(sessionId);
         this.sdkSessionFingerprints.delete(sessionId);
         this.sessionHistory.delete(sessionId);
-        this.onSdkSessionContext?.(sessionId, null);
       }
     }
     if (revokedSessions.size === 0) {
@@ -570,6 +569,9 @@ export class ClaudeSdkBackend implements AgentBackend {
       this.activeQuery?.interrupt().catch((err: unknown) => {
         console.debug('[SDK] Query interrupt after trust revocation failed:', err);
       });
+    }
+    for (const sessionId of revokedSessions) {
+      this.onSdkSessionContext?.(sessionId, null);
     }
   }
 

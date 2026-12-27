@@ -419,6 +419,19 @@ function tokenizeShellWords(input: string): TokenizeResult {
       }
       continue;
     }
+    if (ch === '\\' && i + 1 < input.length) {
+      const next = input.charAt(i + 1);
+      if (next === '\n' || next === '\r') {
+        i += next === '\r' && input.charAt(i + 2) === '\n' ? 2 : 1;
+        continue;
+      }
+      if (UNQUOTED_ESCAPES.has(next)) {
+        current += next;
+        hasContent = true;
+        i += 1;
+        continue;
+      }
+    }
     if (ch === '#' && !hasContent) {
       while (i + 1 < input.length && input.charAt(i + 1) !== '\n' && input.charAt(i + 1) !== '\r') {
         i += 1;
@@ -430,15 +443,6 @@ function tokenizeShellWords(input: string): TokenizeResult {
       hasQuotes = true;
       hasContent = true;
       continue;
-    }
-    if (ch === '\\' && i + 1 < input.length) {
-      const next = input.charAt(i + 1);
-      if (UNQUOTED_ESCAPES.has(next)) {
-        current += next;
-        hasContent = true;
-        i += 1;
-        continue;
-      }
     }
     if (SHELL_OPERATORS.has(ch)) {
       flush();
@@ -1203,6 +1207,36 @@ function hasUnquotedYamlKey(line: string): boolean {
   return colonIdx > 0 && /^[A-Za-z0-9_.-]+$/.test(candidate.slice(0, colonIdx).trim());
 }
 
+function advanceYamlFlowState(
+  state: { flowQuote: "'" | '"' | null; flowDepth: number },
+  chunk: string,
+): void {
+  for (let i = 0; i < chunk.length; i += 1) {
+    const ch = chunk.charAt(i);
+    if (state.flowQuote !== null) {
+      if (state.flowQuote === '"' && ch === '\\' && i + 1 < chunk.length) {
+        i += 1;
+        continue;
+      }
+      if (state.flowQuote === "'" && ch === "'" && chunk.charAt(i + 1) === "'") {
+        i += 1;
+        continue;
+      }
+      if (ch === state.flowQuote) {
+        state.flowQuote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      state.flowQuote = ch;
+    } else if (ch === '[') {
+      state.flowDepth += 1;
+    } else if (ch === ']') {
+      state.flowDepth = Math.max(0, state.flowDepth - 1);
+    }
+  }
+}
+
 function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
   let hasExecutableHooks = false;
   const commandValues: string[] = [];
@@ -1214,6 +1248,8 @@ function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
     flowKey: '',
     flowIndent: -1,
     flowBuffer: '',
+    flowQuote: null as "'" | '"' | null,
+    flowDepth: 0,
     scalarKey: '',
     scalarIndent: -1,
     scalarParts: [] as string[],
@@ -1319,6 +1355,9 @@ function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
       blockState.flowKey = key;
       blockState.flowIndent = currentIndent;
       blockState.flowBuffer = rest;
+      blockState.flowQuote = null;
+      blockState.flowDepth = 0;
+      advanceYamlFlowState(blockState, rest);
     }
   };
 
@@ -1348,9 +1387,14 @@ function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
         blockState.flowBuffer = '';
       } else {
         blockState.flowBuffer = `${blockState.flowBuffer} ${trimmed}`;
-        const items = parseYamlFlowSequence(blockState.flowBuffer);
-        if (items !== null) {
-          emitFlowItems(blockState.flowKey, items);
+        advanceYamlFlowState(blockState, trimmed);
+        if (blockState.flowQuote === null && blockState.flowDepth === 0) {
+          const items = parseYamlFlowSequence(blockState.flowBuffer);
+          if (items !== null) {
+            emitFlowItems(blockState.flowKey, items);
+          } else {
+            commandValues.push(unquoteYamlScalar(blockState.flowBuffer));
+          }
           blockState.flowKey = '';
           blockState.flowIndent = -1;
           blockState.flowBuffer = '';
