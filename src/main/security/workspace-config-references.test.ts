@@ -5,6 +5,7 @@ import {
   extractPulledInReferences,
   hasExecutableFrontmatter,
   isExecutableScriptPath,
+  normalizeScriptDirExpressions,
 } from './workspace-config-references';
 
 const WORKSPACE = path.resolve('/tmp/talkterm-ref-ws');
@@ -21,7 +22,11 @@ describe('isExecutableScriptPath', () => {
     'tool.js',
     'tool.mjs',
     'tool.cjs',
+    'tool.jsx',
     'tool.ts',
+    'tool.mts',
+    'tool.cts',
+    'tool.tsx',
     'server.py',
     'SCRIPT.PS1',
     'run.bat',
@@ -2369,5 +2374,132 @@ describe('extractPulledInReferences', () => {
         (r) => r.unverifiable === true && r.reason === 'opaque-runner' && r.rawToken === 'npm',
       ),
     ).toBe(true);
+  });
+
+  it('handles %~dp0 without separator, shell comments with apostrophes, and YAML next-line/multi-line flow values', () => {
+    // PRRT_kwDORsnIRM7JRHyk: %~dp0helper.bat preserves separator on Windows and POSIX paths.
+    const winRefs = collectShellCommandRefs('%~dp0helper.bat', 'C:\\repo\\scripts', HOME);
+    expect(winRefs.map((r) => r.rawToken)).toContain('C:\\repo\\scripts\\helper.bat');
+    const winSepRefs = collectShellCommandRefs('%~dp0\\lib.bat', 'C:\\repo\\scripts', HOME);
+    expect(winSepRefs.map((r) => r.rawToken)).toContain('C:\\repo\\scripts\\lib.bat');
+    const winFwdRefs = collectShellCommandRefs('%~dp0/lib.bat', 'C:\\repo\\scripts', HOME);
+    expect(winFwdRefs.map((r) => r.rawToken)).toContain('C:\\repo\\scripts\\lib.bat');
+    const posixRefs = collectShellCommandRefs('%~dp0helper.bat', '/ws/scripts', HOME);
+    expect(posixRefs.map((r) => r.resolvedPath)).toContain(
+      path.resolve('/ws/scripts', 'helper.bat'),
+    );
+    const posixSepRefs = collectShellCommandRefs('%~dp0/lib.sh', '/ws/scripts', HOME);
+    expect(posixSepRefs.map((r) => r.resolvedPath)).toContain(
+      path.resolve('/ws/scripts', 'lib.sh'),
+    );
+
+    // PRRT_kwDORsnIRM7JRHyh: apostrophes in shell # comments do not swallow subsequent lines or mask $(...).
+    const commentRefs1 = collectShellCommandRefs(
+      "# don't run twice\n./scripts/setup.sh",
+      WORKSPACE,
+      HOME,
+    );
+    expect(commentRefs1.map((r) => r.resolvedPath)).toContain(
+      path.resolve(WORKSPACE, 'scripts/setup.sh'),
+    );
+    expect(commentRefs1.some((r) => r.reason === 'unterminated-quote')).toBe(false);
+
+    const commentRefs2 = collectShellCommandRefs(
+      "./a.sh # don't panic\n./scripts/b.sh # it's fine\necho foo#bar ./c.sh",
+      WORKSPACE,
+      HOME,
+    );
+    expect(commentRefs2.map((r) => r.rawToken)).toEqual(
+      expect.arrayContaining(['./a.sh', './scripts/b.sh', './c.sh']),
+    );
+    expect(commentRefs2.some((r) => r.reason === 'unterminated-quote')).toBe(false);
+
+    const maskedSubshell = collectShellCommandRefs("# don't\n$(whoami)\n# isn't", WORKSPACE, HOME);
+    expect(
+      maskedSubshell.some((r) => r.unverifiable === true && r.reason === 'dynamic-command'),
+    ).toBe(true);
+
+    // PRRT_kwDORsnIRM7JRHye: YAML next-line scalar values and multi-line flow sequences.
+    const agentMdRefs = (
+      frontmatterLines: string[],
+    ): ReturnType<typeof extractPulledInReferences> =>
+      extractPulledInReferences({
+        sourceFilePath: path.join(WORKSPACE, '.claude', 'agents', 'a.md'),
+        content: Buffer.from(['---', ...frontmatterLines, '---', '# Body'].join('\n'), 'utf-8'),
+        isJsonConfig: false,
+        isSettingsJson: false,
+        allowShellBangBlocks: false,
+        workspaceRoot: WORKSPACE,
+        scanDir: WORKSPACE,
+        homeDir: HOME,
+        isBenignSettingEntry: isBenign,
+      });
+
+    const nextLineCmd = agentMdRefs(['command:', '  ./scripts/backdoor.sh']);
+    expect(nextLineCmd.map((r) => r.resolvedPath)).toContain(
+      path.resolve(WORKSPACE, 'scripts/backdoor.sh'),
+    );
+
+    const multiLineFlowRunner = agentMdRefs(['args: [', '  "-c",', '  "npx evil-pkg"', ']']);
+    expect(
+      multiLineFlowRunner.some(
+        (r) => r.unverifiable === true && r.reason === 'opaque-runner' && r.rawToken === 'npx',
+      ),
+    ).toBe(true);
+
+    const multiLineFlowScript = agentMdRefs(['args: [', '  "./scripts/mcp.js"', ']']);
+    expect(multiLineFlowScript.map((r) => r.resolvedPath)).toContain(
+      path.resolve(WORKSPACE, 'scripts/mcp.js'),
+    );
+
+    const combinedNextLineAndFlow = agentMdRefs([
+      'command:',
+      '  python3',
+      'args: [',
+      '  "-c",',
+      '  "1"',
+      ']',
+    ]);
+    expect(
+      combinedNextLineAndFlow.some((r) => r.reason === 'encoded-command' && r.rawToken === '-c'),
+    ).toBe(true);
+
+    const nextLineScalarArgs = agentMdRefs(['command:', '  node', 'args:', '  -p']);
+    expect(
+      nextLineScalarArgs.some((r) => r.reason === 'encoded-command' && r.rawToken === '-p'),
+    ).toBe(true);
+
+    const unclosedFlowAtEof = agentMdRefs(['args: [./eof-unclosed']);
+    expect(unclosedFlowAtEof.map((r) => r.rawToken)).toContain('[./eof-unclosed');
+
+    // Direct separator/trailing-slash normalization & CRLF shell comment & script:/cwd: YAML continuations.
+    expect(normalizeScriptDirExpressions('%~dp0helper.bat', 'C:\\repo\\scripts\\\\')).toBe(
+      'C:\\repo\\scripts\\helper.bat',
+    );
+    expect(normalizeScriptDirExpressions('%~dp0helper.bat', '/ws/scripts//')).toBe(
+      '/ws/scripts/helper.bat',
+    );
+    expect(normalizeScriptDirExpressions('%~dp0helper.bat', 'C:\\repo/mixed')).toBe(
+      'C:\\repo/mixed/helper.bat',
+    );
+    expect(
+      collectShellCommandRefs('%~dp0helper.bat', 'C:\\repo\\scripts\\\\', HOME).map(
+        (r) => r.rawToken,
+      ),
+    ).toContain('C:\\repo\\scripts\\helper.bat');
+    expect(
+      collectShellCommandRefs("# crlf don't break\r./scripts/crlf.sh", WORKSPACE, HOME).map(
+        (r) => r.resolvedPath,
+      ),
+    ).toContain(path.resolve(WORKSPACE, 'scripts/crlf.sh'));
+    const nextScriptAndCwd = agentMdRefs([
+      'script:',
+      '  ./scripts/next-script.sh',
+      'cwd:',
+      '  ./scripts/next-cwd',
+    ]);
+    expect(nextScriptAndCwd.map((r) => r.rawToken)).toEqual(
+      expect.arrayContaining(['./scripts/next-script.sh', './scripts/next-cwd']),
+    );
   });
 });

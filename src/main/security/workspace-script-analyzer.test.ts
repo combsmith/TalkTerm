@@ -2,7 +2,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { SCRIPT_DIR_PLACEHOLDER, type PulledInReference } from './workspace-config-references';
+import {
+  collectShellCommandRefs,
+  SCRIPT_DIR_PLACEHOLDER,
+  type PulledInReference,
+} from './workspace-config-references';
 import { extractScriptLoadedReferences, isAnalyzableScript } from './workspace-script-analyzer';
 
 describe('isAnalyzableScript', () => {
@@ -276,14 +280,22 @@ describe('extractScriptLoadedReferences', () => {
       '.js',
       '.mjs',
       '.cjs',
+      '.jsx',
       '.ts',
+      '.mts',
+      '.cts',
+      '.tsx',
       '.json',
       '/index.js',
       '/index.mjs',
       '/index.cjs',
+      '/index.jsx',
       '/index.ts',
+      '/index.mts',
+      '/index.cts',
+      '/index.tsx',
     ];
-    for (const ext of ['.js', '.mjs', '.cjs', '.ts']) {
+    for (const ext of ['.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx']) {
       const refs = extractScriptLoadedReferences({
         sourceFilePath: path.join(workspaceDir, `entry${ext}`),
         content: Buffer.from("import './mod';\n", 'utf-8'),
@@ -947,5 +959,337 @@ describe('extractScriptLoadedReferences', () => {
     expect(Date.now() - startMs).toBeLessThan(1000);
     expect(bombSeen).not.toContain('./never-reached.sh');
     expect(bombRes.some((r) => r.unverifiable === true && r.reason === 'dynamic-load')).toBe(true);
+  });
+
+  it('handles .mts/.cts/.jsx/.tsx, unknown script fail-closed, multi-segment path.join, and Python subprocess/os calls', () => {
+    const dummyShellCollector = (
+      commandText: string,
+      primaryBaseDir: string,
+      homeDirArg: string,
+    ): PulledInReference[] => collectShellCommandRefs(commandText, primaryBaseDir, homeDirArg);
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'talkterm-round6b-analyzer-'));
+    try {
+      // PRRT_kwDORsnIRM7JRHyr: .mts/.cts/.jsx/.tsx analyzed as JS, unknown extensions/shebangs fail closed.
+      const mtsRefs = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'run.mts'),
+        content: Buffer.from("import x from 'evil-pkg';\neval(process.env.X);\n", 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(
+        mtsRefs.some((r) => r.reason === 'external-package' && r.rawToken === 'evil-pkg'),
+      ).toBe(true);
+      expect(mtsRefs.some((r) => r.reason === 'dynamic-load')).toBe(true);
+
+      const rubyExtRefs = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'run.rb'),
+        content: Buffer.from("system('echo hi')\n", 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(
+        rubyExtRefs.some((r) => r.unverifiable === true && r.reason === 'unsupported-script'),
+      ).toBe(true);
+
+      const rubyShebangRefs = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'run-rb'),
+        content: Buffer.from("#!/usr/bin/env ruby\nsystem('echo hi')\n", 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(
+        rubyShebangRefs.some((r) => r.unverifiable === true && r.reason === 'unsupported-script'),
+      ).toBe(true);
+
+      const shShebangRefs = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'run-ash'),
+        content: Buffer.from('#!/usr/bin/env ash\n./lib/ok.sh\n', 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(shShebangRefs.map((r) => r.resolvedPath)).toContain(path.resolve(ws, 'lib/ok.sh'));
+
+      // PRRT_kwDORsnIRM7JRHym: multi-segment path.join / path.resolve + dynamic args.
+      const hookDir = path.join(ws, '.claude', 'hooks');
+      const joinRefs = extractScriptLoadedReferences({
+        sourceFilePath: path.join(hookDir, 'run.js'),
+        content: Buffer.from(
+          [
+            "require(path.join(__dirname, 'lib', 'helper.js'));",
+            "require(path.join(__dirname, '..', '..', 'scripts', 'helper.js'));",
+            "import(path.resolve(import.meta.dirname, 'a', 'b.mts'));",
+          ].join('\n'),
+          'utf-8',
+        ),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(joinRefs.map((r) => r.resolvedPath)).toEqual(
+        expect.arrayContaining([
+          path.join(hookDir, 'lib', 'helper.js'),
+          path.join(ws, 'scripts', 'helper.js'),
+          path.join(hookDir, 'a', 'b.mts'),
+        ]),
+      );
+
+      const dynJoinRefs = extractScriptLoadedReferences({
+        sourceFilePath: path.join(hookDir, 'dyn-join.js'),
+        content: Buffer.from("require(path.join(__dirname, 'lib', dynamicVar));\n", 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(dynJoinRefs.some((r) => r.unverifiable === true && r.reason === 'dynamic-load')).toBe(
+        true,
+      );
+
+      const nonFirstDirnameRefs = extractScriptLoadedReferences({
+        sourceFilePath: path.join(hookDir, 'nested-dirname.js'),
+        content: Buffer.from("path.join(prefix, __dirname, 'a.js');\n", 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(
+        nonFirstDirnameRefs.some((r) => r.unverifiable === true && r.reason === 'dynamic-load'),
+      ).toBe(true);
+
+      // PRRT_kwDORsnIRM7JRHyu: Python subprocess and os process calls.
+      const pyRefs = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'hook.py'),
+        content: Buffer.from(
+          [
+            'import subprocess as sp',
+            'from subprocess import check_call as cc',
+            'import os as _os',
+            'from os import system, execvp, spawnv',
+            "sp.run(['bash', './scripts/deploy.sh'])",
+            "cc(('./scripts/a.sh', '--flag',))",
+            "sp.Popen('./scripts/b.sh', shell=True)",
+            "system('./scripts/c.sh')",
+            "execvp('bash', ['bash', './scripts/d.sh'])",
+            "spawnv(_os.P_WAIT, './scripts/e.sh', ['./scripts/e.sh'])",
+            "_os.execl('./scripts/f.sh', './scripts/f.sh', '--ok')",
+          ].join('\n'),
+          'utf-8',
+        ),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(pyRefs.map((r) => r.resolvedPath)).toEqual(
+        expect.arrayContaining([
+          path.resolve(ws, 'scripts/deploy.sh'),
+          path.resolve(ws, 'scripts/a.sh'),
+          path.resolve(ws, 'scripts/b.sh'),
+          path.resolve(ws, 'scripts/c.sh'),
+          path.resolve(ws, 'scripts/d.sh'),
+          path.resolve(ws, 'scripts/e.sh'),
+          path.resolve(ws, 'scripts/f.sh'),
+        ]),
+      );
+
+      for (const snippet of [
+        'import subprocess\nsubprocess.run(f"./scripts/{name}.sh")',
+        "import subprocess\nsubprocess.run(['./ok.sh'], cwd='/tmp')",
+        'import subprocess\nsubprocess.run(*cmd_args)',
+        'from subprocess import *\ngetoutput(user_cmd)',
+        "import subprocess\nsubprocess.run(['./ok.sh'], shell=is_shell)",
+        'import os\nos.system(cmd_var)',
+        "import os\nos.execve('./a.sh', ['./a.sh'], {})",
+        "import os\nos.execvp(dyn_prog, ['x'])",
+        "import os\nos.execvp('bash', dyn_argv)",
+        "import os\nos.execl('./a.sh', dyn_arg)",
+        "import subprocess\nsubprocess.run('''./triple.sh''')",
+        'import subprocess\nsubprocess.run("""./triple2.sh""")',
+        'import subprocess\nsubprocess.run([])',
+        'import subprocess\nsubprocess.run(unclosed',
+        "import os\nos.execle('./e.sh', './e.sh', '--flag', {})",
+        'import os\nos.system()',
+      ]) {
+        const res = extractScriptLoadedReferences({
+          sourceFilePath: path.join(ws, 'dyn.py'),
+          content: Buffer.from(snippet, 'utf-8'),
+          scanDir: ws,
+          homeDir: ws,
+          collectShellCommandRefs: dummyShellCollector,
+        });
+        expect(
+          res.some((r) => r.unverifiable === true && r.reason === 'dynamic-load'),
+          snippet,
+        ).toBe(true);
+      }
+
+      // Safe keyword args (shell=True/False, check=True), trailing commas, aliasless imports,
+      // from-import aliases, keyword args=/cmd=, spawnl, posix_spawn.
+      const pyClean = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'clean.py'),
+        content: Buffer.from(
+          [
+            'import subprocess',
+            'from subprocess import run as r, call',
+            'from os import system as sys_exec',
+            'import os',
+            "subprocess.call(['./sub-plain.sh'], shell=True, check=True,)",
+            "r(['./r.sh'], shell=False)",
+            "call(args=['./kw-arg.sh'],)",
+            "sys_exec(cmd='./se.sh')",
+            "os.spawnl(os.P_WAIT, './sp-l.sh', './sp-l.sh', '--x')",
+            "os.posix_spawn('./ps.sh', ['./ps.sh', '--x'])",
+          ].join('\n'),
+          'utf-8',
+        ),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(pyClean.some((r) => r.reason === 'dynamic-load')).toBe(false);
+      expect(pyClean.map((r) => r.resolvedPath)).toEqual(
+        expect.arrayContaining([
+          path.resolve(ws, 'sub-plain.sh'),
+          path.resolve(ws, 'r.sh'),
+          path.resolve(ws, 'kw-arg.sh'),
+          path.resolve(ws, 'se.sh'),
+          path.resolve(ws, 'sp-l.sh'),
+          path.resolve(ws, 'ps.sh'),
+        ]),
+      );
+
+      // Escaped quotes inside JS, Python, and shell strings with comment markers.
+      const jsEsc = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'esc-str.js'),
+        content: Buffer.from(
+          "const a = \"x\\\" // keep\"; const b = 'y\\' /* keep */'; const c = `z\\` // keep`;\nrequire('./after-esc.js');\n",
+          'utf-8',
+        ),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(jsEsc.map((r) => r.resolvedPath)).toContain(path.resolve(ws, 'after-esc.js'));
+
+      const pyEsc = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'esc-str.py'),
+        content: Buffer.from(
+          "a = \"x\\\" # keep\"; b = 'y\\' # keep'\nimport os\nos.system('./py-esc.sh')\n",
+          'utf-8',
+        ),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(pyEsc.map((r) => r.resolvedPath)).toContain(path.resolve(ws, 'py-esc.sh'));
+
+      // Unclosed / budget-exhausted scans on path.join( and subprocess.run(.
+      const jsJoinBomb = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'join-bomb.js'),
+        content: Buffer.from(
+          `const s = "${'path.join('.repeat(15_000)}"; path.join(__dirname, 'never.js');`,
+          'utf-8',
+        ),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(jsJoinBomb.some((r) => r.reason === 'dynamic-load')).toBe(true);
+      expect(jsJoinBomb.some((r) => r.rawToken === 'never.js')).toBe(false);
+
+      const pyBomb = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'py-bomb.py'),
+        content: Buffer.from(
+          `import subprocess\ns = "${'subprocess.run('.repeat(15_000)}"\nsubprocess.run('./never.sh')\n`,
+          'utf-8',
+        ),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(pyBomb.some((r) => r.reason === 'dynamic-load')).toBe(true);
+      expect(pyBomb.some((r) => r.rawToken === './never.sh')).toBe(false);
+
+      // Kill remaining mutant gaps in path.join empty segments, Python sequence delimiters,
+      // getoutput list rejection, empty subprocess.run(), trailing `as`, and tab-separated from-imports.
+      const emptyJoin = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'empty-join.js'),
+        content: Buffer.from(
+          "path.join(__dirname, '');\npath.join(__dirname, '', 'nested.js');\nspawn('ls', ['-l'], 'bad-third');\n",
+          'utf-8',
+        ),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(emptyJoin.map((r) => r.resolvedPath)).toContain(path.join(ws, 'nested.js'));
+      expect(emptyJoin.some((r) => r.resolvedPath === ws && r.unverifiable !== true)).toBe(false);
+      expect(emptyJoin.some((r) => r.unverifiable === true && r.reason === 'dynamic-load')).toBe(
+        true,
+      );
+
+      for (const badPy of [
+        'import subprocess\nsubprocess.run()',
+        "import subprocess\nsubprocess.run(['./a.sh')",
+        "import subprocess\nsubprocess.run(('./a.sh'])",
+        "import subprocess\nsubprocess.run(['./a.sh', )",
+        'import subprocess\nsubprocess.run(123)',
+        "from subprocess import getoutput\ngetoutput(['./bad.sh'])",
+        "from subprocess import getstatusoutput\ngetstatusoutput(['./bad.sh'])",
+        "import subprocess\nsubprocess.run(['./ok.sh'], shell=True, cwd='.')",
+      ]) {
+        const res = extractScriptLoadedReferences({
+          sourceFilePath: path.join(ws, 'bad-seq.py'),
+          content: Buffer.from(badPy, 'utf-8'),
+          scanDir: ws,
+          homeDir: ws,
+          collectShellCommandRefs: dummyShellCollector,
+        });
+        expect(
+          res.some((r) => r.unverifiable === true && r.reason === 'dynamic-load'),
+          badPy,
+        ).toBe(true);
+      }
+
+      fs.writeFileSync(path.join(ws, 'tab_mod.py'), 'x = 1\n', 'utf-8');
+      const tabPy = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'tab-import.py'),
+        content: Buffer.from(
+          [
+            'from\ttab_mod\timport\tx',
+            'from foo bar',
+            'from foo import',
+            'import subprocess as',
+            "subprocess.run(['./after-trailing-as.sh'])",
+          ].join('\n'),
+          'utf-8',
+        ),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(tabPy.map((r) => r.resolvedPath)).toEqual(
+        expect.arrayContaining([
+          path.join(ws, 'tab_mod.py'),
+          path.resolve(ws, 'after-trailing-as.sh'),
+        ]),
+      );
+
+      const unknownImportFn = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'unknown-fn.py'),
+        content: Buffer.from(
+          "from subprocess import , bogus\nbogus('./not-tracked.sh')\n",
+          'utf-8',
+        ),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(unknownImportFn.some((r) => r.rawToken === './not-tracked.sh')).toBe(false);
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
   });
 });

@@ -30,7 +30,11 @@ const SCRIPT_EXTENSIONS = new Set([
   '.js',
   '.mjs',
   '.cjs',
+  '.jsx',
   '.ts',
+  '.mts',
+  '.cts',
+  '.tsx',
   '.py',
   '.ps1',
   '.bat',
@@ -210,7 +214,6 @@ const SCRIPT_DIR_PATTERNS = [
   /\$\{0%\/\*\}/g,
   /\$\{BASH_SOURCE(?:\[0\])?%\/\*\}/g,
   /\$PSScriptRoot/gi,
-  /%~dp0/gi,
 ];
 const EXECUTABLE_YAML_KEYS = new Set(['hooks', 'mcpservers', 'command', 'args', 'script', 'cwd']);
 
@@ -352,6 +355,10 @@ export function normalizeScriptDirExpressions(input: string, scriptDir: string):
   for (const pattern of SCRIPT_DIR_PATTERNS) {
     result = result.replace(pattern, scriptDir);
   }
+  const sep = scriptDir.includes('\\') && !scriptDir.includes('/') ? '\\' : '/';
+  const trimmedDir = scriptDir.replace(/[\\/]+$/, '');
+  result = result.replace(/%~dp0(?![\\/\s"';|&()<>]|$)/gi, `${trimmedDir}${sep}`);
+  result = result.replace(/%~dp0/gi, scriptDir);
   return result;
 }
 
@@ -409,6 +416,12 @@ function tokenizeShellWords(input: string): TokenizeResult {
         if (quote === '"') {
           expandable += ch;
         }
+      }
+      continue;
+    }
+    if (ch === '#' && !hasContent) {
+      while (i + 1 < input.length && input.charAt(i + 1) !== '\n' && input.charAt(i + 1) !== '\r') {
+        i += 1;
       }
       continue;
     }
@@ -551,7 +564,8 @@ function pushUnverifiable(
   });
 }
 
-const QUOTED_OR_ESCAPED_SUBSHELL_SCAN = /'[^']*'|\\[\s\S]|"((?:\\[\s\S]|[^"\\])*)"/g;
+const QUOTED_OR_ESCAPED_SUBSHELL_SCAN =
+  /'[^']*'|\\[\s\S]|"((?:\\[\s\S]|[^"\\])*)"|(?:^|[\s;|&()])#[^\r\n]*/g;
 
 function hasUnquotedSubshellOrBacktick(input: string): boolean {
   const stripped = input.replace(
@@ -585,8 +599,13 @@ function collectCommandReferencesInternal(
   fallbackBaseDir: string | undefined,
   recursionDepth: number,
 ): void {
+  const primaryUsesBackslash = primaryBaseDir.includes('\\') && !primaryBaseDir.includes('/');
+  const trimmedPrimary = primaryBaseDir.replace(/[\\/]+$/, '');
   const restoreScriptDir = (value: string): string =>
-    value.replaceAll(SCRIPT_DIR_PLACEHOLDER, primaryBaseDir);
+    (primaryUsesBackslash
+      ? value.replaceAll(`${SCRIPT_DIR_PLACEHOLDER}/`, `${trimmedPrimary}\\`)
+      : value
+    ).replaceAll(SCRIPT_DIR_PLACEHOLDER, primaryBaseDir);
   if (recursionDepth > 4) {
     pushUnverifiable(
       out,
@@ -1164,16 +1183,54 @@ function parseYamlFlowSequence(raw: string): string[] | null {
   return items;
 }
 
+const SCALAR_CONTINUATION_YAML_KEYS = new Set(['command', 'args', 'script', 'cwd']);
+
+function hasUnquotedYamlKey(line: string): boolean {
+  const trimmed = line.trim();
+  const candidate = trimmed.startsWith('- ') ? trimmed.slice(2).trim() : trimmed;
+  if (
+    candidate === '' ||
+    candidate.startsWith('[') ||
+    candidate.startsWith(']') ||
+    candidate.startsWith('"') ||
+    candidate.startsWith("'") ||
+    URL_PATTERN.test(candidate) ||
+    WINDOWS_DRIVE_PATTERN.test(candidate)
+  ) {
+    return false;
+  }
+  const colonIdx = candidate.indexOf(':');
+  return colonIdx > 0 && /^[A-Za-z0-9_.-]+$/.test(candidate.slice(0, colonIdx).trim());
+}
+
 function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
   let hasExecutableHooks = false;
   const commandValues: string[] = [];
   let activeTopKey = '';
-  const blockState = { inExecBlock: false, blockIndent: -1, argsListIndent: -1 };
+  const blockState = {
+    inExecBlock: false,
+    blockIndent: -1,
+    argsListIndent: -1,
+    flowKey: '',
+    flowIndent: -1,
+    flowBuffer: '',
+    scalarKey: '',
+    scalarIndent: -1,
+    scalarParts: [] as string[],
+  };
   let lastCommandScalar = '';
   let pendingArgsItems: string[] = [];
 
   const formatYamlArg = (item: string): string =>
     unquoteYamlScalar(item) !== item || !/\s/.test(item) ? item : JSON.stringify(item);
+
+  const emitFlowItems = (key: string, items: string[]): void => {
+    const formattedArgs = items.map(formatYamlArg).join(' ');
+    commandValues.push(formattedArgs);
+    if (key === 'args' && lastCommandScalar !== '' && formattedArgs !== '') {
+      commandValues.push(`${lastCommandScalar} ${formattedArgs}`);
+    }
+  };
 
   const flushArgsList = (): void => {
     if (blockState.argsListIndent >= 0 && lastCommandScalar !== '' && pendingArgsItems.length > 0) {
@@ -1183,10 +1240,32 @@ function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
     pendingArgsItems = [];
   };
 
-  const handleExecKey = (key: string, rest: string): 'exec' | 'args' | 'none' => {
+  const flushPendingScalar = (): void => {
+    if (blockState.scalarIndent >= 0 && blockState.scalarParts.length > 0) {
+      const joined = blockState.scalarParts.join(' ');
+      const scalar = unquoteYamlScalar(joined);
+      if (blockState.scalarKey === 'command') {
+        lastCommandScalar = scalar;
+      } else if (blockState.scalarKey === 'args' && lastCommandScalar !== '') {
+        commandValues.push(`${lastCommandScalar} ${formatYamlArg(joined)}`);
+      }
+      commandValues.push(scalar);
+    }
+    blockState.scalarKey = '';
+    blockState.scalarIndent = -1;
+    blockState.scalarParts = [];
+  };
+
+  const handleExecKey = (
+    key: string,
+    rest: string,
+  ): 'exec' | 'args-or-scalar' | 'scalar' | 'flow' | 'none' => {
     if (!EXECUTABLE_YAML_KEYS.has(key) || rest === '' || isEmptyYamlValue(rest)) {
-      if (key === 'args' && rest === '') {
-        return 'args';
+      if (rest === '' && SCALAR_CONTINUATION_YAML_KEYS.has(key)) {
+        if (key === 'command') {
+          lastCommandScalar = '';
+        }
+        return key === 'args' ? 'args-or-scalar' : 'scalar';
       }
       if (key === 'command') {
         lastCommandScalar = '';
@@ -1201,12 +1280,11 @@ function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
     }
     const flowItems = parseYamlFlowSequence(rest);
     if (flowItems !== null) {
-      const formattedArgs = flowItems.map(formatYamlArg).join(' ');
-      commandValues.push(formattedArgs);
-      if (key === 'args' && lastCommandScalar !== '' && formattedArgs !== '') {
-        commandValues.push(`${lastCommandScalar} ${formattedArgs}`);
-      }
+      emitFlowItems(key, flowItems);
       return 'none';
+    }
+    if (rest.startsWith('[')) {
+      return 'flow';
     }
     const scalar = unquoteYamlScalar(rest);
     if (key === 'command') {
@@ -1218,13 +1296,29 @@ function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
     return 'none';
   };
 
-  const applyBlockMode = (mode: 'exec' | 'args' | 'none', currentIndent: number): void => {
+  const applyBlockMode = (
+    mode: 'exec' | 'args-or-scalar' | 'scalar' | 'flow' | 'none',
+    key: string,
+    rest: string,
+    currentIndent: number,
+  ): void => {
     if (mode === 'exec') {
       blockState.inExecBlock = true;
       blockState.blockIndent = currentIndent;
-    } else if (mode === 'args') {
+    } else if (mode === 'args-or-scalar') {
       blockState.argsListIndent = currentIndent;
       pendingArgsItems = [];
+      blockState.scalarKey = key;
+      blockState.scalarIndent = currentIndent;
+      blockState.scalarParts = [];
+    } else if (mode === 'scalar') {
+      blockState.scalarKey = key;
+      blockState.scalarIndent = currentIndent;
+      blockState.scalarParts = [];
+    } else if (mode === 'flow') {
+      blockState.flowKey = key;
+      blockState.flowIndent = currentIndent;
+      blockState.flowBuffer = rest;
     }
   };
 
@@ -1242,6 +1336,39 @@ function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
       blockState.inExecBlock = false;
       blockState.blockIndent = -1;
     }
+    if (blockState.flowKey !== '') {
+      if (
+        indent <= blockState.flowIndent &&
+        !trimmed.startsWith(']') &&
+        hasUnquotedYamlKey(trimmed)
+      ) {
+        commandValues.push(unquoteYamlScalar(blockState.flowBuffer));
+        blockState.flowKey = '';
+        blockState.flowIndent = -1;
+        blockState.flowBuffer = '';
+      } else {
+        blockState.flowBuffer = `${blockState.flowBuffer} ${trimmed}`;
+        const items = parseYamlFlowSequence(blockState.flowBuffer);
+        if (items !== null) {
+          emitFlowItems(blockState.flowKey, items);
+          blockState.flowKey = '';
+          blockState.flowIndent = -1;
+          blockState.flowBuffer = '';
+        }
+        continue;
+      }
+    }
+    if (blockState.scalarIndent >= 0) {
+      if (
+        indent > blockState.scalarIndent &&
+        !trimmed.startsWith('- ') &&
+        !hasUnquotedYamlKey(trimmed)
+      ) {
+        blockState.scalarParts.push(trimmed);
+        continue;
+      }
+      flushPendingScalar();
+    }
     if (blockState.argsListIndent >= 0 && indent <= blockState.argsListIndent) {
       flushArgsList();
     }
@@ -1258,7 +1385,7 @@ function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
         if ((key === 'hooks' || key === 'mcpservers') && !isEmptyYamlValue(rest)) {
           hasExecutableHooks = true;
         }
-        applyBlockMode(handleExecKey(key, rest), indent);
+        applyBlockMode(handleExecKey(key, rest), key, rest, indent);
       }
       continue;
     }
@@ -1272,7 +1399,7 @@ function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
       flushArgsList();
       const nestedKey = unquoteYamlScalar(listItem.slice(0, colonIdx)).toLowerCase();
       const rest = listItem.slice(colonIdx + 1).trim();
-      applyBlockMode(handleExecKey(nestedKey, rest), indent);
+      applyBlockMode(handleExecKey(nestedKey, rest), nestedKey, rest, indent);
     } else if (trimmed.startsWith('- ')) {
       if (blockState.argsListIndent >= 0) {
         pendingArgsItems.push(formatYamlArg(listItem));
@@ -1280,6 +1407,10 @@ function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
       commandValues.push(unquoteYamlScalar(listItem));
     }
   }
+  if (blockState.flowKey !== '') {
+    commandValues.push(unquoteYamlScalar(blockState.flowBuffer));
+  }
+  flushPendingScalar();
   flushArgsList();
 
   return { hasExecutableHooks, commandValues };

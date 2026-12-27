@@ -33,17 +33,26 @@ const NON_SCRIPT_DATA_EXTENSIONS = new Set([
   '.toml',
   '.env',
 ]);
-const JS_TS_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts']);
+const JS_TS_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx']);
+const SHELL_EXTENSIONS = new Set(['.sh', '.bash', '.zsh', '.bat', '.cmd', '.ps1']);
 const JS_PROBE_EXTENSIONS = [
   '.js',
   '.mjs',
   '.cjs',
+  '.jsx',
   '.ts',
+  '.mts',
+  '.cts',
+  '.tsx',
   '.json',
   '/index.js',
   '/index.mjs',
   '/index.cjs',
+  '/index.jsx',
   '/index.ts',
+  '/index.mts',
+  '/index.cts',
+  '/index.tsx',
 ];
 const PY_PROBE_EXTENSIONS = ['.py', '/__init__.py'];
 
@@ -108,8 +117,7 @@ const JS_DYNAMIC_EXEC_PATTERN = /\b(?:eval|Function)\s*\(|\bvm\.runIn[A-Za-z]+\s
 const JS_CHILD_PROCESS_CALL_PATTERN =
   /\b(exec|execSync|spawn|spawnSync|execFile|execFileSync|fork)\s*\(/g;
 const JS_DYNAMIC_IMPORT_PATTERN = /\b(?:require(?:\.resolve)?|import)\s*\(\s*(?![\s'"])/;
-const JS_PATH_JOIN_PATTERN =
-  /\bpath\.(?:join|resolve)\s*\(\s*(?:__dirname|import\.meta\.dirname)\s*,\s*(['"])([^'"]+)\1/g;
+const JS_PATH_CALL_PATTERN = /\bpath\.(?:join|resolve)\s*\(/g;
 const JS_NEW_URL_PATTERN = /\bnew\s+URL\s*\(\s*(['"])([^'"]+)\1\s*,\s*import\.meta\.url\s*\)/g;
 const PY_DYNAMIC_PATTERN = /\b(?:eval|exec|__import__|importlib\.import_module)\s*\(/;
 const PY_MODULE_CHARS_PATTERN = /^[A-Za-z0-9_.]+$/;
@@ -117,6 +125,40 @@ const PY_IMPORT_LIST_CHARS_PATTERN = /^[A-Za-z0-9_.,\s]+$/;
 const PY_PATHLIB_PATTERN = /Path\s*\(\s*__file__\s*\)\.parent\s*\/\s*(['"])([^'"]+)\1/g;
 const PY_OS_PATH_PATTERN =
   /os\.path\.join\s*\(\s*os\.path\.dirname\s*\(\s*__file__\s*\)\s*,\s*(['"])([^'"]+)\1/g;
+const PY_SUBPROCESS_FNS = new Set([
+  'run',
+  'Popen',
+  'call',
+  'check_call',
+  'check_output',
+  'getoutput',
+  'getstatusoutput',
+]);
+const PY_OS_EXEC_FNS = new Set([
+  'system',
+  'popen',
+  'execl',
+  'execle',
+  'execlp',
+  'execlpe',
+  'execv',
+  'execve',
+  'execvp',
+  'execvpe',
+  'spawnl',
+  'spawnle',
+  'spawnlp',
+  'spawnlpe',
+  'spawnv',
+  'spawnve',
+  'spawnvp',
+  'spawnvpe',
+  'posix_spawn',
+  'posix_spawnp',
+]);
+const PY_UNSAFE_SUBPROCESS_KW = new Set(['cwd', 'executable', 'env', 'preexec_fn']);
+const PY_KW_ARG_PATTERN = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)([\s\S]*)$/;
+const PY_CALL_PATTERN = /\b(?:([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
 
 function hasShebang(content: Buffer): boolean {
   return content.length >= 2 && content[0] === 0x23 && content[1] === 0x21;
@@ -134,7 +176,7 @@ export function isAnalyzableScript(
   return pulledInAsExecutable && !NON_SCRIPT_DATA_EXTENSIONS.has(ext);
 }
 
-function detectLanguage(filePath: string, text: string): 'js' | 'python' | 'shell' {
+function detectLanguage(filePath: string, text: string): 'js' | 'python' | 'shell' | 'unknown' {
   const ext = path.extname(filePath).toLowerCase();
   if (JS_TS_EXTENSIONS.has(ext)) {
     return 'js';
@@ -142,16 +184,23 @@ function detectLanguage(filePath: string, text: string): 'js' | 'python' | 'shel
   if (ext === '.py') {
     return 'python';
   }
+  if (SHELL_EXTENSIONS.has(ext)) {
+    return 'shell';
+  }
   if (text.startsWith('#!')) {
     const firstLine = text.slice(0, text.indexOf('\n') === -1 ? text.length : text.indexOf('\n'));
-    if (/\b(?:node|tsx|ts-node|bun|deno)\b/i.test(firstLine)) {
+    if (/\b(?:node|nodejs|tsx|ts-node|bun|deno)\b/i.test(firstLine)) {
       return 'js';
     }
-    if (/\bpython(?:3)?\b/i.test(firstLine)) {
+    if (/\bpython[0-9.]*\b/i.test(firstLine)) {
       return 'python';
     }
+    if (/\b(?:sh|bash|zsh|dash|ksh|ash|csh|tcsh|fish|pwsh|powershell)\b/i.test(firstLine)) {
+      return 'shell';
+    }
+    return 'unknown';
   }
-  return 'shell';
+  return ext === '' ? 'shell' : 'unknown';
 }
 
 const JS_STRING_OR_COMMENT_PATTERN =
@@ -512,6 +561,76 @@ function inspectJsChildProcessCalls(
   }
 }
 
+function inspectJsPathCalls(
+  options: AnalyzeScriptOptions,
+  stripped: string,
+  scriptDir: string,
+  out: PulledInReference[],
+  seen: Set<string>,
+): void {
+  const budget: ScanBudget = { remaining: Math.max(stripped.length * 2, 4096) };
+  JS_PATH_CALL_PATTERN.lastIndex = 0;
+  let match = JS_PATH_CALL_PATTERN.exec(stripped);
+  while (match !== null) {
+    const openParenIdx = stripped.indexOf('(', match.index);
+    const args = extractBalancedArgs(stripped, openParenIdx, budget);
+    if (args === null) {
+      pushUnverifiable(
+        out,
+        seen,
+        options.sourceFilePath,
+        path.basename(options.sourceFilePath),
+        'dynamic-load',
+      );
+      if (budget.remaining < 0) {
+        break;
+      }
+      match = JS_PATH_CALL_PATTERN.exec(stripped);
+      continue;
+    }
+    if (args.length >= 1) {
+      const first = (args[0] ?? '').trim();
+      if (first === '__dirname' || first === 'import.meta.dirname') {
+        const segments: string[] = [];
+        let dynamic = false;
+        for (const rawSeg of args.slice(1)) {
+          const parsed = parseQuotedJsString(rawSeg);
+          if (parsed === null) {
+            dynamic = true;
+            break;
+          }
+          segments.push(parsed);
+        }
+        if (dynamic) {
+          pushUnverifiable(
+            out,
+            seen,
+            options.sourceFilePath,
+            path.basename(options.sourceFilePath),
+            'dynamic-load',
+          );
+        } else if (segments.some((s) => s !== '')) {
+          pushUnique(out, seen, {
+            rawToken: segments.join('/'),
+            resolvedPath: path.resolve(scriptDir, ...segments),
+            executesCommands: true,
+            explicit: true,
+          });
+        }
+      } else if (args.some((a) => /\b__dirname\b|\bimport\.meta\.dirname\b/.test(a))) {
+        pushUnverifiable(
+          out,
+          seen,
+          options.sourceFilePath,
+          path.basename(options.sourceFilePath),
+          'dynamic-load',
+        );
+      }
+    }
+    match = JS_PATH_CALL_PATTERN.exec(stripped);
+  }
+}
+
 function analyzeJsScript(
   options: AnalyzeScriptOptions,
   text: string,
@@ -556,21 +675,21 @@ function analyzeJsScript(
     }
   }
 
-  for (const pattern of [JS_PATH_JOIN_PATTERN, JS_NEW_URL_PATTERN]) {
-    pattern.lastIndex = 0;
-    let match = pattern.exec(stripped);
-    while (match !== null) {
-      const target = match[2] ?? '';
-      if (target !== '') {
-        pushUnique(out, seen, {
-          rawToken: target,
-          resolvedPath: path.resolve(scriptDir, target),
-          executesCommands: true,
-          explicit: true,
-        });
-      }
-      match = pattern.exec(stripped);
+  inspectJsPathCalls(options, stripped, scriptDir, out, seen);
+
+  JS_NEW_URL_PATTERN.lastIndex = 0;
+  let urlMatch = JS_NEW_URL_PATTERN.exec(stripped);
+  while (urlMatch !== null) {
+    const target = urlMatch[2] ?? '';
+    if (target !== '') {
+      pushUnique(out, seen, {
+        rawToken: target,
+        resolvedPath: path.resolve(scriptDir, target),
+        executesCommands: true,
+        explicit: true,
+      });
     }
+    urlMatch = JS_NEW_URL_PATTERN.exec(stripped);
   }
 }
 
@@ -719,6 +838,233 @@ function recordNonRelativePythonImport(
   }
 }
 
+function parsePyStringSequence(expr: string): string[] | null {
+  const trimmed = expr.trim();
+  const isBracket = trimmed.startsWith('[') && trimmed.endsWith(']');
+  const isParen = trimmed.startsWith('(') && trimmed.endsWith(')');
+  if (!isBracket && !isParen) {
+    return null;
+  }
+  const parts = extractBalancedArgs(trimmed, 0);
+  if (parts === null) {
+    return null;
+  }
+  const nonTrailing =
+    parts.length > 0 && parts[parts.length - 1] === '' ? parts.slice(0, -1) : parts;
+  if (nonTrailing.length === 0) {
+    return null;
+  }
+  const result: string[] = [];
+  for (const part of nonTrailing) {
+    const parsed = parseQuotedJsString(part);
+    if (parsed === null) {
+      return null;
+    }
+    result.push(parsed);
+  }
+  return result;
+}
+
+function readPythonAlias(tokens: readonly string[], fallback: string): string {
+  const asIdx = tokens.indexOf('as');
+  return asIdx >= 0 && tokens[asIdx + 1] !== undefined ? (tokens[asIdx + 1] ?? fallback) : fallback;
+}
+
+function trackPythonAlias(rawClause: string, targetModule: string, aliases: Set<string>): void {
+  const tokens = rawClause.trim().split(/\s+/);
+  if (tokens[0] === targetModule) {
+    aliases.add(readPythonAlias(tokens, targetModule));
+  }
+}
+
+function recordPythonFromFns(
+  imported: string,
+  knownFns: ReadonlySet<string>,
+  targetFns: Map<string, string>,
+): void {
+  const parts = imported.split(',').map((p) => p.trim());
+  if (parts.includes('*')) {
+    for (const fn of knownFns) {
+      targetFns.set(fn, fn);
+    }
+    return;
+  }
+  for (const part of parts) {
+    const tokens = part.split(/\s+/);
+    const orig = tokens[0] ?? '';
+    if (knownFns.has(orig)) {
+      targetFns.set(readPythonAlias(tokens, orig), orig);
+    }
+  }
+}
+
+function inspectPythonProcessCalls(
+  options: AnalyzeScriptOptions,
+  cleaned: string,
+  scriptDir: string,
+  subprocessAliases: ReadonlySet<string>,
+  subprocessFns: ReadonlyMap<string, string>,
+  osAliases: ReadonlySet<string>,
+  osFns: ReadonlyMap<string, string>,
+  out: PulledInReference[],
+  seen: Set<string>,
+): void {
+  const markDynamic = (): void => {
+    pushUnverifiable(
+      out,
+      seen,
+      options.sourceFilePath,
+      path.basename(options.sourceFilePath),
+      'dynamic-load',
+    );
+  };
+  const collectCmd = (cmdText: string): void => {
+    for (const ref of options.collectShellCommandRefs(
+      cmdText,
+      scriptDir,
+      options.homeDir,
+      options.scanDir,
+    )) {
+      pushUnique(out, seen, ref);
+    }
+  };
+  const budget: ScanBudget = { remaining: Math.max(cleaned.length * 2, 4096) };
+  PY_CALL_PATTERN.lastIndex = 0;
+  let match = PY_CALL_PATTERN.exec(cleaned);
+  while (match !== null) {
+    const receiver = match[1];
+    const name = match[2] ?? '';
+    let category: 'subprocess' | 'os' | null = null;
+    let canonicalFn = name;
+    if (receiver !== undefined) {
+      if (subprocessAliases.has(receiver) && PY_SUBPROCESS_FNS.has(name)) {
+        category = 'subprocess';
+      } else if (osAliases.has(receiver) && PY_OS_EXEC_FNS.has(name)) {
+        category = 'os';
+      }
+    } else if (subprocessFns.has(name)) {
+      category = 'subprocess';
+      canonicalFn = subprocessFns.get(name) ?? name;
+    } else if (osFns.has(name)) {
+      category = 'os';
+      canonicalFn = osFns.get(name) ?? name;
+    }
+    if (category === null) {
+      match = PY_CALL_PATTERN.exec(cleaned);
+      continue;
+    }
+    const openParenIdx = cleaned.indexOf('(', match.index);
+    const rawArgs = extractBalancedArgs(cleaned, openParenIdx, budget);
+    if (rawArgs === null) {
+      markDynamic();
+      if (budget.remaining < 0) {
+        break;
+      }
+      match = PY_CALL_PATTERN.exec(cleaned);
+      continue;
+    }
+    const args =
+      rawArgs.length > 0 && rawArgs[rawArgs.length - 1] === '' ? rawArgs.slice(0, -1) : rawArgs;
+    const positional: string[] = [];
+    const keywords = new Map<string, string>();
+    let hasStar = false;
+    for (const rawArg of args) {
+      const trimmedArg = rawArg.trim();
+      if (trimmedArg.startsWith('*')) {
+        hasStar = true;
+        continue;
+      }
+      const kwMatch = PY_KW_ARG_PATTERN.exec(trimmedArg);
+      if (kwMatch !== null) {
+        keywords.set(kwMatch[1] ?? '', (kwMatch[2] ?? '').trim());
+      } else {
+        positional.push(trimmedArg);
+      }
+    }
+    if (hasStar) {
+      markDynamic();
+      match = PY_CALL_PATTERN.exec(cleaned);
+      continue;
+    }
+    if (category === 'subprocess') {
+      let unsafeKw = false;
+      for (const [k, v] of keywords.entries()) {
+        if (PY_UNSAFE_SUBPROCESS_KW.has(k) || (k === 'shell' && v !== 'True' && v !== 'False')) {
+          unsafeKw = true;
+        }
+      }
+      if (unsafeKw) {
+        markDynamic();
+      }
+      const cmdExpr = positional[0] ?? keywords.get('args');
+      const cmdStr = cmdExpr !== undefined ? parseQuotedJsString(cmdExpr) : null;
+      if (cmdStr !== null) {
+        collectCmd(cmdStr);
+      } else if (
+        cmdExpr !== undefined &&
+        canonicalFn !== 'getoutput' &&
+        canonicalFn !== 'getstatusoutput'
+      ) {
+        const seq = parsePyStringSequence(cmdExpr);
+        if (seq !== null) {
+          collectCmd(seq.map(quoteShellToken).join(' '));
+        } else {
+          markDynamic();
+        }
+      } else {
+        markDynamic();
+      }
+    } else if (canonicalFn === 'system' || canonicalFn === 'popen') {
+      const cmdExpr = positional[0] ?? keywords.get('command') ?? keywords.get('cmd');
+      const cmdStr = cmdExpr !== undefined ? parseQuotedJsString(cmdExpr) : null;
+      if (cmdStr !== null) {
+        collectCmd(cmdStr);
+      } else {
+        markDynamic();
+      }
+    } else {
+      const passesEnv = canonicalFn.endsWith('e');
+      if (passesEnv || keywords.size > 0) {
+        markDynamic();
+      }
+      const cmdOffset = canonicalFn.startsWith('spawn') ? 1 : 0;
+      const progExpr = positional[cmdOffset];
+      const prog = progExpr !== undefined ? parseQuotedJsString(progExpr) : null;
+      if (prog === null) {
+        markDynamic();
+      } else if (canonicalFn.includes('v') || canonicalFn.startsWith('posix_spawn')) {
+        const argvExpr = positional[cmdOffset + 1];
+        const argv = argvExpr !== undefined ? parsePyStringSequence(argvExpr) : null;
+        if (argv === null) {
+          markDynamic();
+        } else {
+          collectCmd([prog, ...argv.slice(1)].map(quoteShellToken).join(' '));
+        }
+      } else {
+        const variadicRaw = passesEnv
+          ? positional.slice(cmdOffset + 1, -1)
+          : positional.slice(cmdOffset + 1);
+        const parsedVar: string[] = [];
+        let ok = variadicRaw.length > 0;
+        for (const item of variadicRaw) {
+          const s = parseQuotedJsString(item);
+          if (s === null) {
+            ok = false;
+            break;
+          }
+          parsedVar.push(s);
+        }
+        if (!ok) {
+          markDynamic();
+        } else {
+          collectCmd([prog, ...parsedVar.slice(1)].map(quoteShellToken).join(' '));
+        }
+      }
+    }
+    match = PY_CALL_PATTERN.exec(cleaned);
+  }
+}
+
 function analyzePythonScript(
   options: AnalyzeScriptOptions,
   text: string,
@@ -728,6 +1074,10 @@ function analyzePythonScript(
   const scriptDir = path.dirname(options.sourceFilePath);
   const cleanedLines = text.split(/\r?\n/).map((line) => stripHashComments(line));
   const cleaned = cleanedLines.join('\n');
+  const subprocessAliases = new Set<string>(['subprocess']);
+  const osAliases = new Set<string>(['os']);
+  const subprocessFns = new Map<string, string>();
+  const osFns = new Map<string, string>();
 
   if (PY_DYNAMIC_PATTERN.test(cleaned)) {
     pushUnverifiable(
@@ -743,6 +1093,11 @@ function analyzePythonScript(
     const fromMatch = parsePythonFromImport(line);
     if (fromMatch !== null) {
       const { dots, mod, imported } = fromMatch;
+      if (dots.length === 0 && mod === 'subprocess') {
+        recordPythonFromFns(imported, PY_SUBPROCESS_FNS, subprocessFns);
+      } else if (dots.length === 0 && mod === 'os') {
+        recordPythonFromFns(imported, PY_OS_EXEC_FNS, osFns);
+      }
       const importedNames = imported
         .split(',')
         .map((part) => stripPythonAsAlias(part))
@@ -784,6 +1139,8 @@ function analyzePythonScript(
     const importList = parsePythonPlainImport(line);
     if (importList !== null) {
       for (const rawPart of importList.split(',')) {
+        trackPythonAlias(rawPart, 'subprocess', subprocessAliases);
+        trackPythonAlias(rawPart, 'os', osAliases);
         recordNonRelativePythonImport(
           stripPythonAsAlias(rawPart),
           [],
@@ -795,6 +1152,18 @@ function analyzePythonScript(
       }
     }
   }
+
+  inspectPythonProcessCalls(
+    options,
+    cleaned,
+    scriptDir,
+    subprocessAliases,
+    subprocessFns,
+    osAliases,
+    osFns,
+    out,
+    seen,
+  );
 
   for (const pattern of [PY_PATHLIB_PATTERN, PY_OS_PATH_PATTERN]) {
     pattern.lastIndex = 0;
@@ -833,8 +1202,16 @@ export function extractScriptLoadedReferences(options: AnalyzeScriptOptions): Pu
     analyzeJsScript(options, text, out, seen);
   } else if (language === 'python') {
     analyzePythonScript(options, text, out, seen);
-  } else {
+  } else if (language === 'shell') {
     analyzeShellScript(options, text, out, seen);
+  } else {
+    pushUnverifiable(
+      out,
+      seen,
+      options.sourceFilePath,
+      path.basename(options.sourceFilePath),
+      'unsupported-script',
+    );
   }
   return out;
 }

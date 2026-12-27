@@ -578,6 +578,66 @@ function isSettingsJsonPath(filePath: string): boolean {
   return base === 'settings.json' || base === 'settings.local.json';
 }
 
+const INSPECT_MODE_RANK: Record<InspectCommandsMode, number> = {
+  none: 0,
+  settings: 1,
+  always: 2,
+};
+
+const COMMAND_CAPABLE_KINDS: ReadonlySet<AgentConfigKind> = new Set([
+  'claude-settings-hooks',
+  'mcp-config',
+  'claude-skills',
+  'claude-agents',
+  'claude-commands',
+]);
+
+function classifyWorkspaceTarget(
+  targetPath: string,
+  anchorRoot: string,
+  resolvedWorkspace: string,
+): Classification | null {
+  const claudeDir = path.join(anchorRoot, '.claude');
+  if (targetPath !== claudeDir && isWithinPath(claudeDir, targetPath)) {
+    return classifyClaudePath(path.relative(claudeDir, targetPath).split(path.sep));
+  }
+  if (path.dirname(targetPath) === anchorRoot) {
+    return TOP_LEVEL_FILE_SPECS.get(path.basename(targetPath).toLowerCase()) ?? null;
+  }
+  if (
+    anchorRoot === resolvedWorkspace &&
+    isWithinPath(path.join(resolvedWorkspace, '_bmad'), targetPath)
+  ) {
+    return {
+      kind: 'agents-instructions',
+      inspectCommands: isExecutableScriptPath(targetPath) ? 'always' : 'none',
+    };
+  }
+  return null;
+}
+
+function mergeTargetAndLinkClassification(
+  targetOwn: Classification | null,
+  linkClass: Classification,
+): { readonly classification: Classification; readonly useLinkFormat: boolean } {
+  if (targetOwn === null) {
+    return { classification: linkClass, useLinkFormat: true };
+  }
+  const targetInspect = INSPECT_MODE_RANK[targetOwn.inspectCommands];
+  const linkInspect = INSPECT_MODE_RANK[linkClass.inspectCommands];
+  if (targetInspect > linkInspect) {
+    return { classification: targetOwn, useLinkFormat: false };
+  }
+  if (targetInspect === linkInspect) {
+    const targetKindRank = COMMAND_CAPABLE_KINDS.has(targetOwn.kind) ? 1 : 0;
+    const linkKindRank = COMMAND_CAPABLE_KINDS.has(linkClass.kind) ? 1 : 0;
+    if (targetKindRank >= linkKindRank) {
+      return { classification: targetOwn, useLinkFormat: false };
+    }
+  }
+  return { classification: linkClass, useLinkFormat: true };
+}
+
 function recordSymlinkEntry(
   filePath: string,
   linkTarget: string,
@@ -591,7 +651,26 @@ function recordSymlinkEntry(
   const failClosedExecutes = classification.inspectCommands !== 'none';
   const fp = fingerprintSymlink(filePath, linkTarget);
   const hasExecFrontmatter = fp.content !== undefined && hasExecutableFrontmatter(fp.content);
-  const symlinkExecutes = failClosedExecutes || hasExecFrontmatter;
+  const canonicalWorkspace = tryRealpath(ctx.resolvedWorkspace) ?? ctx.resolvedWorkspace;
+  const inWorkspace =
+    !fp.unverifiable &&
+    fp.canonicalTarget !== undefined &&
+    isWithinPath(canonicalWorkspace, fp.canonicalTarget);
+  const normalizedTarget =
+    fp.canonicalTarget !== undefined && inWorkspace
+      ? path.join(ctx.resolvedWorkspace, path.relative(canonicalWorkspace, fp.canonicalTarget))
+      : fp.canonicalTarget;
+  const targetOwn =
+    normalizedTarget !== undefined && inWorkspace
+      ? classifyWorkspaceTarget(normalizedTarget, anchorRoot, ctx.resolvedWorkspace)
+      : null;
+  const merged = mergeTargetAndLinkClassification(targetOwn, classification);
+  const targetExecutes =
+    fp.content !== undefined &&
+    (merged.classification.inspectCommands === 'always' ||
+      (merged.classification.inspectCommands === 'settings' &&
+        hasCommandCapableSettings(fp.content)));
+  const symlinkExecutes = failClosedExecutes || hasExecFrontmatter || targetExecutes;
   if (
     fp.unverifiable ||
     (enforceContainmentForSymlink && symlinkEscapesRoot(anchorRoot, filePath))
@@ -603,38 +682,44 @@ function recordSymlinkEntry(
     buildSentinelFinding(
       filePath,
       ctx.resolvedWorkspace,
-      classification.kind,
+      merged.classification.kind,
       fp.sentinel,
       symlinkExecutes,
       describeLinkedFinding(symlinkExecutes),
     ),
   );
-  if (!fp.unverifiable && fp.content !== undefined && fp.canonicalTarget !== undefined) {
-    const canonicalWorkspace = tryRealpath(ctx.resolvedWorkspace) ?? ctx.resolvedWorkspace;
-    const inWorkspace = isWithinPath(canonicalWorkspace, fp.canonicalTarget);
-    const normalizedTarget = inWorkspace
-      ? path.join(ctx.resolvedWorkspace, path.relative(canonicalWorkspace, fp.canonicalTarget))
-      : fp.canonicalTarget;
+  if (!fp.unverifiable && fp.content !== undefined && normalizedTarget !== undefined) {
     if (inWorkspace && !ctx.recordedPaths.has(normalizedTarget)) {
       recordCandidateFile(
         normalizedTarget,
-        classification,
+        merged.classification,
         anchorRoot,
         refDepth,
         ctx,
         pendingRefs,
         enforceContainmentForSymlink,
-        filePath,
+        merged.useLinkFormat ? filePath : undefined,
       );
+      if (!merged.useLinkFormat) {
+        pendingRefs.push({
+          sourceFilePath: normalizedTarget,
+          content: fp.content,
+          kind: classification.kind,
+          anchorRoot,
+          refDepth,
+          pulledInAsExecutable: symlinkExecutes,
+          configFormatPath: filePath,
+        });
+      }
     } else {
       pendingRefs.push({
         sourceFilePath: normalizedTarget,
         content: fp.content,
-        kind: classification.kind,
+        kind: merged.classification.kind,
         anchorRoot,
         refDepth,
         pulledInAsExecutable: symlinkExecutes,
-        configFormatPath: filePath,
+        configFormatPath: merged.useLinkFormat ? filePath : normalizedTarget,
       });
     }
   }
