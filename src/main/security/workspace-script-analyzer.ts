@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   isExecutableScriptPath,
   normalizeScriptDirExpressions,
+  SCRIPT_DIR_PLACEHOLDER,
   type PulledInReference,
 } from './workspace-config-references';
 
@@ -234,7 +235,10 @@ function analyzeShellScript(
   const staticVars = new Map<string, string>();
 
   for (const rawLine of text.split(/\r?\n/)) {
-    const line = normalizeScriptDirExpressions(stripShellComments(rawLine), scriptDirPosix).trim();
+    const line = normalizeScriptDirExpressions(
+      stripShellComments(rawLine),
+      SCRIPT_DIR_PLACEHOLDER,
+    ).trim();
     if (line === '') {
       continue;
     }
@@ -248,10 +252,13 @@ function analyzeShellScript(
           (rawVal.startsWith('"') && rawVal.endsWith('"')))
           ? rawVal.slice(1, -1)
           : rawVal;
-      staticVars.set(varName, unquoted);
+      staticVars.set(varName, unquoted.replaceAll(SCRIPT_DIR_PLACEHOLDER, scriptDirPosix));
       continue;
     }
-    const substituted = substituteStaticVars(line, staticVars);
+    const substituted = substituteStaticVars(line, staticVars).replaceAll(
+      scriptDirPosix,
+      SCRIPT_DIR_PLACEHOLDER,
+    );
     for (const ref of options.collectShellCommandRefs(
       substituted,
       scriptDir,

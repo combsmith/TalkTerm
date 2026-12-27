@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { PulledInReference } from './workspace-config-references';
+import { SCRIPT_DIR_PLACEHOLDER, type PulledInReference } from './workspace-config-references';
 import { extractScriptLoadedReferences, isAnalyzableScript } from './workspace-script-analyzer';
 
 describe('isAnalyzableScript', () => {
@@ -661,9 +661,9 @@ describe('extractScriptLoadedReferences', () => {
     });
     expect(seenShell).toContain('echo value#tag; . ./lib/common.sh');
     expect(seenShell).toContain('echo \\#escaped;');
-    expect(
-      seenShell.some((cmd) => cmd.includes(path.join(workspaceDir, 'scripts').replace(/\\/g, '/'))),
-    ).toBe(true);
+    expect(seenShell.some((cmd) => cmd.includes(`${SCRIPT_DIR_PLACEHOLDER}/lib/common.sh`))).toBe(
+      true,
+    );
     expect(shellRefs).toHaveLength(1);
 
     // PRRT_kwDORsnIRM7JOlFG: literal child_process calls are inspected & non-literal/cwd are flagged.

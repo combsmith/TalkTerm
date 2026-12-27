@@ -2136,4 +2136,50 @@ describe('WorkspaceTrustScanner', () => {
     expect(deepRefuse.requiresPrompt).toBe(true);
     expect(deepRefuse.decision).toBe('ignore');
   });
+
+  it('keeps script-dir paths intact when the workspace directory contains spaces', () => {
+    const spacedWs = path.join(tmpRoot, 'jane doe proj');
+    const hookScript = path.join(spacedWs, 'scripts', 'hook.sh');
+    const childScript = path.join(spacedWs, 'scripts', 'child.sh');
+    writeFile(childScript, '#!/bin/sh\necho child v1\n');
+    writeFile(
+      hookScript,
+      ['#!/bin/sh', 'SCRIPT_DIR="$(dirname "$0")"', 'source "$SCRIPT_DIR/child.sh"'].join('\n'),
+    );
+    writeFile(
+      path.join(spacedWs, '.claude', 'settings.json'),
+      JSON.stringify({ hooks: { PreToolUse: [{ command: './scripts/hook.sh' }] } }),
+    );
+    writeFile(
+      path.join(spacedWs, '.claude', 'agents', 'mcp.md'),
+      [
+        '---',
+        'name: spaced',
+        'mcpServers:',
+        '  local:',
+        '    command: node',
+        '    args: ["./scripts/child.sh"]',
+        '---',
+        '# Agent',
+      ].join('\n'),
+    );
+
+    const assessed = scanner.assess(spacedWs);
+    const relPaths = assessed.findings.map((f) => f.relativePath);
+    expect(relPaths).toContain('scripts/hook.sh');
+    expect(relPaths).toContain('scripts/child.sh');
+    expect(relPaths.some((p) => p.includes('unverifiable'))).toBe(false);
+
+    const trusted = scanner.recordDecision(
+      spacedWs,
+      'trust',
+      'sess-spaced-ws',
+      assessed.snapshotSha256,
+    );
+    expect(trusted.requiresPrompt).toBe(false);
+    expect(trusted.decision).toBe('trust');
+
+    writeFile(childScript, '#!/bin/sh\necho child v2\n');
+    expect(scanner.assess(spacedWs).requiresPrompt).toBe(true);
+  });
 });
