@@ -1165,7 +1165,7 @@ describe('extractScriptLoadedReferences', () => {
             "call(args=['./kw-arg.sh'],)",
             "sys_exec(cmd='./se.sh')",
             "os.spawnl(os.P_WAIT, './sp-l.sh', './sp-l.sh', '--x')",
-            "os.posix_spawn('./ps.sh', ['./ps.sh', '--x'])",
+            "os.spawnv(os.P_WAIT, './ps.sh', ['./ps.sh', '--x'])",
           ].join('\n'),
           'utf-8',
         ),
@@ -1355,7 +1355,6 @@ describe('extractScriptLoadedReferences', () => {
     for (const [label, body, expected] of [
       ['lf', 'echo value\\\n#tag; . ./child-lf.sh\n', 'child-lf.sh'],
       ['crlf', 'echo value\\\r\n#tag; . ./child-crlf.sh\n', 'child-crlf.sh'],
-      ['cr', 'echo value\\\r#tag; . ./child-cr.sh\n', 'child-cr.sh'],
       ['single-quote', "'val\\\n#notcomment' ; . ./sq.sh\n", 'sq.sh'],
       ['double-quote', '"val\\\n#notcomment" ; . ./dq.sh\n', 'dq.sh'],
       ['comment-trailing-bs', '# comment ending with \\\n. ./executed.sh\n', 'executed.sh'],
@@ -1381,12 +1380,12 @@ describe('extractScriptLoadedReferences', () => {
     });
     expect(escBackslashRes.map((r) => r.rawToken)).not.toContain('./ignored.sh');
 
-    // Kill splitLogicalShellLines CR/CRLF/LF continuation, comment, and EOF-backslash mutants.
+    // Kill splitLogicalShellLines CRLF/LF continuation, bare-CR literal, comment, and EOF-backslash mutants.
     const seenLogical: string[] = [];
     extractScriptLoadedReferences({
       sourceFilePath: path.join(ws, 'logical-lines.sh'),
       content: Buffer.from(
-        'echo a\\\r\nb; echo c\\\rd; echo e\\\nf\r\n# c1\r# c2\nA=1\rB=2\recho $A $B\\',
+        'echo a\\\r\nb; echo c\\\rd; echo e\\\nf\r\n# c1\rS=./benign.sh\nA=1\rB=2\recho $A $B\\',
         'utf-8',
       ),
       scanDir: ws,
@@ -1396,7 +1395,22 @@ describe('extractScriptLoadedReferences', () => {
         return collectShellCommandRefs(cmd, primary, home, fallback);
       },
     });
-    expect(seenLogical).toEqual(['echo ab; echo cd; echo ef', 'echo 1 2\\']);
+    expect(seenLogical).toEqual(['echo ab; echo c\\\rd; echo ef', 'A=1\rB=2\recho $A $B\\']);
+
+    // Bare CR does not split a line or end a comment, and backslash-CR is not a continuation.
+    const crPayloadRes = extractScriptLoadedReferences({
+      sourceFilePath: path.join(ws, 'cr-payload.sh'),
+      content: Buffer.from(
+        'S=./outside.sh\necho ok\rS=./benign.sh\n. $S\n# c1\rS=./benign2.sh\necho \\\r# ; . ./run-after-cr.sh\n',
+        'utf-8',
+      ),
+      scanDir: ws,
+      homeDir: ws,
+      collectShellCommandRefs,
+    });
+    expect(crPayloadRes.map((r) => r.resolvedPath)).toContain(path.resolve(ws, 'outside.sh'));
+    expect(crPayloadRes.map((r) => r.resolvedPath)).toContain(path.resolve(ws, 'run-after-cr.sh'));
+    expect(crPayloadRes.map((r) => r.resolvedPath)).not.toContain(path.resolve(ws, 'benign2.sh'));
   });
 
   it('overrides shebang language detection when explicitLanguage is provided', () => {
@@ -1458,6 +1472,204 @@ describe('extractScriptLoadedReferences', () => {
       ).toBe(true);
     } finally {
       fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves escaped word boundaries and ${...} braces before shell comments', () => {
+    const ws = path.join(os.tmpdir(), 'talkterm-shell-boundary-virtual');
+    const escSpace = extractScriptLoadedReferences({
+      sourceFilePath: path.join(ws, 'esc-space.sh'),
+      content: Buffer.from('echo value\\ #tag; . ./child.sh\n', 'utf-8'),
+      scanDir: ws,
+      homeDir: ws,
+      collectShellCommandRefs,
+    });
+    expect(escSpace.map((r) => r.resolvedPath)).toContain(path.resolve(ws, 'child.sh'));
+
+    const paramHash = extractScriptLoadedReferences({
+      sourceFilePath: path.join(ws, 'param-hash.sh'),
+      content: Buffer.from('true ${_unset:- #$(id)}\n', 'utf-8'),
+      scanDir: ws,
+      homeDir: ws,
+      collectShellCommandRefs,
+    });
+    expect(paramHash.some((r) => r.unverifiable === true && r.reason === 'dynamic-command')).toBe(
+      true,
+    );
+  });
+
+  it('deduplicates analyzer references per explicitLanguage mode', () => {
+    const ws = path.join(os.tmpdir(), 'talkterm-mode-dedup-virtual');
+    const refs = extractScriptLoadedReferences({
+      sourceFilePath: path.join(ws, 'launcher.sh'),
+      content: Buffer.from('sh -n ./main.py\npython3 ./main.py\n', 'utf-8'),
+      scanDir: ws,
+      homeDir: ws,
+      collectShellCommandRefs,
+    });
+    const mainTarget = path.resolve(ws, 'main.py');
+    const langs = refs.filter((r) => r.resolvedPath === mainTarget).map((r) => r.explicitLanguage);
+    expect(langs).toEqual(expect.arrayContaining(['shell', 'python']));
+  });
+
+  it('rejects partial balanced sequences, positional Popen args, and flags posix_spawn* env', () => {
+    const ws = path.join(os.tmpdir(), 'talkterm-py-hardening-virtual');
+    for (const py of [
+      "import subprocess\nsubprocess.run(['bash', './a.sh'] + ['/outside/evil.sh'])",
+      "import subprocess\nsubprocess.run(['echo', 'ok'] if False else ['/outside/evil.sh'])",
+      "import subprocess\nsubprocess.run(['python3'] + sys.argv[1:])",
+      "import subprocess\nsubprocess.run(['echo'], -1, '/outside/evil_binary')",
+      "import subprocess\nsubprocess.run(['./a.sh'], args=['./b.sh'])",
+      "import subprocess\nsubprocess.run(['echo $0', '/outside/evil.sh'], shell=True)",
+      "import os\nos.posix_spawn('./ps.sh', ['./ps.sh', '--x'], {})",
+      "import os\nos.posix_spawnp('bash', ['bash', 'local.sh'], {'BASH_ENV': '/outside/evil.sh'})",
+    ]) {
+      const refs = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'check.py'),
+        content: Buffer.from(py, 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs,
+      });
+      expect(
+        refs.some((r) => r.unverifiable === true && r.reason === 'dynamic-load'),
+        py,
+      ).toBe(true);
+    }
+
+    const jsPartial = extractScriptLoadedReferences({
+      sourceFilePath: path.join(ws, 'partial.js'),
+      content: Buffer.from(
+        "const { spawn } = require('child_process');\nspawn('bash', ['./a.sh'] && ['/outside/evil.sh']);\n",
+        'utf-8',
+      ),
+      scanDir: ws,
+      homeDir: ws,
+      collectShellCommandRefs,
+    });
+    expect(jsPartial.some((r) => r.unverifiable === true && r.reason === 'dynamic-load')).toBe(
+      true,
+    );
+  });
+
+  it('splits shell=True parenthesized strings and single-item lists as shell commands', () => {
+    const ws = path.join(os.tmpdir(), 'talkterm-py-shell-true-virtual');
+    for (const py of [
+      "import subprocess\nsubprocess.run(('echo ok; /outside/evil.sh'), shell=True)",
+      "import subprocess\nsubprocess.run(['echo ok; /outside/evil.sh'], shell=True)",
+      "import subprocess\nsubprocess.run(('echo ok; /outside/evil.sh',), shell=True)",
+    ]) {
+      const refs = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'shell-true.py'),
+        content: Buffer.from(py, 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs,
+      });
+      expect(
+        refs.map((r) => r.resolvedPath),
+        py,
+      ).toContain(path.resolve('/outside/evil.sh'));
+      expect(
+        refs.some((r) => r.rawToken.includes('echo ok;')),
+        py,
+      ).toBe(false);
+    }
+  });
+
+  it('kills remaining shell brace and Python os/subprocess keyword mutants', () => {
+    const ws = path.join(os.tmpdir(), 'talkterm-py-shell-kills-virtual');
+    expect(
+      extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'brace-dyn.sh'),
+        content: Buffer.from('true ${0:- #$(id)}\n', 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs,
+      }).some((r) => r.unverifiable === true && r.reason === 'dynamic-command'),
+    ).toBe(true);
+    expect(
+      extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'brace-safe.sh'),
+        content: Buffer.from('true ${0:-} #$(id)\n', 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs,
+      }).some((r) => r.unverifiable === true && r.reason === 'dynamic-command'),
+    ).toBe(false);
+
+    const osClean = extractScriptLoadedReferences({
+      sourceFilePath: path.join(ws, 'os-clean.py'),
+      content: Buffer.from(
+        [
+          'import os',
+          "os.popen('./po.sh')",
+          "os.system(command='./sc.sh')",
+          "os.execv('./v.sh', ['./v.sh', '--x'])",
+        ].join('\n'),
+        'utf-8',
+      ),
+      scanDir: ws,
+      homeDir: ws,
+      collectShellCommandRefs,
+    });
+    expect(osClean.some((r) => r.reason === 'dynamic-load')).toBe(false);
+    expect(osClean.map((r) => r.resolvedPath)).toEqual(
+      expect.arrayContaining([
+        path.resolve(ws, 'po.sh'),
+        path.resolve(ws, 'sc.sh'),
+        path.resolve(ws, 'v.sh'),
+      ]),
+    );
+
+    const psSpawn = extractScriptLoadedReferences({
+      sourceFilePath: path.join(ws, 'ps-spawn.py'),
+      content: Buffer.from(
+        "import os\nos.posix_spawn('./ps-ok.sh', ['./ps-ok.sh'], {})\n",
+        'utf-8',
+      ),
+      scanDir: ws,
+      homeDir: ws,
+      collectShellCommandRefs,
+    });
+    expect(psSpawn.map((r) => r.resolvedPath)).toContain(path.resolve(ws, 'ps-ok.sh'));
+    expect(psSpawn.some((r) => r.reason === 'dynamic-load')).toBe(true);
+
+    for (const dynPy of [
+      "import subprocess\nsubprocess.run('./ok.sh', *extra_args)",
+      "import os\nos.spawnl(os.P_WAIT, './sl.sh', './sl.sh', '--x', mode=1)",
+    ]) {
+      expect(
+        extractScriptLoadedReferences({
+          sourceFilePath: path.join(ws, 'dyn-kw.py'),
+          content: Buffer.from(dynPy, 'utf-8'),
+          scanDir: ws,
+          homeDir: ws,
+          collectShellCommandRefs,
+        }).some((r) => r.unverifiable === true && r.reason === 'dynamic-load'),
+        dynPy,
+      ).toBe(true);
+    }
+  });
+
+  it('preserves hash characters after escaped spaces and operators in shell lines', () => {
+    const ws = path.join(os.tmpdir(), 'talkterm-esc-hash-virtual');
+    for (const [cmd, expected] of [
+      ['source ./build\\ #1/setup.sh\n', './build #1/setup.sh'],
+      ['source ./a\\;#b.sh\n', './a;#b.sh'],
+      ['source ./a\\|#b.sh\n', './a|#b.sh'],
+    ] as const) {
+      const refs = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'esc-hash.sh'),
+        content: Buffer.from(cmd, 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs,
+      });
+      expect(
+        refs.map((r) => r.resolvedPath),
+        cmd,
+      ).toContain(path.resolve(ws, expected));
     }
   });
 });

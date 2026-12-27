@@ -112,8 +112,8 @@ interface PendingReferenceScan {
   readonly anchorRoot: string;
   readonly refDepth: number;
   readonly pulledInAsExecutable: boolean;
-  readonly configFormatPath?: string;
-  readonly explicitLanguage?: ScriptLanguage;
+  readonly configFormatPath?: string | undefined;
+  readonly explicitLanguage?: ScriptLanguage | undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -472,6 +472,23 @@ function symlinkEscapesRoot(anchorRoot: string, targetPath: string): boolean {
   }
 }
 
+function upgradeFindingToExecutable(ctx: ScanContext, filePath: string): void {
+  for (let i = 0; i < ctx.findings.length; i += 1) {
+    const existing = ctx.findings[i];
+    if (existing !== undefined && existing.filePath === filePath && !existing.executesCommands) {
+      ctx.findings[i] = {
+        ...existing,
+        executesCommands: true,
+        plainSummary:
+          existing.plainSummary === describeLinkedFinding(false)
+            ? describeLinkedFinding(true)
+            : describeFinding(existing.kind, true),
+      };
+      return;
+    }
+  }
+}
+
 function pushFinding(ctx: ScanContext, finding: UntrustedConfigFinding): void {
   if (ctx.recordedPaths.has(finding.filePath)) {
     return;
@@ -650,6 +667,7 @@ function recordSymlinkEntry(
   ctx: ScanContext,
   pendingRefs: PendingReferenceScan[],
   enforceContainmentForSymlink: boolean,
+  explicitLanguage?: ScriptLanguage,
 ): void {
   const failClosedExecutes = classification.inspectCommands !== 'none';
   const fp = fingerprintSymlink(filePath, linkTarget);
@@ -702,6 +720,7 @@ function recordSymlinkEntry(
         pendingRefs,
         enforceContainmentForSymlink,
         merged.useLinkFormat ? filePath : undefined,
+        explicitLanguage,
       );
       if (!merged.useLinkFormat) {
         pendingRefs.push({
@@ -712,6 +731,7 @@ function recordSymlinkEntry(
           refDepth,
           pulledInAsExecutable: symlinkExecutes,
           configFormatPath: filePath,
+          explicitLanguage,
         });
       } else if (targetOwn !== null) {
         pendingRefs.push({
@@ -732,6 +752,7 @@ function recordSymlinkEntry(
         refDepth,
         pulledInAsExecutable: symlinkExecutes,
         configFormatPath: filePath,
+        explicitLanguage,
       });
       if (targetOwn !== null) {
         pendingRefs.push({
@@ -790,6 +811,7 @@ function recordCandidateFile(
       ctx,
       pendingRefs,
       enforceContainmentForSymlink,
+      explicitLanguage,
     );
     return;
   }
@@ -825,7 +847,12 @@ function recordCandidateFile(
     plainSummary: describeFinding(classification.kind, executesCommands),
     executesCommands,
   });
-  ctx.analyzedScriptModes.add(`${filePath}\0${explicitLanguage ?? 'auto'}`);
+  if (
+    explicitLanguage !== undefined ||
+    isAnalyzableScript(configFormatPath ?? filePath, result.content, executesCommands)
+  ) {
+    ctx.analyzedScriptModes.add(`${filePath}\0${explicitLanguage ?? 'auto'}`);
+  }
   pendingRefs.push({
     sourceFilePath: filePath,
     content: result.content,
@@ -833,8 +860,8 @@ function recordCandidateFile(
     anchorRoot,
     refDepth,
     pulledInAsExecutable: executesCommands,
-    ...(configFormatPath !== undefined ? { configFormatPath } : {}),
-    ...(explicitLanguage !== undefined ? { explicitLanguage } : {}),
+    configFormatPath,
+    explicitLanguage,
   });
 }
 
@@ -856,16 +883,20 @@ function ensureScriptModeQueued(
       anchorRoot: item.anchorRoot,
       refDepth: item.refDepth + 1,
       pulledInAsExecutable: true,
-      ...(explicitLanguage !== undefined ? { explicitLanguage } : {}),
+      explicitLanguage,
     });
-  } else if (result.status === 'symlink') {
+    return;
+  }
+  if (result.status === 'symlink') {
     const fp = fingerprintSymlink(targetPath, result.linkTarget);
     if (!fp.unverifiable && fp.content !== undefined && fp.canonicalTarget !== undefined) {
       const canonicalWorkspace = tryRealpath(ctx.resolvedWorkspace) ?? ctx.resolvedWorkspace;
       const normalizedTarget = isWithinPath(canonicalWorkspace, fp.canonicalTarget)
         ? path.join(ctx.resolvedWorkspace, path.relative(canonicalWorkspace, fp.canonicalTarget))
         : fp.canonicalTarget;
+      upgradeFindingToExecutable(ctx, normalizedTarget);
       ctx.analyzedScriptModes.add(modeKey);
+      ctx.analyzedScriptModes.add(`${normalizedTarget}\0${explicitLanguage ?? 'auto'}`);
       pendingRefs.push({
         sourceFilePath: normalizedTarget,
         content: fp.content,
@@ -874,10 +905,23 @@ function ensureScriptModeQueued(
         refDepth: item.refDepth + 1,
         pulledInAsExecutable: true,
         configFormatPath: targetPath,
-        ...(explicitLanguage !== undefined ? { explicitLanguage } : {}),
+        explicitLanguage,
       });
+      return;
     }
   }
+  ctx.unverified = true;
+  pushFinding(
+    ctx,
+    buildSentinelFinding(
+      `${targetPath}#reread:${explicitLanguage ?? 'auto'}`,
+      ctx.resolvedWorkspace,
+      item.kind,
+      `reread-unverified:${targetPath}:${result.status}`,
+      true,
+      'Referenced script changed or could not be re-inspected completely.',
+    ),
+  );
 }
 
 function inspectIntermediateDirectories(
@@ -983,7 +1027,9 @@ function processPulledInReferences(ctx: ScanContext, pendingRefs: PendingReferen
     const isScript =
       item.explicitLanguage !== undefined ||
       isAnalyzableScript(formatPath, item.content, item.pulledInAsExecutable);
-    ctx.analyzedScriptModes.add(`${item.sourceFilePath}\0${item.explicitLanguage ?? 'auto'}`);
+    if (isScript) {
+      ctx.analyzedScriptModes.add(`${item.sourceFilePath}\0${item.explicitLanguage ?? 'auto'}`);
+    }
     const refs = isScript
       ? extractScriptLoadedReferences({
           sourceFilePath: item.sourceFilePath,
@@ -1112,8 +1158,12 @@ function processPulledInReferences(ctx: ScanContext, pendingRefs: PendingReferen
           undefined,
           ref.explicitLanguage,
         );
+        if (ref.executesCommands && alreadyRecorded) {
+          upgradeFindingToExecutable(ctx, resolvedTargetPath);
+        }
         if (
           ref.executesCommands &&
+          ctx.recordedPaths.has(resolvedTargetPath) &&
           !ctx.analyzedScriptModes.has(`${resolvedTargetPath}\0${ref.explicitLanguage ?? 'auto'}`)
         ) {
           ensureScriptModeQueued(resolvedTargetPath, ref.explicitLanguage, item, ctx, pendingRefs);

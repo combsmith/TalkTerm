@@ -225,6 +225,8 @@ function splitLogicalShellLines(text: string): string[] {
   const lines: string[] = [];
   let current = '';
   let quote: "'" | '"' | null = null;
+  let paramBraceDepth = 0;
+  let atCommentBoundary = true;
 
   for (let i = 0; i < text.length; i += 1) {
     const ch = text.charAt(i);
@@ -237,11 +239,16 @@ function splitLogicalShellLines(text: string): string[] {
     }
     if (ch === '\\' && i + 1 < text.length) {
       const next = text.charAt(i + 1);
-      if (next === '\n' || next === '\r') {
-        i += next === '\r' && text.charAt(i + 2) === '\n' ? 2 : 1;
+      if (next === '\n') {
+        i += 1;
+        continue;
+      }
+      if (next === '\r' && text.charAt(i + 2) === '\n') {
+        i += 2;
         continue;
       }
       current += ch + next;
+      atCommentBoundary = false;
       i += 1;
       continue;
     }
@@ -254,26 +261,43 @@ function splitLogicalShellLines(text: string): string[] {
     }
     if (ch === "'" || ch === '"') {
       quote = ch;
+      atCommentBoundary = false;
       current += ch;
       continue;
     }
-    if (
-      ch === '#' &&
-      (current.length === 0 || /[\s;|&()]/.test(current.charAt(current.length - 1)))
-    ) {
-      while (i + 1 < text.length && text.charAt(i + 1) !== '\n' && text.charAt(i + 1) !== '\r') {
+    if (ch === '$' && text.charAt(i + 1) === '{') {
+      paramBraceDepth += 1;
+      atCommentBoundary = false;
+      current += '${';
+      i += 1;
+      continue;
+    }
+    if (ch === '}' && paramBraceDepth > 0) {
+      paramBraceDepth -= 1;
+      atCommentBoundary = false;
+      current += ch;
+      continue;
+    }
+    if (ch === '#' && atCommentBoundary && paramBraceDepth === 0) {
+      while (i + 1 < text.length && text.charAt(i + 1) !== '\n') {
         i += 1;
       }
       continue;
     }
-    if (ch === '\n' || ch === '\r') {
-      if (ch === '\r' && text.charAt(i + 1) === '\n') {
-        i += 1;
-      }
+    if (paramBraceDepth === 0 && ch === '\r' && text.charAt(i + 1) === '\n') {
+      i += 1;
       lines.push(current);
       current = '';
+      atCommentBoundary = true;
       continue;
     }
+    if (paramBraceDepth === 0 && ch === '\n') {
+      lines.push(current);
+      current = '';
+      atCommentBoundary = true;
+      continue;
+    }
+    atCommentBoundary = ch !== '\r' && /[\s;|&()]/.test(ch);
     current += ch;
   }
   lines.push(current);
@@ -284,7 +308,7 @@ function pushUnique(out: PulledInReference[], seen: Set<string>, ref: PulledInRe
   const key =
     ref.unverifiable === true
       ? `unverifiable:${ref.reason ?? 'unknown'}:${ref.rawToken}`
-      : `ref:${ref.resolvedPath}:${String(ref.explicit)}`;
+      : `ref:${ref.resolvedPath}:${String(ref.explicit)}:${ref.explicitLanguage ?? ''}`;
   if (!seen.has(key)) {
     seen.add(key);
     out.push(ref);
@@ -368,6 +392,7 @@ function extractBalancedArgs(
   source: string,
   openParenIdx: number,
   budget?: ScanBudget,
+  requireFullSpan = false,
 ): string[] | null {
   let depth = 0;
   let quote: "'" | '"' | '`' | null = null;
@@ -403,6 +428,9 @@ function extractBalancedArgs(
     if (ch === ')' || ch === ']' || ch === '}') {
       depth -= 1;
       if (depth === 0) {
+        if (requireFullSpan && i !== source.length - 1) {
+          return null;
+        }
         const last = source.slice(start, i).trim();
         if (last !== '' || args.length > 0) {
           args.push(last);
@@ -456,7 +484,7 @@ function parseJsStringArray(expr: string): string[] | null {
   if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) {
     return null;
   }
-  const parts = extractBalancedArgs(trimmed, 0);
+  const parts = extractBalancedArgs(trimmed, 0, undefined, true);
   if (parts === null) {
     return null;
   }
@@ -884,7 +912,7 @@ function parsePyStringSequence(expr: string): string[] | null {
   if (!isBracket && !isParen) {
     return null;
   }
-  const parts = extractBalancedArgs(trimmed, 0);
+  const parts = extractBalancedArgs(trimmed, 0, undefined, true);
   if (parts === null) {
     return null;
   }
@@ -902,6 +930,18 @@ function parsePyStringSequence(expr: string): string[] | null {
     result.push(parsed);
   }
   return result;
+}
+
+function parsePyStringExpr(expr: string): string | null {
+  let current = expr.trim();
+  while (current.startsWith('(') && current.endsWith(')')) {
+    const parts = extractBalancedArgs(current, 0, undefined, true);
+    if (parts === null || parts.length !== 1) {
+      return null;
+    }
+    current = (parts[0] ?? '').trim();
+  }
+  return parseQuotedJsString(current);
 }
 
 function readPythonAlias(tokens: readonly string[], fallback: string): string {
@@ -1032,11 +1072,12 @@ function inspectPythonProcessCalls(
           unsafeKw = true;
         }
       }
-      if (unsafeKw) {
+      if (unsafeKw || positional.length > 1 || (positional.length > 0 && keywords.has('args'))) {
         markDynamic();
       }
+      const isShellTrue = keywords.get('shell') === 'True';
       const cmdExpr = positional[0] ?? keywords.get('args');
-      const cmdStr = cmdExpr !== undefined ? parseQuotedJsString(cmdExpr) : null;
+      const cmdStr = cmdExpr !== undefined ? parsePyStringExpr(cmdExpr) : null;
       if (cmdStr !== null) {
         collectCmd(cmdStr);
       } else if (
@@ -1046,7 +1087,14 @@ function inspectPythonProcessCalls(
       ) {
         const seq = parsePyStringSequence(cmdExpr);
         if (seq !== null) {
-          collectCmd(seq.map(quoteShellToken).join(' '));
+          if (isShellTrue) {
+            if (seq.length > 1) {
+              markDynamic();
+            }
+            collectCmd(seq[0] ?? '');
+          } else {
+            collectCmd(seq.map(quoteShellToken).join(' '));
+          }
         } else {
           markDynamic();
         }
@@ -1055,14 +1103,14 @@ function inspectPythonProcessCalls(
       }
     } else if (canonicalFn === 'system' || canonicalFn === 'popen') {
       const cmdExpr = positional[0] ?? keywords.get('command') ?? keywords.get('cmd');
-      const cmdStr = cmdExpr !== undefined ? parseQuotedJsString(cmdExpr) : null;
+      const cmdStr = cmdExpr !== undefined ? parsePyStringExpr(cmdExpr) : null;
       if (cmdStr !== null) {
         collectCmd(cmdStr);
       } else {
         markDynamic();
       }
     } else {
-      const passesEnv = canonicalFn.endsWith('e');
+      const passesEnv = canonicalFn.endsWith('e') || canonicalFn.startsWith('posix_spawn');
       if (passesEnv || keywords.size > 0) {
         markDynamic();
       }

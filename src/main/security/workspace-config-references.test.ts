@@ -505,7 +505,7 @@ describe('extractPulledInReferences', () => {
     expect(nullRefs).toEqual([]);
   });
 
-  it('splits shell operators from paths, traverses deeply nested JSON iteratively, and trims punctuation linearly', () => {
+  it('splits shell operators from paths', () => {
     const operatorRefs = extractPulledInReferences({
       sourceFilePath: path.join(WORKSPACE, '.claude', 'settings.json'),
       content: Buffer.from(
@@ -531,7 +531,9 @@ describe('extractPulledInReferences', () => {
       './scripts/second.sh',
       './dir;semi/ok.sh',
     ]);
+  });
 
+  it('traverses deeply nested JSON iteratively', () => {
     // Deeply nested valid JSON must not overflow the call stack.
     let nested = '"./scripts/deep.sh"';
     for (let i = 0; i < 6000; i += 1) {
@@ -549,7 +551,9 @@ describe('extractPulledInReferences', () => {
       isBenignSettingEntry: isBenign,
     });
     expect(deepRefs.map((ref) => ref.rawToken)).toEqual(['./scripts/deep.sh']);
+  });
 
+  it('trims trailing punctuation linearly', () => {
     // Long comma run must complete linearly without regex backtracking.
     const startMs = Date.now();
     const longPunct = `@a/${','.repeat(20_000)}x`;
@@ -843,7 +847,7 @@ describe('extractPulledInReferences', () => {
     ).toBe(true);
     expect(collectShellCommandRefs("echo '$FOO'", WORKSPACE, HOME)).toEqual([]);
 
-    for (const op of [';', '|', '&', '(', ')', '<', '>', '\n', '\r']) {
+    for (const op of [';', '|', '&', '(', ')', '\n', '\r\n']) {
       const refs = collectShellCommandRefs(`./a.sh${op}npm run x`, WORKSPACE, HOME);
       expect(refs.map((r) => r.rawToken)).toContain('./a.sh');
       expect(
@@ -2494,7 +2498,7 @@ describe('extractPulledInReferences', () => {
       ),
     ).toContain('C:\\repo\\scripts\\helper.bat');
     expect(
-      collectShellCommandRefs("# crlf don't break\r./scripts/crlf.sh", WORKSPACE, HOME).map(
+      collectShellCommandRefs("# crlf don't break\r\n./scripts/crlf.sh", WORKSPACE, HOME).map(
         (r) => r.resolvedPath,
       ),
     ).toContain(path.resolve(WORKSPACE, 'scripts/crlf.sh'));
@@ -2587,7 +2591,7 @@ describe('extractPulledInReferences', () => {
       collectShellCommandRefs('echo ;\\\n./after-lf.sh', WORKSPACE, HOME).map((r) => r.rawToken),
     ).toContain('./after-lf.sh');
     expect(
-      collectShellCommandRefs('echo ;\\\r./after-cr.sh', WORKSPACE, HOME).map((r) => r.rawToken),
+      collectShellCommandRefs('echo ;\\\r\n./after-cr.sh', WORKSPACE, HOME).map((r) => r.rawToken),
     ).toContain('./after-cr.sh');
     expect(
       collectShellCommandRefs('echo \\ #notcomment; ./after-esc-sp.sh', WORKSPACE, HOME).map(
@@ -2695,5 +2699,289 @@ describe('extractPulledInReferences', () => {
       'shell',
     );
     expect(mcpShRefs.find((r) => r.rawToken === './arg.py')?.explicitLanguage).toBeUndefined();
+  });
+
+  it('ignores shell redirection targets when classifying interpreter options', () => {
+    for (const cmd of [
+      'python3 < benign.py -c "import os; os.system(\'id\')"',
+      'python3 <benign.py -c "1"',
+      'node 2> err.js -e "1"',
+      'node &> err.js -e "1"',
+      '< benign.py python3 -c "1"',
+      'python3 2>&1 -c "1"',
+    ]) {
+      const refs = collectShellCommandRefs(cmd, WORKSPACE, HOME);
+      expect(
+        refs.some((r) => r.unverifiable === true && r.reason === 'encoded-command'),
+        cmd,
+      ).toBe(true);
+    }
+    const redirRefs = collectShellCommandRefs('python3 < benign.py -c "1"', WORKSPACE, HOME);
+    expect(redirRefs.map((r) => r.rawToken)).toContain('benign.py');
+    expect(redirRefs.find((r) => r.rawToken === 'benign.py')?.explicitLanguage).toBeUndefined();
+
+    const errRefs = collectShellCommandRefs('node 2> err.js -e "1"', WORKSPACE, HOME);
+    expect(errRefs.map((r) => r.rawToken)).toContain('err.js');
+
+    const dynRedir = collectShellCommandRefs('./a.sh > $DYN_OUT', WORKSPACE, HOME);
+    expect(dynRedir.some((r) => r.unverifiable === true && r.reason === 'dynamic-command')).toBe(
+      true,
+    );
+  });
+
+  it('does not treat # inside unquoted parameter expansions as a shell comment', () => {
+    for (const cmd of ['true ${_unset:- #$(id)}', 'true ${_unset:-${inner:- #$(id)}}']) {
+      expect(
+        collectShellCommandRefs(cmd, WORKSPACE, HOME).some(
+          (r) => r.unverifiable === true && r.reason === 'dynamic-command',
+        ),
+        cmd,
+      ).toBe(true);
+    }
+    const paramHashRefs = collectShellCommandRefs(
+      'echo ${_unset:- #./scripts/evil.sh}',
+      WORKSPACE,
+      HOME,
+    );
+    expect(
+      paramHashRefs.some(
+        (r) =>
+          r.unverifiable === true &&
+          r.reason === 'dynamic-command' &&
+          r.rawToken.includes('./scripts/evil.sh'),
+      ),
+    ).toBe(true);
+
+    // Exercise hasUnquotedSubshellOrBacktick directly with SAFE_SHELL_VARS ($0).
+    for (const dyn of [
+      'true ${0:- #$(id)}',
+      'echo value\\\n#$(id)',
+      'echo value\\\r\n#$(id)',
+      'echo value\\\r#$(id)',
+      'echo \\ #$(id)',
+      'echo "$(id)"',
+    ]) {
+      expect(
+        collectShellCommandRefs(dyn, WORKSPACE, HOME).some(
+          (r) => r.unverifiable === true && r.reason === 'dynamic-command',
+        ),
+        dyn,
+      ).toBe(true);
+    }
+    for (const safe of [
+      'true ${0:-} #$(id)',
+      "echo 'a' #$(id)",
+      'echo "a" #$(id)',
+      'echo "\\$(id)"',
+      'echo \\$0 #$(id)',
+    ]) {
+      expect(
+        collectShellCommandRefs(safe, WORKSPACE, HOME).some(
+          (r) => r.unverifiable === true && r.reason === 'dynamic-command',
+        ),
+        safe,
+      ).toBe(false);
+    }
+    expect(
+      collectShellCommandRefs('echo ok # safe\n./scripts/after-hash.sh', WORKSPACE, HOME).map(
+        (r) => r.rawToken,
+      ),
+    ).toContain('./scripts/after-hash.sh');
+  });
+
+  it('preserves trailing separator when quoted %~dp0 is concatenated with a path', () => {
+    expect(
+      normalizeScriptDirExpressions('"%~dp0"..\\..\\outside.bat', 'C:\\workspace\\scripts'),
+    ).toBe('"C:\\workspace\\scripts\\"..\\..\\outside.bat');
+    expect(normalizeScriptDirExpressions('"%~dp0"', 'C:\\workspace\\scripts')).toBe(
+      '"C:\\workspace\\scripts"',
+    );
+    expect(normalizeScriptDirExpressions('"%~dp0" arg', 'C:\\workspace\\scripts')).toBe(
+      '"C:\\workspace\\scripts" arg',
+    );
+    expect(normalizeScriptDirExpressions('"%~dp0"\\helper.bat', 'C:\\workspace\\scripts')).toBe(
+      '"C:\\workspace\\scripts"\\helper.bat',
+    );
+
+    const outsideRefs = collectShellCommandRefs(
+      '"%~dp0"..\\..\\outside.bat',
+      'C:\\workspace\\scripts',
+      HOME,
+    );
+    expect(outsideRefs.map((r) => r.rawToken)).toContain(
+      'C:\\workspace\\scripts\\..\\..\\outside.bat',
+    );
+
+    const helperRefs = collectShellCommandRefs('"%~dp0"helper.bat', 'C:\\workspace\\scripts', HOME);
+    expect(helperRefs.map((r) => r.rawToken)).toContain('C:\\workspace\\scripts\\helper.bat');
+  });
+
+  it('folds escaped line breaks in double-quoted YAML flow items and checks colon whitespace for keys', () => {
+    const agentMdRefs = (
+      frontmatterLines: string[],
+    ): ReturnType<typeof extractPulledInReferences> =>
+      extractPulledInReferences({
+        sourceFilePath: path.join(WORKSPACE, '.claude', 'agents', 'a.md'),
+        content: Buffer.from(['---', ...frontmatterLines, '---', '# Body'].join('\n'), 'utf-8'),
+        isJsonConfig: false,
+        isSettingsJson: false,
+        allowShellBangBlocks: false,
+        workspaceRoot: WORKSPACE,
+        scanDir: WORKSPACE,
+        homeDir: HOME,
+        isBenignSettingEntry: isBenign,
+      });
+
+    const foldedRefs = agentMdRefs(['command: [', '  "./scripts/\\', '  evil.sh"', ']']);
+    expect(foldedRefs.map((r) => r.rawToken)).toContain('./scripts/evil.sh');
+
+    const evenBsRefs = agentMdRefs([
+      'command: [',
+      '  "./scripts/\\\\',
+      '  ./scripts/after-even.sh"',
+      ']',
+    ]);
+    expect(evenBsRefs.map((r) => r.rawToken)).toContain('./scripts/\\ ./scripts/after-even.sh');
+
+    const colonContRefs = agentMdRefs(['command:', '  a:b || ./scripts/evil.sh']);
+    expect(colonContRefs.map((r) => r.rawToken)).toContain('./scripts/evil.sh');
+  });
+
+  it('recognizes versioned non-python interpreters and preserves explicitLanguage past path-valued flags', () => {
+    for (const cmd of [
+      'perl5.34 ./x.md',
+      'php8.3 ./x.md',
+      'lua5.4 ./x.md',
+      'ruby3.3 ./x.md',
+      'luajit2.1 ./x.md',
+    ]) {
+      expect(
+        collectShellCommandRefs(cmd, WORKSPACE, HOME).find((r) => r.rawToken === './x.md')
+          ?.explicitLanguage,
+        cmd,
+      ).toBe('unknown');
+    }
+
+    const bashRcRefs = collectShellCommandRefs(
+      'bash --rcfile ./README.md ./notes.md ./arg.py',
+      WORKSPACE,
+      HOME,
+    );
+    expect(bashRcRefs.find((r) => r.rawToken === './notes.md')?.explicitLanguage).toBe('shell');
+    expect(bashRcRefs.find((r) => r.rawToken === './arg.py')?.explicitLanguage).toBeUndefined();
+
+    const nodeReportRefs = collectShellCommandRefs(
+      'node --report-dir ./src ./notes.md',
+      WORKSPACE,
+      HOME,
+    );
+    expect(nodeReportRefs.find((r) => r.rawToken === './src')?.explicitLanguage).toBeUndefined();
+    expect(nodeReportRefs.find((r) => r.rawToken === './notes.md')?.explicitLanguage).toBe('js');
+
+    const rubyIncRefs = collectShellCommandRefs('ruby -I ./lib ./notes.md', WORKSPACE, HOME);
+    expect(rubyIncRefs.find((r) => r.rawToken === './notes.md')?.explicitLanguage).toBe('unknown');
+
+    const mcpRcRefs = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, '.mcp.json'),
+      content: Buffer.from(
+        JSON.stringify({
+          mcpServers: {
+            runner: {
+              command: 'bash',
+              args: ['--rcfile', './README.md', './notes.md', './arg.py'],
+            },
+          },
+        }),
+        'utf-8',
+      ),
+      isJsonConfig: true,
+      isSettingsJson: false,
+      allowShellBangBlocks: false,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    expect(mcpRcRefs.find((r) => r.rawToken === './notes.md')?.explicitLanguage).toBe('shell');
+    expect(mcpRcRefs.find((r) => r.rawToken === './arg.py')?.explicitLanguage).toBeUndefined();
+
+    for (const cmd of ["perl5.34 -e '1'", "ruby3.3 -e '1'", "php8.3 -r '1'", "lua5.4 -e '1'"]) {
+      expect(
+        collectShellCommandRefs(cmd, WORKSPACE, HOME).some(
+          (r) => r.unverifiable === true && r.reason === 'encoded-command',
+        ),
+        cmd,
+      ).toBe(true);
+    }
+    expect(
+      collectShellCommandRefs('cat a | perl5.34', WORKSPACE, HOME).some(
+        (r) => r.unverifiable === true && r.reason === 'dynamic-command',
+      ),
+    ).toBe(true);
+    const crlfRefs = collectShellCommandRefs('cmd1\r\n./scripts/after-crlf.sh', WORKSPACE, HOME);
+    expect(crlfRefs.map((r) => r.rawToken)).toContain('./scripts/after-crlf.sh');
+  });
+
+  it('kills surviving mutants in versioned interpreter anchors, flag checks, and unquoted escapes', () => {
+    for (const nonMatch of [
+      'notperl5.34 ./x.md',
+      'perl5.34x ./x.md',
+      'notruby3.3 -e 1',
+      'ruby3.3x -e 1',
+      'notphp8.3 -r 1',
+      'php8.3x -r 1',
+      'notlua5.4 -e 1',
+      'lua5.4x -e 1',
+      'notperl5.34 -e 1',
+      'perl5.34x -e 1',
+    ]) {
+      const refs = collectShellCommandRefs(nonMatch, WORKSPACE, HOME);
+      expect(refs.find((r) => r.rawToken === './x.md')?.explicitLanguage, nonMatch).toBeUndefined();
+      expect(
+        refs.some((r) => r.reason === 'encoded-command'),
+        nonMatch,
+      ).toBe(false);
+    }
+
+    // Exercise python/shell clustered no-value flags vs unknown flags.
+    const pyCluster = collectShellCommandRefs('python3 -ub ./p.sh ./arg.txt', WORKSPACE, HOME);
+    expect(pyCluster.find((r) => r.rawToken === './p.sh')?.explicitLanguage).toBe('python');
+    expect(pyCluster.find((r) => r.rawToken === './arg.txt')?.explicitLanguage).toBeUndefined();
+
+    const shCluster = collectShellCommandRefs('sh -eu ./s.sh ./arg.txt', WORKSPACE, HOME);
+    expect(shCluster.find((r) => r.rawToken === './s.sh')?.explicitLanguage).toBe('shell');
+    expect(shCluster.find((r) => r.rawToken === './arg.txt')?.explicitLanguage).toBeUndefined();
+
+    const pyUnknownFlag = collectShellCommandRefs('python3 -Z ./a.md ./b.md', WORKSPACE, HOME);
+    expect(pyUnknownFlag.find((r) => r.rawToken === './b.md')?.explicitLanguage).toBe('python');
+
+    // NODE_PATH_VALUE_FLAGS entries must skip tagging their operand.
+    for (const flag of [
+      '--env-file-if-exists',
+      '--redirect-warnings',
+      '--diagnostic-dir',
+      '--prof-process',
+    ]) {
+      const refs = collectShellCommandRefs(`node ${flag} ./cfg.out ./app.md`, WORKSPACE, HOME);
+      expect(refs.find((r) => r.rawToken === './cfg.out')?.explicitLanguage, flag).toBeUndefined();
+      expect(refs.find((r) => r.rawToken === './app.md')?.explicitLanguage, flag).toBe('js');
+    }
+
+    // Unquoted escapes stay part of the single path token.
+    const esc = String.raw`./e\'\\\&\(\)\<\>\#x.sh`;
+    expect(
+      collectShellCommandRefs(`source ${esc}`, WORKSPACE, HOME).map((r) => r.rawToken),
+    ).toEqual(["./e'\\&()<>#x.sh"]);
+    const escDollar = collectShellCommandRefs(String.raw`./e\$HOME/x.sh`, WORKSPACE, HOME);
+    expect(escDollar.some((r) => r.reason === 'dynamic-command')).toBe(false);
+    expect(escDollar.map((r) => r.rawToken)).toContain('./e$HOME/x.sh');
+
+    // PowerShell operands must not stop interpreter flag classification.
+    for (const ps of ['pwsh ./a.ps1 -e ZQ==', 'powershell ./a.ps1 -e ZQ==']) {
+      expect(
+        collectShellCommandRefs(ps, WORKSPACE, HOME).some((r) => r.reason === 'encoded-command'),
+        ps,
+      ).toBe(true);
+    }
   });
 });

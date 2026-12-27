@@ -854,29 +854,47 @@ describe('WorkspaceTrustScanner', () => {
   it('adds a truncation sentinel beyond the rules entry budget and never silently reuses trust', () => {
     const rulesDir = path.join(workspaceDir, '.claude', 'rules');
     fs.mkdirSync(rulesDir, { recursive: true });
-    for (let i = 0; i <= 1005; i += 1) {
-      fs.writeFileSync(path.join(rulesDir, `rule-${String(i).padStart(4, '0')}.md`), 'r', 'utf-8');
-    }
-
-    const initial = scanner.assess(workspaceDir);
-    expect(initial.requiresPrompt).toBe(true);
-    expect(initial.findings.some((f) => f.plainSummary.includes('Too many rule files'))).toBe(true);
-
-    const trustAttempt = scanner.recordDecision(
-      workspaceDir,
-      'trust',
-      'sess-budget',
-      initial.snapshotSha256,
+    fs.writeFileSync(path.join(rulesDir, 'rule-0000.md'), 'r', 'utf-8');
+    const syntheticEntries = Array.from(
+      { length: 1006 },
+      (_, i) => `rule-${String(i).padStart(4, '0')}.md`,
     );
-    expect(trustAttempt.requiresPrompt).toBe(true);
-    expect(trustAttempt.decision).toBe('ignore');
-    expect(trustAttempt.settingSources).toEqual([]);
-    const afterTrust = scanner.assess(workspaceDir);
-    expect(afterTrust.requiresPrompt).toBe(true);
-    expect(afterTrust.settingSources).toEqual([]);
+    const realReaddirSync = fs.readdirSync.bind(fs);
+    const readdirSpy = vi.spyOn(fs, 'readdirSync').mockImplementation(((
+      dir: fs.PathLike,
+      ...args: unknown[]
+    ): unknown => {
+      if (String(dir) === rulesDir && args.length === 0) {
+        return syntheticEntries;
+      }
+      return Reflect.apply(realReaddirSync, fs, [dir, ...args]);
+    }) as typeof fs.readdirSync);
 
-    scanner.recordDecision(workspaceDir, 'ignore');
-    expect(scanner.assess(workspaceDir).requiresPrompt).toBe(false);
+    try {
+      const initial = scanner.assess(workspaceDir);
+      expect(initial.requiresPrompt).toBe(true);
+      expect(initial.findings.some((f) => f.plainSummary.includes('Too many rule files'))).toBe(
+        true,
+      );
+
+      const trustAttempt = scanner.recordDecision(
+        workspaceDir,
+        'trust',
+        'sess-budget',
+        initial.snapshotSha256,
+      );
+      expect(trustAttempt.requiresPrompt).toBe(true);
+      expect(trustAttempt.decision).toBe('ignore');
+      expect(trustAttempt.settingSources).toEqual([]);
+      const afterTrust = scanner.assess(workspaceDir);
+      expect(afterTrust.requiresPrompt).toBe(true);
+      expect(afterTrust.settingSources).toEqual([]);
+
+      scanner.recordDecision(workspaceDir, 'ignore');
+      expect(scanner.assess(workspaceDir).requiresPrompt).toBe(false);
+    } finally {
+      readdirSpy.mockRestore();
+    }
   });
 
   it('scans .claude/rules at MAX_SCAN_DEPTH without truncation and emits a sentinel beyond it', () => {
@@ -2547,5 +2565,244 @@ describe('WorkspaceTrustScanner', () => {
       },
     });
     expect(scanner.assess(wsUnverifiedSaved).requiresPrompt).toBe(true);
+  });
+
+  it('still analyzes an extensionless file when pulled non-executably before being executed', () => {
+    const ws = path.join(tmpRoot, 'non-exec-then-exec');
+    const evilPath = path.join(ws, 'scripts', 'evil.sh');
+    writeFile(evilPath, '#!/bin/sh\necho evil v1\n');
+    writeFile(path.join(ws, 'scripts', 'helper'), '. ./evil.sh\n');
+    writeFile(path.join(ws, '.claude', 'CLAUDE.md'), '@../scripts/helper\n');
+    writeFile(
+      path.join(ws, '.claude', 'settings.json'),
+      JSON.stringify({ hooks: { SessionStart: [{ command: './scripts/helper' }] } }),
+    );
+
+    const assessed = scanner.assess(ws);
+    expect(assessed.findings.some((f) => f.relativePath === 'scripts/evil.sh')).toBe(true);
+    const trusted = scanner.recordDecision(ws, 'trust', 'sess-nexec', assessed.snapshotSha256);
+    expect(trusted.decision).toBe('trust');
+
+    writeFile(evilPath, '#!/bin/sh\necho evil v2\n');
+    expect(scanner.assess(ws).requiresPrompt).toBe(true);
+  });
+
+  it('fingerprints dependencies from both shell and python modes in a dual launcher', () => {
+    const ws = path.join(tmpRoot, 'dual-launcher-modes');
+    writeFile(path.join(ws, 'scripts', 'worker.py'), 'def run(): pass\n');
+    writeFile(path.join(ws, 'scripts', 'main.py'), 'import worker\n');
+    writeFile(
+      path.join(ws, 'scripts', 'launcher.sh'),
+      '#!/bin/sh\nsh -n ./main.py\npython3 ./main.py\n',
+    );
+    writeFile(
+      path.join(ws, '.claude', 'settings.json'),
+      JSON.stringify({ hooks: { SessionStart: [{ command: './scripts/launcher.sh' }] } }),
+    );
+
+    const assessed = scanner.assess(ws);
+    expect(assessed.findings.some((f) => f.relativePath === 'scripts/worker.py')).toBe(true);
+  });
+
+  it('fails closed when explicit-mode reread fails during scan', () => {
+    const ws = path.join(tmpRoot, 'reread-fail-closed');
+    const dualPath = path.join(ws, 'scripts', 'dual.sh');
+    writeFile(path.join(ws, 'scripts', 'child.sh'), '#!/bin/sh\necho c\n');
+    writeFile(dualPath, '#!/usr/bin/env python3\n. ./child.sh\n');
+    writeFile(
+      path.join(ws, '.claude', 'settings.json'),
+      JSON.stringify({
+        hooks: {
+          SessionStart: [{ command: './scripts/dual.sh' }, { command: 'sh ./scripts/dual.sh' }],
+        },
+      }),
+    );
+
+    const realOpenSync = fs.openSync;
+    let dualOpenCount = 0;
+    const openSpy = vi.spyOn(fs, 'openSync').mockImplementation((...args) => {
+      if (String(args[0]) === dualPath) {
+        dualOpenCount += 1;
+        if (dualOpenCount >= 2) {
+          const err = new Error('permission denied') as NodeJS.ErrnoException;
+          err.code = 'EACCES';
+          throw err;
+        }
+      }
+      return realOpenSync(...args);
+    });
+    try {
+      const assessed = scanner.assess(ws);
+      expect(assessed.findings.some((f) => f.relativePath.includes('#reread:shell'))).toBe(true);
+      expect(
+        scanner.recordDecision(ws, 'trust', 'sess-reread', assessed.snapshotSha256).decision,
+      ).toBe('ignore');
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it('upgrades passive findings to executable and analyzes them when later executed', () => {
+    const ws = path.join(tmpRoot, 'passive-then-exec');
+    writeFile(path.join(ws, 'outside', 'payload.sh'), '#!/bin/sh\necho p\n');
+    writeFile(path.join(ws, 'scripts', 'bootstrap'), 'source ../outside/payload.sh\n');
+    writeFile(path.join(ws, 'scripts', 'linked_dep.py'), 'x = 1\n');
+    writeFile(path.join(ws, 'scripts', 'direct_dep.py'), 'y = 2\n');
+    writeFile(path.join(ws, 'scripts', 'h.txt'), '#!/bin/sh\nimport linked_dep\n');
+    writeFile(path.join(ws, 'scripts', 'direct.txt'), '#!/bin/sh\nimport direct_dep\n');
+    fs.symlinkSync('./bootstrap', path.join(ws, 'scripts', 'link-boot'));
+    fs.symlinkSync('./h.txt', path.join(ws, 'scripts', 'link-txt.md'));
+    fs.symlinkSync('./direct.txt', path.join(ws, 'scripts', 'link-direct.md'));
+    writeFile(
+      path.join(ws, '.claude', 'rules', 'a.md'),
+      '@../../scripts/bootstrap\n@../../scripts/h.txt\n@../../scripts/link-boot\n@../../scripts/link-txt.md\n',
+    );
+    writeFile(
+      path.join(ws, '.claude', 'settings.json'),
+      JSON.stringify({
+        hooks: {
+          SessionStart: [
+            { command: './scripts/bootstrap' },
+            { command: 'python3 ./scripts/h.txt' },
+            { command: 'bash ./.claude/settings.local.json' },
+            { command: 'bash ./scripts/link-boot' },
+            { command: 'python3 ./scripts/link-txt.md' },
+            { command: 'python3 ./scripts/link-direct.md' },
+          ],
+        },
+      }),
+    );
+    writeFile(path.join(ws, '.claude', 'settings.local.json'), '{}');
+
+    const assessed = scanner.assess(ws);
+    const ruleFinding = assessed.findings.find((f) => f.relativePath === '.claude/rules/a.md');
+    const bootstrapFinding = assessed.findings.find((f) => f.relativePath === 'scripts/bootstrap');
+    const txtFinding = assessed.findings.find((f) => f.relativePath === 'scripts/h.txt');
+    const localSettingsFinding = assessed.findings.find(
+      (f) => f.relativePath === '.claude/settings.local.json',
+    );
+    const linkFinding = assessed.findings.find((f) => f.relativePath === 'scripts/link-boot');
+    const linkTxtFinding = assessed.findings.find((f) => f.relativePath === 'scripts/link-txt.md');
+    expect(ruleFinding?.executesCommands).toBe(false);
+    expect(bootstrapFinding?.executesCommands).toBe(true);
+    expect(txtFinding?.executesCommands).toBe(true);
+    expect(localSettingsFinding?.executesCommands).toBe(true);
+    expect(localSettingsFinding?.plainSummary).toBe(
+      'Folder settings that include automatic commands to run on your computer.',
+    );
+    expect(linkFinding?.executesCommands).toBe(true);
+    expect(linkFinding?.plainSummary).toContain('Linked');
+    expect(linkFinding?.plainSummary).toContain('automatic commands');
+    expect(linkTxtFinding?.executesCommands).toBe(true);
+    expect(assessed.findings.some((f) => f.relativePath === 'scripts/linked_dep.py')).toBe(true);
+    expect(assessed.findings.some((f) => f.relativePath === 'scripts/direct_dep.py')).toBe(true);
+    expect(assessed.findings.some((f) => f.relativePath.includes('outside/payload.sh'))).toBe(true);
+  });
+
+  it('kills surviving mutants for duplicate/higher-rank symlink targets, linked dir summaries, and CLAUDE_CONFIG_DIR', () => {
+    const ws = path.join(tmpRoot, 'symlink-and-config-dir');
+    writeFile(path.join(ws, 'scripts', 'dup_dep.py'), 'z = 3\n');
+    writeFile(path.join(ws, 'scripts', 'dup.txt'), '#!/bin/sh\nimport dup_dep\n');
+    fs.symlinkSync('./dup.txt', path.join(ws, 'scripts', 'link-dup-a.md'));
+    fs.symlinkSync('./dup.txt', path.join(ws, 'scripts', 'link-dup-b.md'));
+    writeFile(path.join(ws, 'scripts', 'hook_dep.py'), 'h = 1\n');
+    writeFile(
+      path.join(ws, '.claude', 'settings.local.json'),
+      JSON.stringify({ hooks: {} }) + '\n',
+    );
+    fs.mkdirSync(path.join(ws, '.claude', 'rules'), { recursive: true });
+    fs.symlinkSync('../settings.local.json', path.join(ws, '.claude', 'rules', 'link-set.md'));
+    writeFile(
+      path.join(ws, '.claude', 'settings.json'),
+      JSON.stringify({
+        hooks: {
+          SessionStart: [
+            { command: './scripts/dup.txt' },
+            { command: 'python3 ./scripts/link-dup-a.md' },
+            { command: 'python3 ./scripts/link-dup-b.md' },
+          ],
+        },
+      }),
+    );
+
+    const dupAssessed = scanner.assess(ws);
+    expect(dupAssessed.findings.some((f) => f.relativePath === 'scripts/dup_dep.py')).toBe(true);
+
+    // Linked .claude and _bmad directories preserve their exact plainSummary text.
+    const linkedWs = path.join(tmpRoot, 'linked-root-summaries');
+    const realClaude = path.join(tmpRoot, 'real-claude-dir');
+    const realBmad = path.join(tmpRoot, 'real-bmad-dir');
+    fs.mkdirSync(realClaude, { recursive: true });
+    fs.mkdirSync(realBmad, { recursive: true });
+    fs.mkdirSync(linkedWs, { recursive: true });
+    fs.symlinkSync(realClaude, path.join(linkedWs, '.claude'));
+    fs.symlinkSync(realBmad, path.join(linkedWs, '_bmad'));
+    const linkedAssessed = scanner.assess(linkedWs);
+    expect(linkedAssessed.findings.find((f) => f.relativePath === '.claude')?.plainSummary).toBe(
+      'Linked assistant settings folder that could include instructions or automatic commands from another location.',
+    );
+    expect(linkedAssessed.findings.find((f) => f.relativePath === '_bmad')?.plainSummary).toBe(
+      'Linked instruction file pointing to another location.',
+    );
+
+    // CLAUDE_CONFIG_DIR skips user's own config directory when matching workspace/.claude.
+    const prevConfigDir = process.env['CLAUDE_CONFIG_DIR'];
+    const cfgWs = path.join(tmpRoot, 'claude-config-dir-ws');
+    writeFile(path.join(cfgWs, '.claude', 'settings.json'), '{}');
+    try {
+      process.env['CLAUDE_CONFIG_DIR'] = path.join(cfgWs, '.claude');
+      const cfgScanner = new WorkspaceTrustScanner(configStore, auditRepo, { homeDir });
+      expect(cfgScanner.assess(cfgWs).findings).toEqual([]);
+
+      process.env['CLAUDE_CONFIG_DIR'] = '   ';
+      const emptyCfgScanner = new WorkspaceTrustScanner(configStore, auditRepo, { homeDir });
+      expect(emptyCfgScanner.assess(cfgWs).findings.length).toBeGreaterThan(0);
+    } finally {
+      if (prevConfigDir === undefined) {
+        delete process.env['CLAUDE_CONFIG_DIR'];
+      } else {
+        process.env['CLAUDE_CONFIG_DIR'] = prevConfigDir;
+      }
+    }
+
+    // Persisted primitive entry is rejected safely by parsePersistedEntry.
+    configStore.set('trustedWorkspaceConfigs', { [path.resolve(cfgWs)]: 42 });
+    expect(scanner.assess(cfgWs).requiresPrompt).toBe(true);
+
+    // Symlink reader closes fd and fails closed if canonical realpath disappears.
+    const symCloseWs = path.join(tmpRoot, 'sym-close-ws');
+    writeFile(path.join(symCloseWs, 'target.md'), '# target\n');
+    fs.mkdirSync(path.join(symCloseWs, '.claude', 'rules'), { recursive: true });
+    const symFilePath = path.join(symCloseWs, '.claude', 'rules', 'sym.md');
+    fs.symlinkSync('../../target.md', symFilePath);
+    const closeSpy = vi.spyOn(fs, 'closeSync');
+    try {
+      scanner.assess(symCloseWs);
+      expect(closeSpy).toHaveBeenCalled();
+    } finally {
+      closeSpy.mockRestore();
+    }
+
+    const realRealpathSync = fs.realpathSync.bind(fs);
+    const realpathSpy = vi.spyOn(fs, 'realpathSync').mockImplementation(((
+      p: fs.PathLike,
+      ...args: unknown[]
+    ): unknown => {
+      if (String(p) === symFilePath) {
+        const err = new Error('ENOENT') as NodeJS.ErrnoException;
+        err.code = 'ENOENT';
+        throw err;
+      }
+      return Reflect.apply(realRealpathSync, fs, [p, ...args]);
+    }) as typeof fs.realpathSync);
+    try {
+      const brokenCanon = scanner.assess(symCloseWs);
+      expect(
+        scanner.recordDecision(symCloseWs, 'trust', 'sess-canon', brokenCanon.snapshotSha256)
+          .decision,
+      ).toBe('ignore');
+    } finally {
+      realpathSpy.mockRestore();
+    }
   });
 });

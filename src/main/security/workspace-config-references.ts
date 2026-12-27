@@ -122,7 +122,8 @@ const OPAQUE_RUNNERS = new Set([
   'socat',
 ]);
 
-const SHELL_OPERATORS = new Set([';', '|', '&', '(', ')', '<', '>', '\n', '\r']);
+const REDIRECT_OP_TAIL = /^[<>|]+(?:&(?:[-0-9]+)?)?/;
+const SHELL_OPERATORS = new Set([';', '|', '&', '(', ')', '\n']);
 const PROJECT_VAR_PREFIXES = ['${CLAUDE_PROJECT_DIR}', '$CLAUDE_PROJECT_DIR', '{project-root}'];
 const HOME_VAR_PREFIXES = ['${HOME}', '$HOME'];
 const SAFE_SHELL_VARS = new Set([
@@ -174,6 +175,13 @@ const CONCATENATING_SUBCOMMAND_SHELLS = new Set(['cmd', 'pwsh', 'powershell']);
 const JS_RUNTIME_BINARIES = new Set(['node', 'nodejs', 'bun', 'tsx', 'ts-node']);
 const BUN_OPAQUE_SUBCOMMANDS = new Set(['run', 'x', 'exec', 'dlx', 'create']);
 const PYTHON_BINARY_PATTERN = /^(?:python[0-9.]*|py|pypy[0-9.]*)$/;
+const VERSIONED_OTHER_INTERPRETERS = /^(?:ruby|perl|php|lua|luajit)[0-9.]*$/;
+const RUBY_BINARY_PATTERN = /^ruby[0-9.]*$/;
+const PERL_BINARY_PATTERN = /^perl[0-9.]*$/;
+const PHP_BINARY_PATTERN = /^php[0-9.]*$/;
+const LUA_BINARY_PATTERN = /^lua(?:jit)?[0-9.]*$/;
+const SHELL_NO_VALUE_FLAG = /^(?:-[abCefhmnuvx]+|--(?:login|noprofile|norc|posix))$/;
+const PYTHON_NO_VALUE_FLAG = /^-[bBdEiIOqRsSuvx]+$/;
 const EXECUTABLE_EXT_PATTERN = /\.(?:exe|cmd|bat|com|ps1)$/i;
 const NODE_LONG_EVAL_FLAG =
   /^--(?:eval|print|input-type|require|import|loader|experimental-loader)(?:=|$)/i;
@@ -182,6 +190,7 @@ const NODE_PATH_VALUE_FLAGS = new Set([
   '--env-file-if-exists',
   '--redirect-warnings',
   '--diagnostic-dir',
+  '--report-dir',
   '--prof-process',
   '-c',
   '--conditions',
@@ -230,7 +239,21 @@ const SCRIPT_DIR_PATTERNS = [
 const EXECUTABLE_YAML_KEYS = new Set(['hooks', 'mcpservers', 'command', 'args', 'script', 'cwd']);
 
 const DOUBLE_QUOTED_ESCAPES = new Set(['"', '\\', '$']);
-const UNQUOTED_ESCAPES = new Set(['"', "'", '\\', ' ', '$']);
+const UNQUOTED_ESCAPES = new Set([
+  '"',
+  "'",
+  '\\',
+  ' ',
+  '$',
+  ';',
+  '|',
+  '&',
+  '(',
+  ')',
+  '<',
+  '>',
+  '#',
+]);
 const WRAPPER_VALUE_FLAGS: Record<string, ReadonlySet<string>> = {
   env: new Set(['-u', '--unset']),
   nice: new Set(['-n']),
@@ -250,6 +273,7 @@ interface ShellWord {
   readonly expandableText: string;
   readonly isCommandPosition: boolean;
   readonly precededByPipe: boolean;
+  readonly isRedirectTarget: boolean;
 }
 
 interface TokenizeResult {
@@ -303,18 +327,18 @@ function classifyInterpreterArg(
       ? 'encoded-command'
       : null;
   }
-  if (binaryBase === 'ruby') {
+  if (RUBY_BINARY_PATTERN.test(binaryBase)) {
     return argText === '-' || hasShortFlag(argText, 'er') || RUBY_LONG_EVAL_FLAG.test(argText)
       ? 'encoded-command'
       : null;
   }
-  if (binaryBase === 'perl') {
+  if (PERL_BINARY_PATTERN.test(binaryBase)) {
     return argText === '-' || hasShortFlag(argText, 'eEmM') ? 'encoded-command' : null;
   }
-  if (binaryBase === 'php') {
+  if (PHP_BINARY_PATTERN.test(binaryBase)) {
     return argText === '-r' || argText === '--run' ? 'encoded-command' : null;
   }
-  if (binaryBase === 'lua' || binaryBase === 'luajit') {
+  if (LUA_BINARY_PATTERN.test(binaryBase)) {
     return argText === '-' || /^-[eEl]/.test(argText) ? 'encoded-command' : null;
   }
   if (binaryBase === 'pwsh' || binaryBase === 'powershell') {
@@ -336,16 +360,29 @@ function interpreterLanguageForBinary(binaryBase: string): ScriptLanguage | null
   if (JS_RUNTIME_BINARIES.has(binaryBase)) {
     return 'js';
   }
-  if (
-    binaryBase === 'ruby' ||
-    binaryBase === 'perl' ||
-    binaryBase === 'php' ||
-    binaryBase === 'lua' ||
-    binaryBase === 'luajit'
-  ) {
+  if (VERSIONED_OTHER_INTERPRETERS.test(binaryBase)) {
     return 'unknown';
   }
   return null;
+}
+
+function isKnownNoValueInterpreterFlag(binaryBase: string, token: string): boolean {
+  if (SHELL_SUBCOMMAND_BINARIES.has(binaryBase)) {
+    return SHELL_NO_VALUE_FLAG.test(token);
+  }
+  if (PYTHON_BINARY_PATTERN.test(binaryBase)) {
+    return PYTHON_NO_VALUE_FLAG.test(token);
+  }
+  return false;
+}
+
+function isPotentialFlagValue(binaryBase: string, prevToken: string): boolean {
+  return (
+    prevToken !== '--' &&
+    prevToken.startsWith('-') &&
+    !prevToken.includes('=') &&
+    !isKnownNoValueInterpreterFlag(binaryBase, prevToken)
+  );
 }
 
 function isNonScriptFlagOperand(binaryBase: string, prevToken: string): boolean {
@@ -356,7 +393,7 @@ function isInterpreterScriptOperand(binaryBase: string, token: string, prevToken
   if (token.startsWith('-') || binaryBase === 'pwsh' || binaryBase === 'powershell') {
     return false;
   }
-  if (prevToken !== '--' && prevToken.startsWith('-') && !prevToken.includes('=')) {
+  if (isPotentialFlagValue(binaryBase, prevToken)) {
     return false;
   }
   return isExecutableScriptPath(token);
@@ -366,7 +403,8 @@ function isPipeSinkInterpreter(binaryBase: string): boolean {
   return (
     SHELL_SUBCOMMAND_BINARIES.has(binaryBase) ||
     PYTHON_BINARY_PATTERN.test(binaryBase) ||
-    JS_RUNTIME_BINARIES.has(binaryBase)
+    JS_RUNTIME_BINARIES.has(binaryBase) ||
+    VERSIONED_OTHER_INTERPRETERS.test(binaryBase)
   );
 }
 
@@ -395,7 +433,10 @@ export function normalizeScriptDirExpressions(input: string, scriptDir: string):
   }
   const sep = scriptDir.includes('\\') && !scriptDir.includes('/') ? '\\' : '/';
   const trimmedDir = scriptDir.replace(/[\\/]+$/, '');
-  result = result.replace(/%~dp0(?![\\/\s"';|&()<>]|$)/gi, `${trimmedDir}${sep}`);
+  result = result.replace(
+    /%~dp0(?!(?:[\\/\s;|&()<>]|$)|["'](?:[\\/\s;|&()<>]|$))/gi,
+    `${trimmedDir}${sep}`,
+  );
   result = result.replace(/%~dp0/gi, scriptDir);
   return result;
 }
@@ -410,7 +451,18 @@ function tokenizeShellWords(input: string): TokenizeResult {
   let sawUnquotedEquals = false;
   let isCommandPosition = true;
   let precededByPipe = false;
+  let nextIsRedirectTarget = false;
+  let paramBraceDepth = 0;
   let hasContent = false;
+
+  const resetWord = (): void => {
+    current = '';
+    expandable = '';
+    hasQuotes = false;
+    isAssignment = false;
+    sawUnquotedEquals = false;
+    hasContent = false;
+  };
 
   const flush = (): void => {
     if (hasContent) {
@@ -419,17 +471,16 @@ function tokenizeShellWords(input: string): TokenizeResult {
         hasQuotes,
         isAssignment,
         expandableText: expandable,
-        isCommandPosition,
-        precededByPipe,
+        isCommandPosition: nextIsRedirectTarget ? false : isCommandPosition,
+        precededByPipe: nextIsRedirectTarget ? false : precededByPipe,
+        isRedirectTarget: nextIsRedirectTarget,
       });
-      isCommandPosition = false;
-      precededByPipe = false;
-      current = '';
-      expandable = '';
-      hasQuotes = false;
-      isAssignment = false;
-      sawUnquotedEquals = false;
-      hasContent = false;
+      if (!nextIsRedirectTarget) {
+        isCommandPosition = false;
+        precededByPipe = false;
+      }
+      nextIsRedirectTarget = false;
+      resetWord();
     }
   };
 
@@ -459,19 +510,26 @@ function tokenizeShellWords(input: string): TokenizeResult {
     }
     if (ch === '\\' && i + 1 < input.length) {
       const next = input.charAt(i + 1);
-      if (next === '\n' || next === '\r') {
-        i += next === '\r' && input.charAt(i + 2) === '\n' ? 2 : 1;
+      if (next === '\n') {
+        i += 1;
+        continue;
+      }
+      if (next === '\r' && input.charAt(i + 2) === '\n') {
+        i += 2;
         continue;
       }
       if (UNQUOTED_ESCAPES.has(next)) {
         current += next;
+        if (next !== '$') {
+          expandable += next;
+        }
         hasContent = true;
         i += 1;
         continue;
       }
     }
-    if (ch === '#' && !hasContent) {
-      while (i + 1 < input.length && input.charAt(i + 1) !== '\n' && input.charAt(i + 1) !== '\r') {
+    if (ch === '#' && !hasContent && paramBraceDepth === 0) {
+      while (i + 1 < input.length && input.charAt(i + 1) !== '\n') {
         i += 1;
       }
       continue;
@@ -482,14 +540,53 @@ function tokenizeShellWords(input: string): TokenizeResult {
       hasContent = true;
       continue;
     }
-    if (SHELL_OPERATORS.has(ch)) {
+    if (ch === '$' && input.charAt(i + 1) === '{') {
+      paramBraceDepth += 1;
+      current += '${';
+      expandable += '${';
+      hasContent = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '}' && paramBraceDepth > 0) {
+      paramBraceDepth -= 1;
+      current += ch;
+      expandable += ch;
+      hasContent = true;
+      continue;
+    }
+    if (
+      paramBraceDepth === 0 &&
+      (ch === '<' || ch === '>' || (ch === '&' && input.charAt(i + 1) === '>'))
+    ) {
+      if (ch !== '&' && !hasQuotes && /^[0-9]+$/.test(current)) {
+        resetWord();
+      } else {
+        flush();
+      }
+      const start = ch === '&' ? i + 1 : i;
+      const tail = REDIRECT_OP_TAIL.exec(input.slice(start))?.[0] ?? '>';
+      i = start + tail.length - 1;
+      nextIsRedirectTarget = !/&[-0-9]+$/.test(tail);
+      continue;
+    }
+    if (paramBraceDepth === 0 && SHELL_OPERATORS.has(ch)) {
       flush();
       isCommandPosition = true;
       precededByPipe = ch === '|';
+      nextIsRedirectTarget = false;
       continue;
     }
-    if (/\s/.test(ch)) {
+    if (paramBraceDepth === 0 && ch !== '\r' && /\s/.test(ch)) {
       flush();
+      continue;
+    }
+    if (paramBraceDepth === 0 && ch === '\r' && input.charAt(i + 1) === '\n') {
+      flush();
+      isCommandPosition = true;
+      precededByPipe = false;
+      nextIsRedirectTarget = false;
+      i += 1;
       continue;
     }
     if (ch === '=' && !sawUnquotedEquals) {
@@ -606,16 +703,74 @@ function pushUnverifiable(
   });
 }
 
-const QUOTED_OR_ESCAPED_SUBSHELL_SCAN =
-  /'[^']*'|\\[\s\S]|"((?:\\[\s\S]|[^"\\])*)"|(?:^|[\s;|&()])#[^\r\n]*/g;
-
 function hasUnquotedSubshellOrBacktick(input: string): boolean {
-  const stripped = input.replace(
-    QUOTED_OR_ESCAPED_SUBSHELL_SCAN,
-    (_m: string, doubleQuotedInner: string | undefined): string =>
-      doubleQuotedInner !== undefined ? ` ${doubleQuotedInner.replace(/\\[\s\S]/g, '')} ` : ' ',
-  );
-  return stripped.includes('`') || stripped.includes('$(');
+  let quote: "'" | '"' | null = null;
+  let paramBraceDepth = 0;
+  let atCommentBoundary = true;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input.charAt(i);
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < input.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '`' || (ch === '$' && input.charAt(i + 1) === '(')) {
+        return true;
+      }
+      if (ch === '"') {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '\\' && i + 1 < input.length) {
+      const next = input.charAt(i + 1);
+      if (next === '\n') {
+        i += 1;
+        continue;
+      }
+      if (next === '\r' && input.charAt(i + 2) === '\n') {
+        i += 2;
+        continue;
+      }
+      atCommentBoundary = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '#' && atCommentBoundary && paramBraceDepth === 0) {
+      while (i + 1 < input.length && input.charAt(i + 1) !== '\n') {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      atCommentBoundary = false;
+      continue;
+    }
+    if (ch === '`' || (ch === '$' && input.charAt(i + 1) === '(')) {
+      return true;
+    }
+    if (ch === '$' && input.charAt(i + 1) === '{') {
+      paramBraceDepth += 1;
+      atCommentBoundary = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '}' && paramBraceDepth > 0) {
+      paramBraceDepth -= 1;
+      atCommentBoundary = false;
+      continue;
+    }
+    atCommentBoundary = ch !== '\r' && /[\s;|&()<>]/.test(ch);
+  }
+  return false;
 }
 
 function extractParameterDefaultValues(expandableText: string): string[] {
@@ -724,6 +879,15 @@ function collectCommandReferencesInternal(
     const candidate = unwrapAssignmentOrFlagValue(wordText);
     const lowerCandidate = candidate.toLowerCase();
     const baseLowerNoExt = normalizeExecutableBase(candidate);
+
+    if (word.isRedirectTarget) {
+      if (hasUnknownDynamicShellVar(word.expandableText)) {
+        pushUnverifiable(out, seen, primaryBaseDir, candidate, 'dynamic-command');
+      } else {
+        recordExpandedToken(candidate);
+      }
+      continue;
+    }
 
     if (UNAMBIGUOUS_ENCODED_FLAG.test(wordText)) {
       pushUnverifiable(out, seen, primaryBaseDir, wordText, 'encoded-command');
@@ -901,7 +1065,11 @@ function collectCommandReferencesInternal(
       !isNonScriptFlagOperand(activeCommandBase, prevText)
         ? interpreterLanguageForBinary(activeCommandBase)
         : null;
-    if (recordExpandedToken(candidate, cmdLang ?? undefined) && cmdLang !== null) {
+    if (
+      recordExpandedToken(candidate, cmdLang ?? undefined) &&
+      cmdLang !== null &&
+      !isPotentialFlagValue(activeCommandBase ?? '', prevText)
+    ) {
       sawInterpreterScript = true;
     }
   }
@@ -1097,10 +1265,12 @@ function extractJsonReferences(
       const isArgs = frame.inMcpServer && frame.key === 'args';
       const mcpBase = normalizeExecutableBase(frame.mcpCommand);
       const pastFlags: boolean[] = [];
+      const scriptArgFlags: boolean[] = [];
       let pastOptions = false;
-      let firstScriptArgIdx = -1;
+      let pastScriptArg = false;
       for (let i = 0; i < frame.value.length; i += 1) {
         pastFlags.push(pastOptions);
+        let isScriptArg = false;
         if (isArgs && typeof frame.value[i] === 'string') {
           const item = (frame.value[i] as string).trim();
           const prev =
@@ -1108,18 +1278,23 @@ function extractJsonReferences(
               ? (frame.value[i - 1] as string).trim()
               : '';
           if (
-            firstScriptArgIdx === -1 &&
+            !pastScriptArg &&
+            !pastOptions &&
             !item.startsWith('-') &&
             !isNonScriptFlagOperand(mcpBase, prev) &&
             expandTokenPath(unwrapAssignmentOrFlagValue(item), options.scanDir, options.homeDir) !==
               null
           ) {
-            firstScriptArgIdx = i;
+            isScriptArg = true;
+            if (!isPotentialFlagValue(mcpBase, prev)) {
+              pastScriptArg = true;
+            }
           }
           if (isInterpreterScriptOperand(mcpBase, item, prev)) {
             pastOptions = true;
           }
         }
+        scriptArgFlags.push(isScriptArg);
       }
       for (let i = frame.value.length - 1; i >= 0; i -= 1) {
         const prev =
@@ -1133,7 +1308,7 @@ function extractJsonReferences(
           mcpCommand: frame.mcpCommand,
           prevArg: prev,
           pastInterpreterOptions: pastFlags[i] ?? false,
-          isInterpreterScriptArg: i === firstScriptArgIdx,
+          isInterpreterScriptArg: scriptArgFlags[i] ?? false,
         });
       }
       continue;
@@ -1278,7 +1453,19 @@ function hasUnquotedYamlKey(line: string): boolean {
     return false;
   }
   const colonIdx = candidate.indexOf(':');
-  return colonIdx > 0 && /^[A-Za-z0-9_.-]+$/.test(candidate.slice(0, colonIdx).trim());
+  return (
+    colonIdx > 0 &&
+    (colonIdx === candidate.length - 1 || /\s/.test(candidate.charAt(colonIdx + 1))) &&
+    /^[A-Za-z0-9_.-]+$/.test(candidate.slice(0, colonIdx).trim())
+  );
+}
+
+function hasOddTrailingBackslashes(text: string): boolean {
+  let count = 0;
+  for (let i = text.length - 1; i >= 0 && text.charAt(i) === '\\'; i -= 1) {
+    count += 1;
+  }
+  return count % 2 === 1;
 }
 
 function advanceYamlFlowState(
@@ -1478,9 +1665,14 @@ function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
         commandValues.push(unquoteYamlScalar(blockState.flowBuffer));
         resetFlowState();
       } else {
+        const foldEscapedBreak =
+          blockState.flowQuote === '"' && hasOddTrailingBackslashes(blockState.flowBuffer);
         const stripped = advanceYamlFlowState(blockState, trimmed);
-        blockState.flowBuffer =
-          stripped === '' ? blockState.flowBuffer : `${blockState.flowBuffer} ${stripped}`;
+        if (foldEscapedBreak) {
+          blockState.flowBuffer = `${blockState.flowBuffer.slice(0, -1)}${stripped}`;
+        } else if (stripped !== '') {
+          blockState.flowBuffer = `${blockState.flowBuffer} ${stripped}`;
+        }
         tryFinishFlow();
         continue;
       }
