@@ -866,7 +866,7 @@ describe('extractPulledInReferences', () => {
       const refs = collectShellCommandRefs(`source "${expr}/lib.sh"`, scriptDir, HOME, WORKSPACE);
       expect(refs, expr).toEqual([
         {
-          rawToken: `${scriptDir}/lib.sh`,
+          rawToken: path.join(scriptDir, 'lib.sh'),
           resolvedPath: path.resolve(scriptDir, 'lib.sh'),
           executesCommands: true,
           explicit: true,
