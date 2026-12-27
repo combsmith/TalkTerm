@@ -533,16 +533,43 @@ export class ClaudeSdkBackend implements AgentBackend {
     });
   }
 
-  /** Clear cached and persisted SDK session state for all sessions bound to a workspace. */
+  /** Clear cached/persisted SDK session state and abort pending/active work for a workspace. */
   invalidateWorkspaceTrust(workspacePath: string): void {
     const target = tryRealpath(workspacePath);
+    const revokedSessions = new Set<string>();
     for (const [sessionId, boundWorkspace] of this.sessionWorkspaces.entries()) {
       if (boundWorkspace === target || isSameOrWithin(target, boundWorkspace)) {
+        revokedSessions.add(sessionId);
         this.sdkSessionIds.delete(sessionId);
         this.sdkSessionFingerprints.delete(sessionId);
         this.sessionHistory.delete(sessionId);
         this.onSdkSessionContext?.(sessionId, null);
       }
+    }
+    if (revokedSessions.size === 0) {
+      return;
+    }
+    this.denyQueuedRequestsForSessions(
+      this.permissionQueue,
+      revokedSessions,
+      'Workspace trust was revoked.',
+      () => {
+        this.presentNextPermission();
+      },
+    );
+    this.denyQueuedRequestsForSessions(
+      this.questionQueue,
+      revokedSessions,
+      'Workspace trust was revoked.',
+      () => {
+        this.presentNextQuestion();
+      },
+    );
+    if (this.activeSessionId !== null && revokedSessions.has(this.activeSessionId)) {
+      this.abortController?.abort();
+      this.activeQuery?.interrupt().catch((err: unknown) => {
+        console.debug('[SDK] Query interrupt after trust revocation failed:', err);
+      });
     }
   }
 
@@ -662,6 +689,25 @@ export class ClaudeSdkBackend implements AgentBackend {
       ],
     });
     this.wakeConsumer?.();
+  }
+
+  private denyQueuedRequestsForSessions(
+    queue: Array<{ sessionId: string; resolve: (result: SdkPermissionResult) => void }>,
+    sessionIds: ReadonlySet<string>,
+    message: string,
+    onHeadRemoved: () => void,
+  ): void {
+    const headWasRemoved = queue[0] !== undefined && sessionIds.has(queue[0].sessionId);
+    for (let i = queue.length - 1; i >= 0; i -= 1) {
+      const request = queue[i];
+      if (request !== undefined && sessionIds.has(request.sessionId)) {
+        queue.splice(i, 1);
+        request.resolve({ behavior: 'deny', message, interrupt: true });
+      }
+    }
+    if (headWasRemoved) {
+      onHeadRemoved();
+    }
   }
 
   private denyAllPermissions(message: string): void {

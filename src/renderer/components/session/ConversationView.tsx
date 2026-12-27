@@ -1060,35 +1060,32 @@ export function ConversationView({
   }
 
   /** Handle confirmation for destructive actions (ConfirmPlan) — resolves the matching SDK permission */
-  function handleConfirmApprove(): void {
-    const current = pendingConfirmRef.current;
-    if (current === null) return;
+  function handleConfirmApprove(requestId: string): void {
+    window.electronAPI.respondToConfirmation(true, requestId);
+    if (pendingConfirmRef.current?.requestId !== requestId) return;
     pendingNativePlanRef.current = false;
     pendingConfirmRef.current = null;
     setPendingConfirm(null);
     turnActiveRef.current = true;
-    window.electronAPI.respondToConfirmation(true, current.requestId);
     setAvatarState('thinking');
     setCaption(null);
     setIsCaptionVisible(false);
   }
-  function handleConfirmModify(): void {
-    const current = pendingConfirmRef.current;
-    if (current === null) return;
+  function handleConfirmModify(requestId: string): void {
+    window.electronAPI.respondToConfirmation(false, requestId);
+    if (pendingConfirmRef.current?.requestId !== requestId) return;
     pendingNativePlanRef.current = false;
     pendingConfirmRef.current = null;
     setPendingConfirm(null);
-    window.electronAPI.respondToConfirmation(false, current.requestId);
     setCaption('What would you like to change?');
     setIsCaptionVisible(true);
   }
-  function handleConfirmCancel(): void {
-    const current = pendingConfirmRef.current;
-    if (current === null) return;
+  function handleConfirmCancel(requestId: string): void {
+    window.electronAPI.respondToConfirmation(false, requestId);
+    if (pendingConfirmRef.current?.requestId !== requestId) return;
     pendingNativePlanRef.current = false;
     pendingConfirmRef.current = null;
     setPendingConfirm(null);
-    window.electronAPI.respondToConfirmation(false, current.requestId);
     window.electronAPI.cancelAgent();
     setCaption('Action cancelled.');
     setIsCaptionVisible(true);
@@ -1181,10 +1178,17 @@ export function ConversationView({
     <div className="flex h-full flex-col gap-4 overflow-y-auto border-r border-stage-bg bg-surface-muted p-4">
       {pendingConfirm !== null && (
         <ConfirmPlan
+          key={pendingConfirm.requestId}
           actionDescription={pendingConfirm.description}
-          onApprove={handleConfirmApprove}
-          onModify={handleConfirmModify}
-          onCancel={handleConfirmCancel}
+          onApprove={() => {
+            handleConfirmApprove(pendingConfirm.requestId);
+          }}
+          onModify={() => {
+            handleConfirmModify(pendingConfirm.requestId);
+          }}
+          onCancel={() => {
+            handleConfirmCancel(pendingConfirm.requestId);
+          }}
         />
       )}
       {activeError !== null && (

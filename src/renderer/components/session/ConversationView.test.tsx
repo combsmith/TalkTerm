@@ -2008,4 +2008,67 @@ describe('ConversationView', () => {
       'req-preserve',
     );
   });
+
+  it('sends the rendered confirmation requestId even if a replacement request arrives before commit', async () => {
+    render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s-confirm-race" />);
+
+    const cases: ReadonlyArray<{
+      firstId: string;
+      firstDesc: string;
+      secondId: string;
+      secondDesc: string;
+      buttonLabel: string;
+      expectedApproved: boolean;
+    }> = [
+      {
+        firstId: 'req-A',
+        firstDesc: 'First safe action',
+        secondId: 'req-B',
+        secondDesc: 'Second unseen action',
+        buttonLabel: 'Approve',
+        expectedApproved: true,
+      },
+      {
+        firstId: 'req-M1',
+        firstDesc: 'First modify action',
+        secondId: 'req-M2',
+        secondDesc: 'Second unseen modify',
+        buttonLabel: 'Modify',
+        expectedApproved: false,
+      },
+      {
+        firstId: 'req-C1',
+        firstDesc: 'First cancel action',
+        secondId: 'req-C2',
+        secondDesc: 'Second unseen cancel',
+        buttonLabel: 'Cancel',
+        expectedApproved: false,
+      },
+    ];
+
+    for (const c of cases) {
+      mockRespondToConfirmation.mockClear();
+      mockCancelAgent.mockClear();
+      simulateAgentEvent({
+        type: 'confirm-request',
+        requestId: c.firstId,
+        action: 'Bash',
+        description: c.firstDesc,
+      });
+      const btn = await screen.findByText(c.buttonLabel);
+      act(() => {
+        agentEventCallback?.({
+          type: 'confirm-request',
+          requestId: c.secondId,
+          action: 'Bash',
+          description: c.secondDesc,
+        });
+        fireEvent.click(btn);
+      });
+      expect(mockRespondToConfirmation).toHaveBeenCalledWith(c.expectedApproved, c.firstId);
+      expect(mockRespondToConfirmation).not.toHaveBeenCalledWith(expect.anything(), c.secondId);
+      expect(mockCancelAgent).not.toHaveBeenCalled();
+      expect(screen.getByText(c.secondDesc)).toBeInTheDocument();
+    }
+  });
 });

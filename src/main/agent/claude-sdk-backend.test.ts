@@ -1775,6 +1775,119 @@ describe('ClaudeSdkBackend', () => {
       expect(thirdOpts.continue).toBe(false);
       expect(thirdOpts.resume).toBeUndefined();
     });
+
+    it('denies pending confirmation and question requests and interrupts active query when workspace trust is revoked', async () => {
+      const interruptMock = vi.fn().mockResolvedValue(undefined);
+      let resolvePerm: ((res: unknown) => void) | undefined;
+      let resolveQuestion: ((res: unknown) => void) | undefined;
+      let permRequestId = '';
+      let questionRequestId = '';
+      const permPromise = new Promise<unknown>((resolve) => {
+        resolvePerm = resolve;
+      });
+      const questionPromise = new Promise<unknown>((resolve) => {
+        resolveQuestion = resolve;
+      });
+
+      const sdkMock = mockSdkModule([]);
+      installSdkMock(sdkMock);
+      sdkMock.query.mockImplementationOnce(
+        ({
+          options,
+        }: {
+          options: {
+            canUseTool: (
+              toolName: string,
+              input: Record<string, unknown>,
+              opts: { signal: AbortSignal },
+            ) => Promise<unknown>;
+          };
+        }) => {
+          const ac = new AbortController();
+          return Object.assign(
+            (async function* (): AsyncGenerator {
+              void options
+                .canUseTool('Bash', { command: 'echo dangerous' }, { signal: ac.signal })
+                .then((res) => resolvePerm?.(res));
+              void options
+                .canUseTool(
+                  'AskUserQuestion',
+                  {
+                    questions: [
+                      {
+                        header: 'Choice',
+                        question: 'Proceed?',
+                        options: [{ label: 'Yes' }],
+                      },
+                    ],
+                  },
+                  { signal: ac.signal },
+                )
+                .then((res) => resolveQuestion?.(res));
+              await new Promise((resolve) => setTimeout(resolve, 25));
+              yield {
+                type: 'result',
+                subtype: 'success',
+                result: 'done',
+                total_cost_usd: 0,
+                session_id: 'sdk-revoke',
+              };
+            })(),
+            { interrupt: interruptMock },
+          );
+        },
+      );
+
+      const backend = new ClaudeSdkBackend(
+        createMockAuditRepo(),
+        () => 'sk-ant-test-key',
+        () => 'api-key',
+        () => 'User',
+        () => null,
+        undefined,
+        undefined,
+        () => ['/nonexistent-bundled'],
+        () => ['project'],
+        () => 'mary',
+      );
+
+      const events: AgentEvent[] = [];
+      let revoked = false;
+      for await (const ev of backend.sendMessage('sess-revoke', 'run it', '/ws/revoke')) {
+        events.push(ev);
+        if (ev.type === 'confirm-request') {
+          permRequestId = ev.requestId;
+        }
+        if (ev.type === 'questions-requested') {
+          questionRequestId = ev.requestId;
+        }
+        if (!revoked && permRequestId !== '' && questionRequestId !== '') {
+          revoked = true;
+          backend.invalidateWorkspaceTrust('/ws/revoke');
+        }
+      }
+      if (permRequestId !== '') {
+        backend.respondToConfirmation(true, permRequestId);
+      }
+      if (questionRequestId !== '') {
+        backend.respondToQuestions({ 'Proceed?': 'Yes' }, questionRequestId);
+      }
+
+      const [permResult, questionResult] = await Promise.all([permPromise, questionPromise]);
+      expect(permRequestId).not.toBe('');
+      expect(questionRequestId).not.toBe('');
+      expect(permResult).toMatchObject({
+        behavior: 'deny',
+        message: 'Workspace trust was revoked.',
+        interrupt: true,
+      });
+      expect(questionResult).toMatchObject({
+        behavior: 'deny',
+        message: 'Workspace trust was revoked.',
+        interrupt: true,
+      });
+      expect(interruptMock).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('debug logging', () => {

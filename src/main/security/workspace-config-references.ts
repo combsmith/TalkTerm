@@ -199,6 +199,8 @@ const COMMAND_WRAPPERS = new Set([
   'setsid',
   'stdbuf',
   'timeout',
+  'busybox',
+  'toybox',
 ]);
 const ENV_UNVERIFIABLE_FLAG = /^(?:-S|--split-string|-C|--chdir)(?:=|$)/;
 const SHELL_VAR_PATTERN = /\$(?:\{([A-Za-z0-9_@#?*$-]+)(?::[^}]*)?\}|([A-Za-z0-9_@#?*$]+))/g;
@@ -307,6 +309,16 @@ function classifyInterpreterArg(
     return 'encoded-command';
   }
   return null;
+}
+
+function isInterpreterScriptOperand(binaryBase: string, token: string, prevToken: string): boolean {
+  if (token.startsWith('-') || binaryBase === 'pwsh' || binaryBase === 'powershell') {
+    return false;
+  }
+  if (prevToken !== '--' && prevToken.startsWith('-') && !prevToken.includes('=')) {
+    return false;
+  }
+  return isExecutableScriptPath(token);
 }
 
 function isPipeSinkInterpreter(binaryBase: string): boolean {
@@ -623,6 +635,7 @@ function collectCommandReferencesInternal(
   };
   let expectCommand = true;
   let activeCommandBase: string | null = null;
+  let pastInterpreterOptions = false;
   let inWrapper: string | null = null;
   let skipWrapperOptArg = false;
   let skipWrapperPositional = false;
@@ -635,6 +648,7 @@ function collectCommandReferencesInternal(
     if (word.isCommandPosition) {
       expectCommand = true;
       activeCommandBase = null;
+      pastInterpreterOptions = false;
       inWrapper = null;
       skipWrapperOptArg = false;
       skipWrapperPositional = false;
@@ -649,11 +663,14 @@ function collectCommandReferencesInternal(
       pushUnverifiable(out, seen, primaryBaseDir, wordText, 'encoded-command');
       continue;
     }
-    if (!expectCommand && activeCommandBase !== null) {
+    if (!expectCommand && activeCommandBase !== null && !pastInterpreterOptions) {
       const argReason = classifyInterpreterArg(activeCommandBase, wordText);
       if (argReason !== null) {
         pushUnverifiable(out, seen, primaryBaseDir, wordText, argReason);
         continue;
+      }
+      if (isInterpreterScriptOperand(activeCommandBase, wordText, prevText)) {
+        pastInterpreterOptions = true;
       }
     }
     if (skipWrapperOptArg) {
@@ -842,6 +859,7 @@ interface JsonStackFrame {
   readonly inEnvMap: boolean;
   readonly mcpCommand: string;
   readonly prevArg: string;
+  readonly pastInterpreterOptions: boolean;
 }
 
 function handleMcpStringLeaf(
@@ -859,7 +877,7 @@ function handleMcpStringLeaf(
     pushUnverifiable(out, seen, options.scanDir, text, 'encoded-command');
     return;
   }
-  if (frame.inMcpArgs && mcpCmdBase !== '') {
+  if (frame.inMcpArgs && !frame.pastInterpreterOptions && mcpCmdBase !== '') {
     const argReason = classifyInterpreterArg(mcpCmdBase, text);
     if (argReason !== null) {
       pushUnverifiable(out, seen, options.scanDir, text, argReason);
@@ -943,6 +961,7 @@ function extractJsonReferences(
           inEnvMap: pair[0] === 'env',
           mcpCommand: '',
           prevArg: '',
+          pastInterpreterOptions: false,
         });
       }
     }
@@ -955,6 +974,7 @@ function extractJsonReferences(
       inEnvMap: false,
       mcpCommand: '',
       prevArg: '',
+      pastInterpreterOptions: false,
     });
   }
 
@@ -991,6 +1011,21 @@ function extractJsonReferences(
     }
     if (Array.isArray(frame.value)) {
       const isArgs = frame.inMcpServer && frame.key === 'args';
+      const pastFlags: boolean[] = [];
+      let pastOptions = false;
+      for (let i = 0; i < frame.value.length; i += 1) {
+        pastFlags.push(pastOptions);
+        if (isArgs && typeof frame.value[i] === 'string') {
+          const item = (frame.value[i] as string).trim();
+          const prev =
+            i > 0 && typeof frame.value[i - 1] === 'string'
+              ? (frame.value[i - 1] as string).trim()
+              : '';
+          if (isInterpreterScriptOperand(normalizeExecutableBase(frame.mcpCommand), item, prev)) {
+            pastOptions = true;
+          }
+        }
+      }
       for (let i = frame.value.length - 1; i >= 0; i -= 1) {
         const prev =
           i > 0 && typeof frame.value[i - 1] === 'string' ? (frame.value[i - 1] as string) : '';
@@ -1002,6 +1037,7 @@ function extractJsonReferences(
           inEnvMap: frame.inEnvMap,
           mcpCommand: frame.mcpCommand,
           prevArg: prev,
+          pastInterpreterOptions: pastFlags[i] ?? false,
         });
       }
       continue;
@@ -1046,6 +1082,7 @@ function extractJsonReferences(
             inEnvMap: frame.inEnvMap || pair[0] === 'env',
             mcpCommand: nextMcpCommand,
             prevArg: '',
+            pastInterpreterOptions: false,
           });
         }
       }

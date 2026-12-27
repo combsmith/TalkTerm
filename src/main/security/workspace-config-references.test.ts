@@ -2275,4 +2275,99 @@ describe('extractPulledInReferences', () => {
     ]);
     expect(emptyArgsYaml.some((r) => r.reason === 'encoded-command')).toBe(false);
   });
+
+  it('stops classifying interpreter flags after the script operand and preserves busybox/toybox launcher checks', () => {
+    const commandRefs = (command: string): ReturnType<typeof extractPulledInReferences> =>
+      extractPulledInReferences({
+        sourceFilePath: path.join(WORKSPACE, '.claude', 'settings.json'),
+        content: Buffer.from(JSON.stringify({ hooks: { a: [{ command }] } }), 'utf-8'),
+        isJsonConfig: true,
+        isSettingsJson: true,
+        allowShellBangBlocks: false,
+        workspaceRoot: WORKSPACE,
+        scanDir: WORKSPACE,
+        homeDir: HOME,
+        isBenignSettingEntry: isBenign,
+      });
+
+    // Flags after an inspectable script operand (including after --) are passed to the script.
+    expect(commandRefs('node ./check.js -p demo').some((r) => r.reason === 'encoded-command')).toBe(
+      false,
+    );
+    expect(
+      commandRefs('node --conditions=dev ./check.js -p demo').some(
+        (r) => r.reason === 'encoded-command',
+      ),
+    ).toBe(false);
+    expect(
+      commandRefs('node -- ./check.js -p demo').some((r) => r.reason === 'encoded-command'),
+    ).toBe(false);
+    // -- alone without an inspectable script, flags before the script, value-flag operands, and pwsh remain blocked.
+    expect(commandRefs('node -- -p demo').some((r) => r.reason === 'encoded-command')).toBe(true);
+    expect(commandRefs('node -p demo').some((r) => r.reason === 'encoded-command')).toBe(true);
+    expect(
+      commandRefs('python3 -W ignore -c "1"').some((r) => r.reason === 'encoded-command'),
+    ).toBe(true);
+    expect(
+      commandRefs('node --env-file ./evil.js -p "1"').some((r) => r.reason === 'encoded-command'),
+    ).toBe(true);
+    expect(
+      commandRefs('powershell ./script.ps1 -EncodedCommand ZWNobyAx').some(
+        (r) => r.reason === 'encoded-command',
+      ),
+    ).toBe(true);
+
+    // Same option boundary applies to MCP args arrays.
+    const mcpRefsFor = (
+      serverConfig: Record<string, unknown>,
+    ): ReturnType<typeof extractPulledInReferences> =>
+      extractPulledInReferences({
+        sourceFilePath: path.join(WORKSPACE, '.mcp.json'),
+        content: Buffer.from(JSON.stringify({ mcpServers: { s: serverConfig } }), 'utf-8'),
+        isJsonConfig: true,
+        isSettingsJson: false,
+        allowShellBangBlocks: false,
+        workspaceRoot: WORKSPACE,
+        scanDir: WORKSPACE,
+        homeDir: HOME,
+        isBenignSettingEntry: isBenign,
+      });
+    expect(
+      mcpRefsFor({ command: 'node', args: ['./check.js', '-p', 'demo'] }).some(
+        (r) => r.reason === 'encoded-command',
+      ),
+    ).toBe(false);
+    expect(
+      mcpRefsFor({ command: 'node', args: ['--', './check.js', '-p'] }).some(
+        (r) => r.reason === 'encoded-command',
+      ),
+    ).toBe(false);
+    expect(
+      mcpRefsFor({ command: 'node', args: ['--', '-p'] }).some(
+        (r) => r.reason === 'encoded-command',
+      ),
+    ).toBe(true);
+    expect(
+      mcpRefsFor({ command: 'node', args: ['-p', 'demo'] }).some(
+        (r) => r.reason === 'encoded-command',
+      ),
+    ).toBe(true);
+    expect(
+      mcpRefsFor({ command: 'node', args: ['--env-file', './evil.js', '-p', '1'] }).some(
+        (r) => r.reason === 'encoded-command',
+      ),
+    ).toBe(true);
+
+    // Shell launchers such as busybox and toybox keep fail-closed recursion.
+    expect(
+      commandRefs("busybox sh -c 'npm run hook'").some(
+        (r) => r.unverifiable === true && r.reason === 'opaque-runner' && r.rawToken === 'npm',
+      ),
+    ).toBe(true);
+    expect(
+      commandRefs("toybox ash -c 'npm run hook'").some(
+        (r) => r.unverifiable === true && r.reason === 'opaque-runner' && r.rawToken === 'npm',
+      ),
+    ).toBe(true);
+  });
 });
