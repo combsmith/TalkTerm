@@ -5,6 +5,10 @@ export interface PulledInReference {
   readonly rawToken: string;
   readonly executesCommands: boolean;
   readonly explicit: boolean;
+  readonly unverifiable?: boolean;
+  readonly reason?: string;
+  readonly probeExtensions?: readonly string[];
+  readonly fallbackBaseDir?: string;
 }
 
 export interface ExtractReferencesOptions {
@@ -52,8 +56,40 @@ const IGNORED_COMMAND_BINARIES = new Set([
   'cmd.exe',
 ]);
 
+const OPAQUE_RUNNERS = new Set([
+  'npm',
+  'pnpm',
+  'yarn',
+  'npx',
+  'bunx',
+  'uvx',
+  'pipx',
+  'make',
+  'cargo',
+  'go',
+]);
+
+const SHELL_OPERATORS = new Set([';', '|', '&', '(', ')', '<', '>', '\n', '\r']);
 const PROJECT_VAR_PREFIXES = ['${CLAUDE_PROJECT_DIR}', '$CLAUDE_PROJECT_DIR', '{project-root}'];
 const HOME_VAR_PREFIXES = ['${HOME}', '$HOME'];
+const SAFE_SHELL_VARS = new Set([
+  '0',
+  '1',
+  '2',
+  '3',
+  '4',
+  '5',
+  '6',
+  '7',
+  '8',
+  '9',
+  '@',
+  '*',
+  '#',
+  '?',
+  '$',
+]);
+const KNOWN_DYNAMIC_TOKENS = new Set(['eval', 'iex', 'invoke-expression']);
 const URL_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
 const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:[\\/]/;
 const MARKDOWN_AT_IMPORT_PATTERN =
@@ -63,6 +99,31 @@ const PROJECT_PATH_PATTERN =
 const SHELL_BANG_BLOCK_PATTERN = /!`([^`\r\n]+)`/g;
 const FENCED_CODE_PATTERN = /```[\s\S]*?```|~~~[\s\S]*?~~~/g;
 const INLINE_CODE_PATTERN = /`[^`\r\n]*`/g;
+const FRONTMATTER_PATTERN = /^(?:\uFEFF)?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
+const SHELL_SUBCOMMAND_FLAG = /^-(?:[a-zA-Z]*c|command|file)$/i;
+const WINDOWS_SUBCOMMAND_FLAG = /^\/[ck]$/i;
+const ENCODED_COMMAND_FLAG = /^-(?:e|ec|enc|encodedcommand)$/i;
+const SHELL_VAR_PATTERN = /\$(?:\{([A-Za-z0-9_@#?*$-]+)(?::[^}]*)?\}|([A-Za-z0-9_@#?*$]+))/g;
+const SCRIPT_DIR_PATTERNS = [
+  /\$\(\s*dirname\s+"?\$0"?\s*\)/g,
+  /\$\(\s*dirname\s+"?\$\{BASH_SOURCE(?:\[0\])?\}"?\s*\)/g,
+  /\$\{0%\/\*\}/g,
+  /\$\{BASH_SOURCE(?:\[0\])?%\/\*\}/g,
+  /\$PSScriptRoot/gi,
+  /%~dp0/gi,
+];
+const EXECUTABLE_YAML_KEYS = new Set(['hooks', 'mcpservers', 'command', 'args', 'script', 'cwd']);
+
+interface ShellWord {
+  readonly text: string;
+  readonly quoted: "'" | '"' | null;
+  readonly isCommandPosition: boolean;
+}
+
+interface TokenizeResult {
+  readonly tokens: ShellWord[];
+  readonly unterminatedQuote: boolean;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -70,6 +131,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function isExecutableScriptPath(filePath: string): boolean {
   return SCRIPT_EXTENSIONS.has(path.extname(filePath).toLowerCase());
+}
+
+function isShellSubcommandFlag(token: string): boolean {
+  return SHELL_SUBCOMMAND_FLAG.test(token) || WINDOWS_SUBCOMMAND_FLAG.test(token);
 }
 
 function trimTrailingChars(value: string, chars: string): string {
@@ -80,18 +145,81 @@ function trimTrailingChars(value: string, chars: string): string {
   return value.slice(0, end);
 }
 
-function splitCommandTokens(input: string): string[] {
-  const matches = input.match(/'[^']*'|"[^"]*"|[^\s;|&()<>]+/g);
-  if (matches === null) {
-    return [];
+function normalizeScriptDirExpressions(input: string, scriptDir: string): string {
+  let result = input;
+  for (const pattern of SCRIPT_DIR_PATTERNS) {
+    result = result.replace(pattern, scriptDir);
   }
-  return matches.map((token) =>
-    token.length >= 2 &&
-    ((token.startsWith("'") && token.endsWith("'")) ||
-      (token.startsWith('"') && token.endsWith('"')))
-      ? token.slice(1, -1)
-      : token,
-  );
+  return result;
+}
+
+function tokenizeShellWords(input: string): TokenizeResult {
+  const tokens: ShellWord[] = [];
+  let current = '';
+  let quote: "'" | '"' | null = null;
+  let startedQuoted: "'" | '"' | null = null;
+  let isCommandPosition = true;
+  let hasContent = false;
+
+  const flush = (): void => {
+    if (hasContent) {
+      tokens.push({ text: current, quoted: startedQuoted, isCommandPosition });
+      isCommandPosition = false;
+      current = '';
+      startedQuoted = null;
+      hasContent = false;
+    }
+  };
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input.charAt(i);
+    if (quote !== null) {
+      if (ch === '\\' && quote === '"' && i + 1 < input.length) {
+        const next = input.charAt(i + 1);
+        if (next === '"' || next === '\\') {
+          current += next;
+          i += 1;
+          continue;
+        }
+      }
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      if (!hasContent) {
+        startedQuoted = ch;
+      }
+      hasContent = true;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < input.length) {
+      const next = input.charAt(i + 1);
+      if (next === '"' || next === "'" || next === '\\' || next === ' ') {
+        current += next;
+        hasContent = true;
+        i += 1;
+        continue;
+      }
+    }
+    if (SHELL_OPERATORS.has(ch)) {
+      flush();
+      isCommandPosition = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      flush();
+      continue;
+    }
+    current += ch;
+    hasContent = true;
+  }
+  flush();
+  return { tokens, unterminatedQuote: quote !== null };
 }
 
 function unwrapAssignmentOrFlagValue(token: string): string {
@@ -104,7 +232,7 @@ function unwrapAssignmentOrFlagValue(token: string): string {
 
 function expandTokenPath(
   rawToken: string,
-  scanDir: string,
+  baseDir: string,
   homeDir: string,
 ): { resolvedPath: string; explicit: boolean } | null {
   if (rawToken === '' || URL_PATTERN.test(rawToken)) {
@@ -112,11 +240,11 @@ function expandTokenPath(
   }
   for (const prefix of PROJECT_VAR_PREFIXES) {
     if (rawToken === prefix) {
-      return { resolvedPath: path.resolve(scanDir), explicit: true };
+      return { resolvedPath: path.resolve(baseDir), explicit: true };
     }
     if (rawToken.startsWith(`${prefix}/`) || rawToken.startsWith(`${prefix}\\`)) {
       return {
-        resolvedPath: path.resolve(scanDir, rawToken.slice(prefix.length + 1)),
+        resolvedPath: path.resolve(baseDir, rawToken.slice(prefix.length + 1)),
         explicit: true,
       };
     }
@@ -140,7 +268,7 @@ function expandTokenPath(
     path.isAbsolute(rawToken) ||
     WINDOWS_DRIVE_PATTERN.test(rawToken)
   ) {
-    return { resolvedPath: path.resolve(scanDir, rawToken), explicit: true };
+    return { resolvedPath: path.resolve(baseDir, rawToken), explicit: true };
   }
   if (rawToken.startsWith('-') || rawToken.startsWith('@')) {
     return null;
@@ -148,60 +276,223 @@ function expandTokenPath(
   const hasSeparator = rawToken.includes('/') || rawToken.includes('\\');
   const ext = path.extname(rawToken).toLowerCase();
   if (hasSeparator || KNOWN_FILE_EXTENSIONS.has(ext)) {
-    return { resolvedPath: path.resolve(scanDir, rawToken), explicit: false };
+    return { resolvedPath: path.resolve(baseDir, rawToken), explicit: false };
   }
   return null;
 }
 
-function collectCommandReferences(
-  commandText: string,
-  scanDir: string,
+function pushUniqueRef(out: PulledInReference[], seen: Set<string>, ref: PulledInReference): void {
+  const key =
+    ref.unverifiable === true
+      ? `unverifiable:${ref.reason ?? 'unknown'}:${ref.rawToken}`
+      : `ref:${ref.resolvedPath}:${String(ref.explicit)}:${String(ref.executesCommands)}`;
+  if (!seen.has(key)) {
+    seen.add(key);
+    out.push(ref);
+  }
+}
+
+function hasUnknownDynamicShellVar(text: string): boolean {
+  SHELL_VAR_PATTERN.lastIndex = 0;
+  let match = SHELL_VAR_PATTERN.exec(text);
+  while (match !== null) {
+    const varName = match[1] ?? match[2] ?? '';
+    if (varName !== 'CLAUDE_PROJECT_DIR' && varName !== 'HOME' && !SAFE_SHELL_VARS.has(varName)) {
+      return true;
+    }
+    match = SHELL_VAR_PATTERN.exec(text);
+  }
+  return false;
+}
+
+function pushUnverifiable(
+  out: PulledInReference[],
+  seen: Set<string>,
+  baseDir: string,
+  rawToken: string,
+  reason: string,
+): void {
+  pushUniqueRef(out, seen, {
+    rawToken,
+    resolvedPath: path.resolve(baseDir, rawToken),
+    executesCommands: true,
+    explicit: true,
+    unverifiable: true,
+    reason,
+  });
+}
+
+const QUOTED_OR_ESCAPED_SUBSHELL_SCAN = /'[^']*'|\\[\s\S]|"((?:\\[\s\S]|[^"\\])*)"/g;
+
+function hasUnquotedSubshellOrBacktick(input: string): boolean {
+  const stripped = input.replace(
+    QUOTED_OR_ESCAPED_SUBSHELL_SCAN,
+    (_m: string, doubleQuotedInner: string | undefined): string =>
+      doubleQuotedInner !== undefined ? ` ${doubleQuotedInner.replace(/\\[\s\S]/g, '')} ` : ' ',
+  );
+  return stripped.includes('`') || stripped.includes('$(');
+}
+
+function collectCommandReferencesInternal(
+  rawCommandText: string,
+  primaryBaseDir: string,
   homeDir: string,
   out: PulledInReference[],
   seen: Set<string>,
+  fallbackBaseDir: string | undefined,
+  recursionDepth: number,
 ): void {
-  for (const rawPart of splitCommandTokens(commandText)) {
-    const candidate = unwrapAssignmentOrFlagValue(rawPart);
-    if (IGNORED_COMMAND_BINARIES.has(candidate.toLowerCase())) {
+  if (recursionDepth > 4) {
+    pushUnverifiable(out, seen, primaryBaseDir, rawCommandText.slice(0, 60), 'dynamic-command');
+    return;
+  }
+  const normalized = normalizeScriptDirExpressions(rawCommandText, primaryBaseDir);
+  if (hasUnquotedSubshellOrBacktick(normalized)) {
+    pushUnverifiable(out, seen, primaryBaseDir, normalized.slice(0, 60), 'dynamic-command');
+  }
+  const { tokens, unterminatedQuote } = tokenizeShellWords(normalized);
+  if (unterminatedQuote) {
+    pushUnverifiable(out, seen, primaryBaseDir, normalized.slice(0, 60), 'unterminated-quote');
+  }
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const word = tokens[i];
+    if (word === undefined) {
       continue;
     }
-    const expanded = expandTokenPath(candidate, scanDir, homeDir);
-    if (expanded === null) {
+    const prevText = i > 0 ? (tokens[i - 1]?.text ?? '') : '';
+    const candidate = unwrapAssignmentOrFlagValue(word.text);
+    const lowerCandidate = candidate.toLowerCase();
+    const baseLower = path.posix.basename(candidate.replace(/\\/g, '/')).toLowerCase();
+
+    if (ENCODED_COMMAND_FLAG.test(word.text)) {
+      pushUnverifiable(out, seen, primaryBaseDir, word.text, 'encoded-command');
       continue;
     }
-    const key = `cmd:${expanded.resolvedPath}:${String(expanded.explicit)}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      out.push({
+    if (word.isCommandPosition && KNOWN_DYNAMIC_TOKENS.has(lowerCandidate)) {
+      pushUnverifiable(out, seen, primaryBaseDir, candidate, 'dynamic-command');
+      continue;
+    }
+    if (word.isCommandPosition && OPAQUE_RUNNERS.has(baseLower)) {
+      pushUnverifiable(out, seen, primaryBaseDir, candidate, 'opaque-runner');
+      continue;
+    }
+    if (word.quoted !== "'" && hasUnknownDynamicShellVar(candidate)) {
+      pushUnverifiable(out, seen, primaryBaseDir, candidate, 'dynamic-command');
+      continue;
+    }
+    if (word.quoted !== null && isShellSubcommandFlag(prevText)) {
+      collectCommandReferencesInternal(
+        word.text,
+        primaryBaseDir,
+        homeDir,
+        out,
+        seen,
+        fallbackBaseDir,
+        recursionDepth + 1,
+      );
+      continue;
+    }
+    if (IGNORED_COMMAND_BINARIES.has(lowerCandidate)) {
+      continue;
+    }
+
+    const expanded = expandTokenPath(candidate, primaryBaseDir, homeDir);
+    if (expanded !== null) {
+      pushUniqueRef(out, seen, {
         rawToken: candidate,
         resolvedPath: expanded.resolvedPath,
         executesCommands: true,
         explicit: expanded.explicit,
+        ...(fallbackBaseDir !== undefined ? { fallbackBaseDir } : {}),
       });
     }
   }
 }
 
-function collectStringLeaves(root: unknown, leaves: string[]): void {
-  const stack: unknown[] = [root];
-  while (stack.length > 0) {
-    const value = stack.pop();
-    if (typeof value === 'string') {
-      leaves.push(value);
-      continue;
-    }
-    if (Array.isArray(value)) {
-      for (let i = value.length - 1; i >= 0; i -= 1) {
-        stack.push(value[i]);
-      }
-      continue;
-    }
-    if (isRecord(value)) {
-      const entries = Object.values(value);
-      for (let i = entries.length - 1; i >= 0; i -= 1) {
-        stack.push(entries[i]);
-      }
-    }
+export function collectShellCommandRefs(
+  commandText: string,
+  primaryBaseDir: string,
+  homeDir: string,
+  fallbackBaseDir?: string,
+): PulledInReference[] {
+  const out: PulledInReference[] = [];
+  const seen = new Set<string>();
+  collectCommandReferencesInternal(
+    commandText,
+    primaryBaseDir,
+    homeDir,
+    out,
+    seen,
+    fallbackBaseDir,
+    0,
+  );
+  return out;
+}
+
+interface JsonStackFrame {
+  readonly value: unknown;
+  readonly key: string;
+  readonly inMcpServer: boolean;
+  readonly inMcpArgs: boolean;
+  readonly prevArg: string;
+}
+
+function handleMcpStringLeaf(
+  frame: JsonStackFrame,
+  options: ExtractReferencesOptions,
+  out: PulledInReference[],
+  seen: Set<string>,
+): void {
+  const text = (frame.value as string).trim();
+  if (text === '') {
+    return;
+  }
+  if (frame.inMcpArgs && isShellSubcommandFlag(frame.prevArg)) {
+    collectCommandReferencesInternal(
+      text,
+      options.scanDir,
+      options.homeDir,
+      out,
+      seen,
+      undefined,
+      0,
+    );
+    return;
+  }
+  const candidate = frame.inMcpArgs ? unwrapAssignmentOrFlagValue(text) : text;
+  if (hasUnknownDynamicShellVar(candidate)) {
+    pushUnverifiable(out, seen, options.scanDir, candidate, 'dynamic-command');
+    return;
+  }
+  if (IGNORED_COMMAND_BINARIES.has(candidate.toLowerCase())) {
+    return;
+  }
+  const lower = path.posix.basename(candidate.replace(/\\/g, '/')).toLowerCase();
+  if ((frame.key === 'command' || frame.inMcpArgs) && OPAQUE_RUNNERS.has(lower)) {
+    pushUnverifiable(out, seen, options.scanDir, candidate, 'opaque-runner');
+    return;
+  }
+  const expanded = expandTokenPath(candidate, options.scanDir, options.homeDir);
+  if (expanded !== null) {
+    pushUniqueRef(out, seen, {
+      rawToken: candidate,
+      resolvedPath: expanded.resolvedPath,
+      executesCommands: true,
+      explicit: expanded.explicit,
+    });
+    return;
+  }
+  if (!frame.inMcpArgs && frame.key !== 'cwd') {
+    collectCommandReferencesInternal(
+      text,
+      options.scanDir,
+      options.homeDir,
+      out,
+      seen,
+      undefined,
+      0,
+    );
   }
 }
 
@@ -216,19 +507,183 @@ function extractJsonReferences(
   } catch {
     return;
   }
-  const leaves: string[] = [];
+  const stack: JsonStackFrame[] = [];
   if (options.isSettingsJson && isRecord(parsed)) {
-    for (const [key, value] of Object.entries(parsed)) {
-      if (!options.isBenignSettingEntry(key, value)) {
-        collectStringLeaves(value, leaves);
+    const entries = Object.entries(parsed);
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const pair = entries[i];
+      if (pair !== undefined && !options.isBenignSettingEntry(pair[0], pair[1])) {
+        stack.push({
+          value: pair[1],
+          key: pair[0],
+          inMcpServer: pair[0] === 'mcpServers',
+          inMcpArgs: false,
+          prevArg: '',
+        });
       }
     }
   } else {
-    collectStringLeaves(parsed, leaves);
+    stack.push({ value: parsed, key: '', inMcpServer: false, inMcpArgs: false, prevArg: '' });
   }
-  for (const leaf of leaves) {
-    collectCommandReferences(leaf, options.scanDir, options.homeDir, out, seen);
+
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (frame === undefined) {
+      break;
+    }
+    if (typeof frame.value === 'string') {
+      if (
+        frame.inMcpServer &&
+        (frame.key === 'command' || frame.key === 'cwd' || frame.inMcpArgs)
+      ) {
+        handleMcpStringLeaf(frame, options, out, seen);
+      } else {
+        collectCommandReferencesInternal(
+          frame.value,
+          options.scanDir,
+          options.homeDir,
+          out,
+          seen,
+          undefined,
+          0,
+        );
+      }
+      continue;
+    }
+    if (Array.isArray(frame.value)) {
+      const isArgs = frame.inMcpServer && frame.key === 'args';
+      for (let i = frame.value.length - 1; i >= 0; i -= 1) {
+        const prev =
+          i > 0 && typeof frame.value[i - 1] === 'string' ? (frame.value[i - 1] as string) : '';
+        stack.push({
+          value: frame.value[i],
+          key: frame.key,
+          inMcpServer: frame.inMcpServer,
+          inMcpArgs: isArgs,
+          prevArg: prev,
+        });
+      }
+      continue;
+    }
+    if (isRecord(frame.value)) {
+      const entries = Object.entries(frame.value);
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const pair = entries[i];
+        if (pair !== undefined) {
+          stack.push({
+            value: pair[1],
+            key: pair[0],
+            inMcpServer: frame.inMcpServer || pair[0] === 'mcpServers',
+            inMcpArgs: false,
+            prevArg: '',
+          });
+        }
+      }
+    }
   }
+}
+
+interface YamlFrontmatterInfo {
+  readonly hasExecutableHooks: boolean;
+  readonly commandValues: string[];
+}
+
+function unquoteYamlScalar(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function isEmptyYamlValue(value: string): boolean {
+  const trimmed = value.trim();
+  return trimmed === '{}' || trimmed === '[]' || trimmed === 'null' || trimmed === '~';
+}
+
+function extractYamlFrontmatterInfo(yamlText: string): YamlFrontmatterInfo {
+  let hasExecutableHooks = false;
+  const commandValues: string[] = [];
+  let activeTopKey = '';
+  let inExecBlock = false;
+  let blockIndent = -1;
+
+  const shouldStartExecBlock = (key: string, rest: string): boolean => {
+    if (!EXECUTABLE_YAML_KEYS.has(key) || rest === '' || isEmptyYamlValue(rest)) {
+      return false;
+    }
+    if (rest === '|' || rest === '>' || rest === '|-' || rest === '>-') {
+      return true;
+    }
+    commandValues.push(unquoteYamlScalar(rest));
+    return false;
+  };
+
+  for (const rawLine of yamlText.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed === '' || trimmed.startsWith('#')) {
+      continue;
+    }
+    const indent = rawLine.length - rawLine.trimStart().length;
+    if (inExecBlock) {
+      if (indent > blockIndent) {
+        commandValues.push(trimmed);
+        continue;
+      }
+      inExecBlock = false;
+      blockIndent = -1;
+    }
+
+    if (indent === 0) {
+      const colonIdx = rawLine.indexOf(':');
+      if (colonIdx > 0) {
+        const key = rawLine.slice(0, colonIdx).trim().toLowerCase();
+        const rest = rawLine.slice(colonIdx + 1).trim();
+        activeTopKey = key;
+        if ((key === 'hooks' || key === 'mcpservers') && !isEmptyYamlValue(rest)) {
+          hasExecutableHooks = true;
+        }
+        if (shouldStartExecBlock(key, rest)) {
+          inExecBlock = true;
+          blockIndent = indent;
+        }
+      }
+      continue;
+    }
+
+    if (!EXECUTABLE_YAML_KEYS.has(activeTopKey)) {
+      continue;
+    }
+    if (activeTopKey === 'hooks' || activeTopKey === 'mcpservers') {
+      hasExecutableHooks = true;
+    }
+    const listItem = trimmed.startsWith('- ') ? trimmed.slice(2).trim() : trimmed;
+    const colonIdx = listItem.indexOf(':');
+    if (colonIdx > 0) {
+      const nestedKey = listItem.slice(0, colonIdx).trim().toLowerCase();
+      const rest = listItem.slice(colonIdx + 1).trim();
+      if (shouldStartExecBlock(nestedKey, rest)) {
+        inExecBlock = true;
+        blockIndent = indent;
+      }
+    } else if (trimmed.startsWith('- ')) {
+      commandValues.push(unquoteYamlScalar(listItem));
+    }
+  }
+
+  return { hasExecutableHooks, commandValues };
+}
+
+export function hasExecutableFrontmatter(content: Buffer): boolean {
+  const match = FRONTMATTER_PATTERN.exec(content.toString('utf-8'));
+  if (match === null) {
+    return false;
+  }
+  return extractYamlFrontmatterInfo(match[1] ?? '').hasExecutableHooks;
 }
 
 function extractMarkdownReferences(
@@ -237,11 +692,53 @@ function extractMarkdownReferences(
   seen: Set<string>,
 ): void {
   const rawText = options.content.toString('utf-8');
+  const ext = path.extname(options.sourceFilePath).toLowerCase();
+  const isYamlFile = ext === '.yaml' || ext === '.yml';
+
+  if (isYamlFile) {
+    const info = extractYamlFrontmatterInfo(rawText);
+    for (const cmd of info.commandValues) {
+      collectCommandReferencesInternal(
+        cmd,
+        options.scanDir,
+        options.homeDir,
+        out,
+        seen,
+        undefined,
+        0,
+      );
+    }
+  } else {
+    const fmMatch = FRONTMATTER_PATTERN.exec(rawText);
+    if (fmMatch !== null) {
+      const info = extractYamlFrontmatterInfo(fmMatch[1] ?? '');
+      for (const cmd of info.commandValues) {
+        collectCommandReferencesInternal(
+          cmd,
+          options.scanDir,
+          options.homeDir,
+          out,
+          seen,
+          undefined,
+          0,
+        );
+      }
+    }
+  }
+
   if (options.allowShellBangBlocks) {
     SHELL_BANG_BLOCK_PATTERN.lastIndex = 0;
     let bangMatch = SHELL_BANG_BLOCK_PATTERN.exec(rawText);
     while (bangMatch !== null) {
-      collectCommandReferences(bangMatch[1] ?? '', options.scanDir, options.homeDir, out, seen);
+      collectCommandReferencesInternal(
+        bangMatch[1] ?? '',
+        options.scanDir,
+        options.homeDir,
+        out,
+        seen,
+        undefined,
+        0,
+      );
       bangMatch = SHELL_BANG_BLOCK_PATTERN.exec(rawText);
     }
   }
@@ -264,16 +761,12 @@ function extractMarkdownReferences(
       const resolvedPath = rawTarget.startsWith('~/')
         ? path.resolve(options.homeDir, rawTarget.slice(2))
         : path.resolve(sourceDir, rawTarget);
-      const key = `md:${resolvedPath}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        out.push({
-          rawToken: rawTarget,
-          resolvedPath,
-          executesCommands: isExecutableScriptPath(rawTarget),
-          explicit,
-        });
-      }
+      pushUniqueRef(out, seen, {
+        rawToken: rawTarget,
+        resolvedPath,
+        executesCommands: isExecutableScriptPath(rawTarget),
+        explicit,
+      });
     }
     importMatch = MARKDOWN_AT_IMPORT_PATTERN.exec(sanitizedText);
   }
@@ -286,16 +779,12 @@ function extractMarkdownReferences(
     if (rawRel.length > 0 && !/[*?{}<>]/.test(rawRel)) {
       const resolvedPath = path.resolve(options.scanDir, rawRel);
       const executesCommands = isExecutableScriptPath(rawRel);
-      const key = `proj:${resolvedPath}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        out.push({
-          rawToken: fullMatch,
-          resolvedPath,
-          executesCommands,
-          explicit: executesCommands,
-        });
-      }
+      pushUniqueRef(out, seen, {
+        rawToken: fullMatch,
+        resolvedPath,
+        executesCommands,
+        explicit: executesCommands,
+      });
     }
     projectMatch = PROJECT_PATH_PATTERN.exec(sanitizedText);
   }

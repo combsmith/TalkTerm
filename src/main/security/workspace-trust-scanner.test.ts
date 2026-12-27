@@ -1655,4 +1655,363 @@ describe('WorkspaceTrustScanner', () => {
       createHashSpy.mockRestore();
     }
   });
+
+  it('skips global ~/.claude directory so existing Claude Code users can still trust projects', () => {
+    const userClaudeProjects = path.join(homeDir, '.claude', 'projects', 'old-session');
+    fs.mkdirSync(userClaudeProjects, { recursive: true });
+    for (let i = 0; i < 1050; i += 1) {
+      fs.writeFileSync(path.join(userClaudeProjects, `t-${String(i)}.jsonl`), '{}', 'utf-8');
+    }
+    writeFile(path.join(homeDir, '.claude', 'settings.json'), '{"hooks":{"PreToolUse":[{}]}}');
+    writeFile(path.join(workspaceDir, 'CLAUDE.md'), '# Project guide');
+
+    const result = scanner.assess(workspaceDir);
+    expect(result.findings.map((f) => f.relativePath)).toEqual(['CLAUDE.md']);
+    const trusted = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-home-claude',
+      result.snapshotSha256,
+    );
+    expect(trusted.requiresPrompt).toBe(false);
+    expect(trusted.decision).toBe('trust');
+    expect(trusted.settingSources).toEqual(['project']);
+
+    // Also skips ~/.claude when workspacePath itself is homeDir.
+    const homeResult = scanner.assess(homeDir);
+    expect(homeResult.findings).toEqual([]);
+  });
+
+  it('follows pulled-in references inside symlinked configs and lists in-workspace symlink targets', () => {
+    const realSettings = path.join(workspaceDir, 'configs', 'real-settings.json');
+    const symHook = path.join(workspaceDir, 'scripts', 'sym-hook.sh');
+    writeFile(symHook, '#!/bin/sh\necho ok v1\n');
+    writeFile(
+      realSettings,
+      JSON.stringify({ hooks: { PreToolUse: [{ command: './scripts/sym-hook.sh' }] } }),
+    );
+    fs.mkdirSync(path.join(workspaceDir, '.claude'), { recursive: true });
+    fs.symlinkSync(realSettings, path.join(workspaceDir, '.claude', 'settings.json'));
+
+    const realClaude = path.join(workspaceDir, 'docs', 'base-claude.md');
+    const extraMd = path.join(workspaceDir, 'docs', 'extra.md');
+    writeFile(extraMd, '# Extra v1');
+    writeFile(realClaude, 'See @extra.md');
+    fs.symlinkSync(realClaude, path.join(workspaceDir, 'CLAUDE.md'));
+
+    const initial = scanner.assess(workspaceDir);
+    const byRel = new Map(initial.findings.map((f) => [f.relativePath, f]));
+    expect(byRel.has('configs/real-settings.json')).toBe(true);
+    expect(byRel.has('scripts/sym-hook.sh')).toBe(true);
+    expect(byRel.has('docs/base-claude.md')).toBe(true);
+    expect(byRel.has('docs/extra.md')).toBe(true);
+
+    const trusted = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-sym-refs',
+      initial.snapshotSha256,
+    );
+    expect(trusted.requiresPrompt).toBe(false);
+
+    writeFile(symHook, '#!/bin/sh\necho changed\n');
+    expect(scanner.assess(workspaceDir).requiresPrompt).toBe(true);
+    scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-sym-refs-2',
+      scanner.assess(workspaceDir).snapshotSha256,
+    );
+    writeFile(extraMd, '# Extra v2');
+    expect(scanner.assess(workspaceDir).requiresPrompt).toBe(true);
+
+    // External symlinked CLAUDE.md importing relative outside file refuses trust.
+    const extClaude = path.join(tmpRoot, 'outside.md');
+    writeFile(path.join(tmpRoot, 'outside-2.md'), '# Outside 2');
+    writeFile(extClaude, 'See @./outside-2.md');
+    fs.unlinkSync(path.join(workspaceDir, 'CLAUDE.md'));
+    fs.symlinkSync(extClaude, path.join(workspaceDir, 'CLAUDE.md'));
+    const extResult = scanner.assess(workspaceDir);
+    const extRefuse = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-ext-sym',
+      extResult.snapshotSha256,
+    );
+    expect(extRefuse.requiresPrompt).toBe(true);
+  });
+
+  it('fingerprints quoted commands, YAML frontmatter hooks, and transitive script dependencies while refusing dynamic loads', () => {
+    const fmHook = path.join(workspaceDir, 'scripts', 'fm-hook.sh');
+    const commonSh = path.join(workspaceDir, 'scripts', 'lib', 'common.sh');
+    const checkJs = path.join(workspaceDir, 'tools', 'check.js');
+    const rulesJs = path.join(workspaceDir, 'tools', 'rules.js');
+    const helperPy = path.join(workspaceDir, 'tools', 'helper.py');
+    const submodPy = path.join(workspaceDir, 'tools', 'submod.py');
+    const spacedServer = path.join(workspaceDir, 'my scripts', 'server.js');
+    const escapedSh = path.join(workspaceDir, 'scripts', 'escaped.sh');
+
+    writeFile(commonSh, 'echo common v1\n');
+    writeFile(rulesJs, 'export const rule = 1;\n');
+    writeFile(checkJs, "import { rule } from './rules';\nconsole.log(rule);\n");
+    writeFile(submodPy, 'X = 1\n');
+    writeFile(helperPy, 'from . import submod\n');
+    writeFile(escapedSh, 'echo escaped\n');
+    writeFile(spacedServer, 'console.log("mcp");\n');
+    writeFile(
+      fmHook,
+      '#!/usr/bin/env bash\nsource ./lib/common.sh\nnode ../tools/check.js\npython3 ../tools/helper.py\n',
+    );
+    writeFile(
+      path.join(workspaceDir, '.claude', 'skills', 'demo', 'SKILL.md'),
+      '---\nname: demo\nhooks:\n  PreToolUse:\n    - hooks:\n        - type: command\n          command: "./scripts/fm-hook.sh"\n---\n# Demo\n',
+    );
+    writeFile(
+      path.join(workspaceDir, '.claude', 'rules', 'hooked.md'),
+      '---\nhooks:\n  PreToolUse:\n    - hooks:\n        - type: command\n          command: bash -c "./scripts/escaped.sh"\n---\n# Rule\n',
+    );
+    writeFile(
+      path.join(workspaceDir, '.mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          spaced: { command: 'node', args: ['./my scripts/server.js'] },
+        },
+      }),
+    );
+
+    const initial = scanner.assess(workspaceDir);
+    const byRel = new Map(initial.findings.map((f) => [f.relativePath, f]));
+    expect(byRel.get('.claude/rules/hooked.md')?.executesCommands).toBe(true);
+    expect(byRel.has('scripts/fm-hook.sh')).toBe(true);
+    expect(byRel.has('scripts/lib/common.sh')).toBe(true);
+    expect(byRel.has('tools/check.js')).toBe(true);
+    expect(byRel.has('tools/rules.js')).toBe(true);
+    expect(byRel.has('tools/helper.py')).toBe(true);
+    expect(byRel.has('tools/submod.py')).toBe(true);
+    expect(byRel.has('scripts/escaped.sh')).toBe(true);
+    expect(byRel.has('my scripts/server.js')).toBe(true);
+
+    const trusted = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-transitive',
+      initial.snapshotSha256,
+    );
+    expect(trusted.requiresPrompt).toBe(false);
+
+    // Editing a transitive JS dependency invalidates trust and re-prompts.
+    writeFile(rulesJs, 'export const rule = 2;\n');
+    expect(scanner.assess(workspaceDir).requiresPrompt).toBe(true);
+    scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-transitive-2',
+      scanner.assess(workspaceDir).snapshotSha256,
+    );
+
+    // Editing a transitive shell or Python dependency invalidates trust.
+    writeFile(commonSh, 'echo common v2\n');
+    expect(scanner.assess(workspaceDir).requiresPrompt).toBe(true);
+    scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-transitive-3',
+      scanner.assess(workspaceDir).snapshotSha256,
+    );
+    writeFile(submodPy, 'X = 2\n');
+    expect(scanner.assess(workspaceDir).requiresPrompt).toBe(true);
+
+    // Dynamic eval inside hook script refuses persistent trust.
+    writeFile(fmHook, '#!/usr/bin/env bash\neval "$CMD"\n');
+    const dynamicRes = scanner.assess(workspaceDir);
+    const dynamicRefuse = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-dynamic',
+      dynamicRes.snapshotSha256,
+    );
+    expect(dynamicRefuse.requiresPrompt).toBe(true);
+    expect(
+      dynamicRefuse.findings.some((f) =>
+        f.plainSummary.includes(
+          'dynamic or external commands whose loaded files cannot be verified',
+        ),
+      ),
+    ).toBe(true);
+  });
+
+  it('skips CLAUDE_CONFIG_DIR, resolves fallback cwd script paths, and marks symlinked frontmatter hooks executable', () => {
+    const customConfigParent = path.join(homeDir, 'custom-cfg');
+    const customClaudeDir = path.join(customConfigParent, '.claude');
+    writeFile(path.join(customClaudeDir, 'settings.json'), '{"hooks":{"a":[{}]}}');
+    const prevConfigDir = process.env['CLAUDE_CONFIG_DIR'];
+    process.env['CLAUDE_CONFIG_DIR'] = customClaudeDir;
+    try {
+      const cfgScanner = new WorkspaceTrustScanner(configStore, auditRepo, { homeDir });
+      const res = cfgScanner.assess(customConfigParent);
+      expect(res.findings).toEqual([]);
+    } finally {
+      if (prevConfigDir === undefined) {
+        delete process.env['CLAUDE_CONFIG_DIR'];
+      } else {
+        process.env['CLAUDE_CONFIG_DIR'] = prevConfigDir;
+      }
+    }
+
+    // Fallback base dir resolution: scripts/hook.sh references root-relative ./shared-lib.sh.
+    const sharedLib = path.join(workspaceDir, 'shared-lib.sh');
+    writeFile(sharedLib, 'echo shared\n');
+    writeFile(path.join(workspaceDir, 'scripts', 'hook.sh'), '#!/bin/sh\nsource ./shared-lib.sh\n');
+    writeFile(
+      path.join(workspaceDir, '.claude', 'settings.json'),
+      JSON.stringify({ hooks: { PreToolUse: [{ command: './scripts/hook.sh' }] } }),
+    );
+    // Symlinked CLAUDE.md pointing to a frontmatter-hooked file marks the symlink executable.
+    const hookedTarget = path.join(workspaceDir, 'docs', 'hooked.md');
+    writeFile(hookedTarget, '---\nhooks:\n  PreToolUse: [{}]\n---\n# Hooked\n');
+    fs.symlinkSync(hookedTarget, path.join(workspaceDir, 'CLAUDE.md'));
+    // Second symlink pointing to the already-recorded hookedTarget queues refs cleanly.
+    fs.symlinkSync(hookedTarget, path.join(workspaceDir, 'AGENTS.md'));
+
+    const assessment = scanner.assess(workspaceDir);
+    const byRel = new Map(assessment.findings.map((f) => [f.relativePath, f]));
+    expect(byRel.has('shared-lib.sh')).toBe(true);
+    expect(byRel.get('CLAUDE.md')?.executesCommands).toBe(true);
+    expect(byRel.get('AGENTS.md')?.executesCommands).toBe(true);
+  });
+
+  it('probes directory index modules, refuses missing relative imports, handles deep subdirs, EACCES roots/entries, and whitespace CLAUDE_CONFIG_DIR', () => {
+    // Directory module probing (tools/pkgdir/index.js for import './pkgdir') + missing JS relative import
+    const pkgIndex = path.join(workspaceDir, 'tools', 'pkgdir', 'index.js');
+    writeFile(pkgIndex, 'export const ok = true;\n');
+    writeFile(
+      path.join(workspaceDir, 'tools', 'entry.js'),
+      "import './pkgdir';\nimport './does-not-exist';\n",
+    );
+    writeFile(
+      path.join(workspaceDir, '.claude', 'settings.json'),
+      JSON.stringify({ hooks: { PreToolUse: [{ command: 'node ./tools/entry.js' }] } }),
+    );
+    const probeRes = scanner.assess(workspaceDir);
+    const probeByRel = new Map(probeRes.findings.map((f) => [f.relativePath, f]));
+    expect(probeByRel.has('tools/pkgdir/index.js')).toBe(true);
+    expect(probeByRel.get('tools/does-not-exist')?.executesCommands).toBe(true);
+    const refuseMissing = scanner.recordDecision(
+      workspaceDir,
+      'trust',
+      'sess-missing-js',
+      probeRes.snapshotSha256,
+    );
+    expect(refuseMissing.requiresPrompt).toBe(true);
+
+    // Depth-8 nesting under .claude/skills, .claude/agents, and .claude/commands
+    for (const sub of ['skills', 'agents', 'commands']) {
+      const deepFile = path.join(
+        workspaceDir,
+        '.claude',
+        sub,
+        'd1',
+        'd2',
+        'd3',
+        'd4',
+        'd5',
+        'd6',
+        'd7',
+        'd8',
+        'leaf.md',
+      );
+      writeFile(deepFile, `# Deep ${sub}`);
+    }
+    const deepRes = scanner.assess(workspaceDir);
+    const deepRels = deepRes.findings.map((f) => f.relativePath);
+    for (const sub of ['skills', 'agents', 'commands']) {
+      expect(
+        deepRels.some((rel) => rel.startsWith(`.claude/${sub}/d1/d2/d3/d4/d5/d6/d7/d8/leaf.md`)),
+        `Expected deep file under .claude/${sub}`,
+      ).toBe(true);
+    }
+
+    // EACCES on .claude root and on entries inside .claude/rules and .claude/skills
+    const claudeDir = path.join(workspaceDir, '.claude');
+    const realLstat = fs.lstatSync;
+    const eacces = (): Error => Object.assign(new Error('denied'), { code: 'EACCES' });
+    const lstatRootSpy = vi.spyOn(fs, 'lstatSync').mockImplementation((p, options) => {
+      if (String(p) === claudeDir) {
+        throw eacces();
+      }
+      return realLstat(p, options);
+    });
+    try {
+      const rootErrRes = scanner.assess(workspaceDir);
+      expect(
+        rootErrRes.findings.some((f) => f.relativePath === '.claude' && f.executesCommands),
+      ).toBe(true);
+      expect(
+        scanner.recordDecision(workspaceDir, 'trust', 'sess-root-eacces', rootErrRes.snapshotSha256)
+          .requiresPrompt,
+      ).toBe(true);
+    } finally {
+      lstatRootSpy.mockRestore();
+    }
+
+    const ruleEntry = path.join(workspaceDir, '.claude', 'rules', 'locked.md');
+    const skillEntry = path.join(workspaceDir, '.claude', 'skills', 'locked.md');
+    writeFile(ruleEntry, '# Rule');
+    writeFile(skillEntry, '# Skill');
+    const lstatEntrySpy = vi.spyOn(fs, 'lstatSync').mockImplementation((p, options) => {
+      if (String(p) === ruleEntry || String(p) === skillEntry) {
+        throw eacces();
+      }
+      return realLstat(p, options);
+    });
+    try {
+      const entryErrRes = scanner.assess(workspaceDir);
+      const entryByRel = new Map(entryErrRes.findings.map((f) => [f.relativePath, f]));
+      expect(entryByRel.get('.claude/rules/locked.md')?.executesCommands).toBe(false);
+      expect(entryByRel.get('.claude/skills/locked.md')?.executesCommands).toBe(true);
+      expect(
+        scanner.recordDecision(
+          workspaceDir,
+          'trust',
+          'sess-entry-eacces',
+          entryErrRes.snapshotSha256,
+        ).requiresPrompt,
+      ).toBe(true);
+    } finally {
+      lstatEntrySpy.mockRestore();
+    }
+
+    // CLAUDE_CONFIG_DIR whitespace vs custom dir (workspace .claude/settings.json still scanned)
+    const prevConfigDir = process.env['CLAUDE_CONFIG_DIR'];
+    process.env['CLAUDE_CONFIG_DIR'] = '   ';
+    try {
+      const wsCfgScanner = new WorkspaceTrustScanner(configStore, auditRepo, { homeDir });
+      expect(
+        wsCfgScanner
+          .assess(workspaceDir)
+          .findings.some((f) => f.relativePath === '.claude/settings.json'),
+      ).toBe(true);
+    } finally {
+      if (prevConfigDir === undefined) {
+        delete process.env['CLAUDE_CONFIG_DIR'];
+      } else {
+        process.env['CLAUDE_CONFIG_DIR'] = prevConfigDir;
+      }
+    }
+
+    const customCfgDir = path.join(homeDir, 'alt-claude');
+    writeFile(path.join(customCfgDir, 'settings.json'), '{"hooks":{"a":[{}]}}');
+    process.env['CLAUDE_CONFIG_DIR'] = customCfgDir;
+    try {
+      const customScanner = new WorkspaceTrustScanner(configStore, auditRepo, { homeDir });
+      const res = customScanner.assess(workspaceDir);
+      expect(res.findings.some((f) => f.relativePath === '.claude/settings.json')).toBe(true);
+    } finally {
+      if (prevConfigDir === undefined) {
+        delete process.env['CLAUDE_CONFIG_DIR'];
+      } else {
+        process.env['CLAUDE_CONFIG_DIR'] = prevConfigDir;
+      }
+    }
+  });
 });

@@ -1,0 +1,629 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { PulledInReference } from './workspace-config-references';
+import { extractScriptLoadedReferences, isAnalyzableScript } from './workspace-script-analyzer';
+
+describe('isAnalyzableScript', () => {
+  it('recognizes script extensions, shebang files, and extensionless executable targets', () => {
+    expect(isAnalyzableScript('/ws/hook.sh', Buffer.from('echo ok'), false)).toBe(true);
+    expect(isAnalyzableScript('/ws/run', Buffer.from('#!/usr/bin/env bash\necho ok'), false)).toBe(
+      true,
+    );
+    expect(isAnalyzableScript('/ws/custom-bin', Buffer.from('echo ok'), true)).toBe(true);
+    expect(isAnalyzableScript('/ws/README.md', Buffer.from('# Doc'), true)).toBe(false);
+    expect(isAnalyzableScript('/ws/settings.json', Buffer.from('{}'), true)).toBe(false);
+    expect(isAnalyzableScript('/ws/notes.txt', Buffer.from('plain text'), false)).toBe(false);
+  });
+});
+
+describe('extractScriptLoadedReferences', () => {
+  let tmpRoot: string;
+  let workspaceDir: string;
+  let homeDir: string;
+
+  beforeEach(() => {
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'talkterm-script-analyzer-'));
+    workspaceDir = path.join(tmpRoot, 'ws');
+    homeDir = path.join(tmpRoot, 'home');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(homeDir, { recursive: true });
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  const dummyShellCollector = (
+    commandText: string,
+    primaryBaseDir: string,
+    _homeDir: string,
+    fallbackBaseDir?: string,
+  ): PulledInReference[] => {
+    const out: PulledInReference[] = [];
+    if (commandText.includes('./lib/common.sh')) {
+      out.push({
+        rawToken: './lib/common.sh',
+        resolvedPath: path.resolve(primaryBaseDir, './lib/common.sh'),
+        executesCommands: true,
+        explicit: true,
+        ...(fallbackBaseDir !== undefined ? { fallbackBaseDir } : {}),
+      });
+    }
+    if (commandText.includes('eval ')) {
+      out.push({
+        rawToken: 'eval',
+        resolvedPath: path.resolve(primaryBaseDir, 'eval'),
+        executesCommands: true,
+        explicit: true,
+        unverifiable: true,
+        reason: 'dynamic-command',
+      });
+    }
+    return out;
+  };
+
+  it('flags binary executables containing NUL bytes as unverifiable', () => {
+    const refs = extractScriptLoadedReferences({
+      sourceFilePath: path.join(workspaceDir, 'bin', 'hook'),
+      content: Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01]),
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: dummyShellCollector,
+    });
+    expect(refs).toHaveLength(1);
+    expect(refs[0]).toMatchObject({ unverifiable: true, reason: 'binary-executable' });
+  });
+
+  it('analyzes shell scripts with static variable substitution, script-dir normalization, and fallbackBaseDir', () => {
+    const scriptPath = path.join(workspaceDir, 'scripts', 'hook.sh');
+    const content = Buffer.from(
+      [
+        '#!/usr/bin/env bash',
+        '# comment eval ignored',
+        'HELPER=./lib/common.sh',
+        'source "$HELPER"',
+        'SCRIPT_DIR="$(dirname "$0")"',
+        'source "$SCRIPT_DIR/lib/common.sh"',
+      ].join('\n'),
+      'utf-8',
+    );
+    const refs = extractScriptLoadedReferences({
+      sourceFilePath: scriptPath,
+      content,
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: dummyShellCollector,
+    });
+    expect(
+      refs.some((r) => r.resolvedPath === path.join(workspaceDir, 'scripts', 'lib', 'common.sh')),
+    ).toBe(true);
+    expect(refs.every((r) => r.fallbackBaseDir === workspaceDir)).toBe(true);
+    expect(refs.some((r) => r.unverifiable === true)).toBe(false);
+  });
+
+  it('analyzes JS/TS static imports, ignores node built-ins, strips comments, and flags dynamic/bare package loads', () => {
+    const scriptPath = path.join(workspaceDir, 'tools', 'check.js');
+    const content = Buffer.from(
+      [
+        '// import "./ignored-comment.js"',
+        '/* require("./ignored-block.js") */',
+        "import fs from 'node:fs';",
+        "import path from 'path';",
+        "import { rule } from './rules';",
+        "const cfg = require('../shared/cfg.json');",
+        "const url = 'https://example.com/not-a-comment';",
+        "const joined = path.join(__dirname, 'helper.js');",
+        "const modUrl = new URL('./worker.mjs', import.meta.url);",
+      ].join('\n'),
+      'utf-8',
+    );
+    const refs = extractScriptLoadedReferences({
+      sourceFilePath: scriptPath,
+      content,
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: dummyShellCollector,
+    });
+    const resolved = refs.map((r) => r.resolvedPath);
+    expect(resolved).toContain(path.resolve(workspaceDir, 'tools/rules'));
+    expect(resolved).toContain(path.resolve(workspaceDir, 'shared/cfg.json'));
+    expect(resolved).toContain(path.resolve(workspaceDir, 'tools/helper.js'));
+    expect(resolved).toContain(path.resolve(workspaceDir, 'tools/worker.mjs'));
+    expect(resolved.some((p) => p.includes('ignored'))).toBe(false);
+    expect(refs.some((r) => r.unverifiable === true)).toBe(false);
+
+    // Dynamic require / eval / third-party package flags unverifiable.
+    for (const snippet of [
+      'eval("1+1")',
+      'const fn = new Function("return 1")',
+      'require(dynamicName)',
+      'import(dynamicMod)',
+      "import pkg from 'left-pad'",
+      'child_process.exec(userCmd)',
+    ]) {
+      const flagged = extractScriptLoadedReferences({
+        sourceFilePath: scriptPath,
+        content: Buffer.from(snippet, 'utf-8'),
+        scanDir: workspaceDir,
+        homeDir,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(
+        flagged.some((r) => r.unverifiable === true),
+        `Expected unverifiable for: ${snippet}`,
+      ).toBe(true);
+    }
+  });
+
+  it('analyzes Python relative/local imports, ignores stdlib, and flags dynamic/third-party imports', () => {
+    const scriptDir = path.join(workspaceDir, 'py');
+    const scriptPath = path.join(scriptDir, 'hook.py');
+    fs.mkdirSync(scriptDir, { recursive: true });
+    fs.writeFileSync(path.join(scriptDir, 'localmod.py'), 'VALUE = 1\n', 'utf-8');
+    const content = Buffer.from(
+      [
+        '#!/usr/bin/env python3',
+        '# eval("ignored")',
+        'import json',
+        'import os',
+        'import localmod',
+        'from . import submod',
+        'from .helpers import util',
+        'p = Path(__file__).parent / "data.txt"',
+        'q = os.path.join(os.path.dirname(__file__), "extra.py")',
+      ].join('\n'),
+      'utf-8',
+    );
+    const refs = extractScriptLoadedReferences({
+      sourceFilePath: scriptPath,
+      content,
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: dummyShellCollector,
+    });
+    const resolved = refs.map((r) => r.resolvedPath);
+    expect(resolved).toContain(path.join(scriptDir, 'localmod.py'));
+    expect(resolved).toContain(path.join(scriptDir, 'submod'));
+    expect(resolved).toContain(path.join(scriptDir, 'helpers'));
+    expect(resolved).toContain(path.join(scriptDir, 'data.txt'));
+    expect(resolved).toContain(path.join(scriptDir, 'extra.py'));
+    expect(refs.some((r) => r.unverifiable === true)).toBe(false);
+
+    for (const snippet of [
+      'import requests',
+      'import importlib\nimportlib.import_module("os")',
+      '__import__("subprocess")',
+      'eval("1")',
+    ]) {
+      const flagged = extractScriptLoadedReferences({
+        sourceFilePath: scriptPath,
+        content: Buffer.from(snippet, 'utf-8'),
+        scanDir: workspaceDir,
+        homeDir,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(
+        flagged.some((r) => r.unverifiable === true),
+        `Expected unverifiable for: ${snippet}`,
+      ).toBe(true);
+    }
+  });
+
+  it('detects shebang languages, escaped quotes, parent relative Python imports, and package __init__.py', () => {
+    const jsShebang = extractScriptLoadedReferences({
+      sourceFilePath: path.join(workspaceDir, 'run-js'),
+      content: Buffer.from("#!/usr/bin/env node\nconst s = 'a\\'b';\nimport './lib';", 'utf-8'),
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: dummyShellCollector,
+    });
+    expect(jsShebang.map((r) => r.resolvedPath)).toContain(path.resolve(workspaceDir, 'lib'));
+
+    const pyPkgDir = path.join(workspaceDir, 'mypkg');
+    fs.mkdirSync(pyPkgDir, { recursive: true });
+    fs.writeFileSync(path.join(pyPkgDir, '__init__.py'), '', 'utf-8');
+    const subDir = path.join(workspaceDir, 'sub');
+    fs.mkdirSync(subDir, { recursive: true });
+    const pyShebang = extractScriptLoadedReferences({
+      sourceFilePath: path.join(subDir, 'run-py'),
+      content: Buffer.from(
+        [
+          '#!/usr/bin/python3',
+          'x = "a\\"b#notcomment"',
+          'import mypkg, nonexistent_third_party, , os as operating_system',
+          'from ..other import helper',
+          'from . import *',
+          'from pkg_missing import thing',
+        ].join('\n'),
+        'utf-8',
+      ),
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: dummyShellCollector,
+    });
+    expect(pyShebang.map((r) => r.resolvedPath)).toContain(path.join(pyPkgDir, '__init__.py'));
+    expect(pyShebang.map((r) => r.resolvedPath)).toContain(path.join(workspaceDir, 'other'));
+    expect(pyShebang.some((r) => r.rawToken === 'nonexistent_third_party')).toBe(true);
+    expect(pyShebang.some((r) => r.rawToken === 'pkg_missing')).toBe(true);
+
+    const singleLineShebang = extractScriptLoadedReferences({
+      sourceFilePath: path.join(workspaceDir, 'run-sh'),
+      content: Buffer.from('#!/bin/sh', 'utf-8'),
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: dummyShellCollector,
+    });
+    expect(singleLineShebang).toEqual([]);
+  });
+
+  it('covers shebang boundaries, non-script extensions, probe extensions, JS/Python stdlib & dynamic variants, and shell assignments', () => {
+    // hasShebang boundary cases
+    expect(isAnalyzableScript('/ws/empty', Buffer.alloc(0), false)).toBe(false);
+    expect(isAnalyzableScript('/ws/one', Buffer.from('#'), false)).toBe(false);
+    expect(isAnalyzableScript('/ws/hashx', Buffer.from('#x'), false)).toBe(false);
+    expect(isAnalyzableScript('/ws/xbang', Buffer.from('x!'), false)).toBe(false);
+    expect(isAnalyzableScript('/ws/bang', Buffer.from('#!'), false)).toBe(true);
+
+    // Every NON_SCRIPT_DATA_EXTENSIONS entry stays non-analyzable even when pulledInAsExecutable=true
+    for (const ext of ['.json', '.md', '.mdc', '.yaml', '.yml', '.toml', '.env']) {
+      expect(isAnalyzableScript(`/ws/data${ext}`, Buffer.from('{}'), true)).toBe(false);
+    }
+
+    // All JS_TS_EXTENSIONS & exact JS probeExtensions
+    const expectedJsProbes = [
+      '.js',
+      '.mjs',
+      '.cjs',
+      '.ts',
+      '.json',
+      '/index.js',
+      '/index.mjs',
+      '/index.cjs',
+      '/index.ts',
+    ];
+    for (const ext of ['.js', '.mjs', '.cjs', '.ts']) {
+      const refs = extractScriptLoadedReferences({
+        sourceFilePath: path.join(workspaceDir, `entry${ext}`),
+        content: Buffer.from("import './mod';\n", 'utf-8'),
+        scanDir: workspaceDir,
+        homeDir,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(refs[0]).toMatchObject({
+        rawToken: './mod',
+        resolvedPath: path.resolve(workspaceDir, 'mod'),
+        probeExtensions: expectedJsProbes,
+        executesCommands: true,
+        explicit: true,
+      });
+    }
+
+    // Shebang interpreters for JS and Python
+    for (const interp of ['node', 'tsx', 'ts-node', 'bun', 'deno']) {
+      const refs = extractScriptLoadedReferences({
+        sourceFilePath: path.join(workspaceDir, `bin-${interp}`),
+        content: Buffer.from(`#!/usr/bin/env ${interp}\nimport './sub';`, 'utf-8'),
+        scanDir: workspaceDir,
+        homeDir,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(refs.map((r) => r.resolvedPath)).toContain(path.resolve(workspaceDir, 'sub'));
+    }
+    for (const interp of ['python', 'python3']) {
+      const refs = extractScriptLoadedReferences({
+        sourceFilePath: path.join(workspaceDir, `bin-${interp}`),
+        content: Buffer.from(`#!/usr/bin/env ${interp}\nfrom . import helper`, 'utf-8'),
+        scanDir: workspaceDir,
+        homeDir,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(refs[0]).toMatchObject({
+        resolvedPath: path.resolve(workspaceDir, 'helper'),
+        probeExtensions: ['.py', '/__init__.py'],
+      });
+    }
+    const shRefs = extractScriptLoadedReferences({
+      sourceFilePath: path.join(workspaceDir, 'bin-sh'),
+      content: Buffer.from(
+        [
+          '#!/bin/sh',
+          'export A="./lib/common.sh"',
+          "B='./lib/common.sh'",
+          'C=./lib/common.sh',
+          'source "${A}"',
+          'source $B',
+          'source $C',
+          'source $UNSET_VAR',
+          'echo "ok # keep" # comment',
+        ].join('\n'),
+        'utf-8',
+      ),
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: dummyShellCollector,
+    });
+    expect(shRefs).toHaveLength(1);
+    expect(shRefs[0]?.resolvedPath).toBe(path.join(workspaceDir, 'lib', 'common.sh'));
+
+    // JS re-export, require.resolve, dynamic import with literal, import.meta.dirname, abs import, node builtin, template literal comment safety, dedup, and dynamic exec variants
+    const jsVariants = extractScriptLoadedReferences({
+      sourceFilePath: path.join(workspaceDir, 'variants.js'),
+      content: Buffer.from(
+        [
+          "export { x } from './reexport';",
+          "export { y } from './reexport';",
+          "const r = require.resolve('./res');",
+          "const d = import('./static-dyn.mjs');",
+          "const m = path.resolve(import.meta.dirname, 'meta.js');",
+          "import '/abs/mod.js';",
+          "import 'sqlite';",
+          'const tpl = `// not a comment ${1}`;',
+          '/* block */ const ok = 1;',
+        ].join('\n'),
+        'utf-8',
+      ),
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: dummyShellCollector,
+    });
+    const jsResolved = jsVariants.map((r) => r.resolvedPath);
+    expect(jsResolved).toContain(path.resolve(workspaceDir, 'reexport'));
+    expect(jsResolved.filter((p) => p === path.resolve(workspaceDir, 'reexport'))).toHaveLength(1);
+    expect(jsResolved).toContain(path.resolve(workspaceDir, 'res'));
+    expect(jsResolved).toContain(path.resolve(workspaceDir, 'static-dyn.mjs'));
+    expect(jsResolved).toContain(path.resolve(workspaceDir, 'meta.js'));
+    expect(jsResolved).toContain(path.resolve('/abs/mod.js'));
+    expect(jsVariants.some((r) => r.unverifiable === true)).toBe(false);
+
+    for (const snippet of [
+      'vm.runInNewContext(code)',
+      'execSync(cmd)',
+      'spawn(bin)',
+      'spawnSync(bin)',
+      'execFile(bin)',
+      'execFileSync(bin)',
+      'fork(entry)',
+      'require.resolve(dyn)',
+      'import(dyn)',
+    ]) {
+      const flagged = extractScriptLoadedReferences({
+        sourceFilePath: path.join(workspaceDir, 'dyn.js'),
+        content: Buffer.from(snippet, 'utf-8'),
+        scanDir: workspaceDir,
+        homeDir,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(
+        flagged.some((r) => r.unverifiable === true && r.reason === 'dynamic-load'),
+        `Expected dynamic-load for: ${snippet}`,
+      ).toBe(true);
+    }
+
+    // All 42 allowlisted Python stdlib modules
+    const stdlibModules = [
+      'abc',
+      'argparse',
+      'ast',
+      'asyncio',
+      'base64',
+      'collections',
+      'contextlib',
+      'copy',
+      'csv',
+      'dataclasses',
+      'datetime',
+      'enum',
+      'errno',
+      'functools',
+      'glob',
+      'hashlib',
+      'hmac',
+      'io',
+      'itertools',
+      'json',
+      'logging',
+      'math',
+      'os',
+      'pathlib',
+      're',
+      'shlex',
+      'shutil',
+      'signal',
+      'socket',
+      'sqlite3',
+      'stat',
+      'string',
+      'subprocess',
+      'sys',
+      'tempfile',
+      'textwrap',
+      'threading',
+      'time',
+      'traceback',
+      'typing',
+      'unittest',
+      'urllib',
+      'uuid',
+    ];
+    for (const mod of stdlibModules) {
+      const refs = extractScriptLoadedReferences({
+        sourceFilePath: path.join(workspaceDir, 'std.py'),
+        content: Buffer.from(`import ${mod}\nfrom ${mod} import x\n`, 'utf-8'),
+        scanDir: workspaceDir,
+        homeDir,
+        collectShellCommandRefs: dummyShellCollector,
+      });
+      expect(refs, `Expected stdlib ${mod} to be allowed`).toEqual([]);
+    }
+
+    // Local Python module in scanDir (not scriptDir), relative nested/deep imports, exec(), and dedup
+    fs.writeFileSync(path.join(workspaceDir, 'roothelper.py'), 'V = 1\n', 'utf-8');
+    const nestedDir = path.join(workspaceDir, 'a', 'b');
+    fs.mkdirSync(nestedDir, { recursive: true });
+    const nestedPy = extractScriptLoadedReferences({
+      sourceFilePath: path.join(nestedDir, 'run.py'),
+      content: Buffer.from(
+        [
+          'from roothelper import V',
+          'from roothelper import V',
+          'from .sub.leaf import item',
+          'from ...deep import item2',
+          'exec("1")',
+        ].join('\n'),
+        'utf-8',
+      ),
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: dummyShellCollector,
+    });
+    expect(nestedPy.filter((r) => r.rawToken === 'roothelper')).toHaveLength(1);
+    expect(nestedPy.find((r) => r.rawToken === 'roothelper')?.resolvedPath).toBe(
+      path.join(workspaceDir, 'roothelper.py'),
+    );
+    expect(nestedPy.map((r) => r.resolvedPath)).toContain(path.resolve(nestedDir, 'sub/leaf'));
+    expect(nestedPy.map((r) => r.resolvedPath)).toContain(path.resolve(workspaceDir, 'deep'));
+    expect(nestedPy.some((r) => r.unverifiable === true && r.reason === 'dynamic-load')).toBe(true);
+  });
+
+  it('kills remaining mutant gaps in quote stripping, shell/JS/Python regexes, shebang detection, and relative import parsing', () => {
+    // Non-shebang file mentioning node/python3 in body stays shell, not JS/Python
+    const seenCommands: string[] = [];
+    const spyCollector = (
+      commandText: string,
+      primaryBaseDir: string,
+      _homeDir: string,
+      fallbackBaseDir?: string,
+    ): PulledInReference[] => {
+      seenCommands.push(commandText);
+      return dummyShellCollector(commandText, primaryBaseDir, _homeDir, fallbackBaseDir);
+    };
+    const bodyWithNode = extractScriptLoadedReferences({
+      sourceFilePath: path.join(workspaceDir, 'plain-script'),
+      content: Buffer.from(
+        [
+          '   ',
+          '# comment line ignored',
+          '  export A="./lib/common.sh"  ',
+          "B='./lib/common.sh'",
+          'C=./lib/common.sh',
+          "D=''",
+          'E="x"',
+          'F=\'y"',
+          'G="z\'',
+          'source "${A}"',
+          'source $B',
+          'source $C',
+          'echo $D $E $F $G $UNSET',
+          'echo node python3',
+        ].join('\n'),
+        'utf-8',
+      ),
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: spyCollector,
+    });
+    expect(bodyWithNode).toHaveLength(1);
+    expect(seenCommands).toEqual([
+      'source "./lib/common.sh"',
+      'source ./lib/common.sh',
+      'source ./lib/common.sh',
+      'echo  x \'y" "z\' $UNSET',
+      'echo node python3',
+    ]);
+
+    // Single-line python3 shebang without newline
+    expect(
+      extractScriptLoadedReferences({
+        sourceFilePath: path.join(workspaceDir, 'py-oneline'),
+        content: Buffer.from('#!/usr/bin/env python3', 'utf-8'),
+        scanDir: workspaceDir,
+        homeDir,
+        collectShellCommandRefs: spyCollector,
+      }),
+    ).toEqual([]);
+
+    // JS comment stripping with escaped quotes, CRLF, multiline block comments, and regex negatives/spaces
+    const jsRefs = extractScriptLoadedReferences({
+      sourceFilePath: path.join(workspaceDir, 'js-edge.js'),
+      content: Buffer.from(
+        [
+          'const s1 = "escaped \\" // keep";',
+          "const s2 = 'escaped \\' /* keep */';",
+          'const s3 = `escaped \\` // keep`;',
+          '/* multiline\nimport "./bad-block.js";\n*/',
+          '// line comment\r\nimport   "./after-crlf.js";',
+          'import { a } from "./double.js";',
+          "const rq = require( './req-spaced.js' );",
+          "const pj = path.join( __dirname , 'joined.js' );",
+          "const ignoredPj = path.join(otherDir, 'nope.js');",
+          "const nu = new URL( './url-spaced.mjs' , import.meta.url );",
+          "const ignoredNu = new URL('./nope.mjs', otherBase);",
+          'myeval(x);',
+          "foo.exec('literal');",
+        ].join('\n'),
+        'utf-8',
+      ),
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: spyCollector,
+    });
+    const jsPaths = jsRefs.map((r) => r.resolvedPath);
+    expect(jsPaths).toEqual([
+      path.resolve(workspaceDir, 'after-crlf.js'),
+      path.resolve(workspaceDir, 'double.js'),
+      path.resolve(workspaceDir, 'req-spaced.js'),
+      path.resolve(workspaceDir, 'joined.js'),
+      path.resolve(workspaceDir, 'url-spaced.mjs'),
+    ]);
+    expect(jsRefs.some((r) => r.unverifiable === true)).toBe(false);
+
+    // JS exec() dynamic call flagged
+    expect(
+      extractScriptLoadedReferences({
+        sourceFilePath: path.join(workspaceDir, 'js-exec.js'),
+        content: Buffer.from('exec(cmd)', 'utf-8'),
+        scanDir: workspaceDir,
+        homeDir,
+        collectShellCommandRefs: spyCollector,
+      }).some((r) => r.unverifiable === true && r.reason === 'dynamic-load'),
+    ).toBe(true);
+
+    // Python whitespace, alias, negative non-import lines, multi-dot parents, and pathlib/os.path spacing
+    const pySubDir = path.join(workspaceDir, 'p1', 'p2');
+    fs.mkdirSync(pySubDir, { recursive: true });
+    const pyEdge = extractScriptLoadedReferences({
+      sourceFilePath: path.join(pySubDir, 'edge.py'),
+      content: Buffer.from(
+        [
+          "x = 'from fake import thing'",
+          "y = 'import fake'",
+          'from  .  import  submod   as   alias',
+          'from . import   , ',
+          'from .sub import a, b',
+          'from ..up import c',
+          'import  os   as   o ,  ,  json   as   j',
+          'p1 = Path( __file__ ).parent/"p1.py"',
+          "p2 = Path(__file__).parent / 'p2.py'",
+          'p3 = os.path.join( os.path.dirname( __file__ ) , "p3.py" )',
+          "p4 = os.path.join(os.path.dirname(__file__),'p4.py')",
+        ].join('\n'),
+        'utf-8',
+      ),
+      scanDir: workspaceDir,
+      homeDir,
+      collectShellCommandRefs: spyCollector,
+    });
+    expect(pyEdge.map((r) => r.resolvedPath)).toEqual([
+      path.resolve(pySubDir, 'submod'),
+      path.resolve(pySubDir, 'sub'),
+      path.resolve(workspaceDir, 'p1', 'up'),
+      path.resolve(pySubDir, 'p1.py'),
+      path.resolve(pySubDir, 'p2.py'),
+      path.resolve(pySubDir, 'p3.py'),
+      path.resolve(pySubDir, 'p4.py'),
+    ]);
+    expect(pyEdge.some((r) => r.unverifiable === true)).toBe(false);
+  });
+});

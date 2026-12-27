@@ -1,6 +1,11 @@
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { extractPulledInReferences, isExecutableScriptPath } from './workspace-config-references';
+import {
+  collectShellCommandRefs,
+  extractPulledInReferences,
+  hasExecutableFrontmatter,
+  isExecutableScriptPath,
+} from './workspace-config-references';
 
 const WORKSPACE = path.resolve('/tmp/talkterm-ref-ws');
 const HOME = path.resolve('/tmp/talkterm-ref-home');
@@ -556,5 +561,536 @@ describe('extractPulledInReferences', () => {
     expect(Date.now() - startMs).toBeLessThan(1000);
     expect(punctRefs).toHaveLength(1);
     expect(punctRefs[0]?.rawToken).toBe(longPunct.slice(1));
+  });
+
+  it('unpacks quoted subcommands, preserves quoted existing paths with spaces, flags dynamic commands, and parses YAML frontmatter hooks', () => {
+    const refs = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, '.claude', 'settings.json'),
+      content: Buffer.from(
+        JSON.stringify({
+          hooks: {
+            PreToolUse: [
+              { command: 'bash -c "./scripts/a.sh --flag && python3 tools/b.py"' },
+              { command: 'sh -lc \\"./scripts/escaped.sh\\"' },
+              { command: 'bash -c "$DYNAMIC_SCRIPT"' },
+              { command: 'pwsh -EncodedCommand ZWNobyBoaQ==' },
+              { command: 'npm run hook' },
+            ],
+          },
+        }),
+        'utf-8',
+      ),
+      isJsonConfig: true,
+      isSettingsJson: true,
+      allowShellBangBlocks: false,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    const tokens = refs.map((ref) => ref.rawToken);
+    expect(tokens).toContain('./scripts/a.sh');
+    expect(tokens).toContain('tools/b.py');
+    expect(refs.some((ref) => ref.unverifiable === true && ref.reason === 'dynamic-command')).toBe(
+      true,
+    );
+    expect(refs.some((ref) => ref.unverifiable === true && ref.reason === 'encoded-command')).toBe(
+      true,
+    );
+    expect(refs.some((ref) => ref.unverifiable === true && ref.reason === 'opaque-runner')).toBe(
+      true,
+    );
+
+    const mcpRefs = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, '.mcp.json'),
+      content: Buffer.from(
+        JSON.stringify({
+          mcpServers: {
+            demo: {
+              command: 'node',
+              args: ['./my scripts/server.js'],
+              cwd: './my tools',
+            },
+            shellDemo: {
+              command: 'bash',
+              args: ['-c', 'python3 tools/sub.py'],
+            },
+          },
+        }),
+        'utf-8',
+      ),
+      isJsonConfig: true,
+      isSettingsJson: false,
+      allowShellBangBlocks: false,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    expect(mcpRefs.map((ref) => ref.rawToken)).toContain('./my scripts/server.js');
+    expect(mcpRefs.map((ref) => ref.rawToken)).toContain('./my tools');
+    expect(mcpRefs.map((ref) => ref.rawToken)).toContain('tools/sub.py');
+
+    const skillMd = Buffer.from(
+      [
+        '---',
+        'name: demo',
+        'hooks:',
+        '  PreToolUse:',
+        '    - hooks:',
+        '        - type: command',
+        '          command: "./scripts/fm-hook.sh"',
+        '---',
+        '# Body',
+      ].join('\n'),
+      'utf-8',
+    );
+    expect(hasExecutableFrontmatter(skillMd)).toBe(true);
+    expect(
+      hasExecutableFrontmatter(Buffer.from('---\nname: safe\nhooks: {}\n---\n# Safe', 'utf-8')),
+    ).toBe(false);
+    const fmRefs = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, '.claude', 'skills', 'demo', 'SKILL.md'),
+      content: skillMd,
+      isJsonConfig: false,
+      isSettingsJson: false,
+      allowShellBangBlocks: true,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    expect(fmRefs.map((ref) => ref.rawToken)).toContain('./scripts/fm-hook.sh');
+    expect(fmRefs.every((ref) => ref.executesCommands)).toBe(true);
+  });
+
+  it('covers escaped quotes, unterminated quotes, subshells, deep -c nesting, MCP edge cases, and YAML block scalars', () => {
+    const edgeRefs = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, '.claude', 'settings.json'),
+      content: Buffer.from(
+        JSON.stringify({
+          hooks: {
+            a: [
+              { command: '"./dir/a\\"b\\\\c.sh" ./spaced\\ file.sh' },
+              { command: 'bash -c "unterminated' },
+              { command: 'echo $(cat /etc/passwd) `id` \'$(literal)\' "a\\"b"' },
+              { command: 'eval "echo hi"' },
+              {
+                command:
+                  'bash -c "sh -c \'bash -c \\"sh -c \\\\\\"bash -c \\\\\\\\\\\\\\"sh -c ok\\\\\\\\\\\\\\"\\\\\\"\\"\'"',
+              },
+              { command: 'echo \\"quoted\\"' },
+            ],
+          },
+        }),
+        'utf-8',
+      ),
+      isJsonConfig: true,
+      isSettingsJson: true,
+      allowShellBangBlocks: false,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    expect(edgeRefs.some((r) => r.unverifiable === true && r.reason === 'unterminated-quote')).toBe(
+      true,
+    );
+    expect(edgeRefs.some((r) => r.unverifiable === true && r.reason === 'dynamic-command')).toBe(
+      true,
+    );
+    expect(edgeRefs.some((r) => r.rawToken === './spaced file.sh')).toBe(true);
+
+    const mcpEdgeRefs = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, '.mcp.json'),
+      content: Buffer.from(
+        JSON.stringify({
+          mcpServers: {
+            a: { command: '   ', args: ['--flag=1', 'npx'] },
+            b: { command: 'npx', args: [] },
+            c: { command: '$DYNAMIC_BIN', args: [] },
+            d: { command: '/bin/sh', args: ['-c', './nested.sh'] },
+            e: { command: 'plainbin', args: ['./arg.js'] },
+          },
+        }),
+        'utf-8',
+      ),
+      isJsonConfig: true,
+      isSettingsJson: false,
+      allowShellBangBlocks: false,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    expect(mcpEdgeRefs.some((r) => r.reason === 'opaque-runner')).toBe(true);
+    expect(mcpEdgeRefs.some((r) => r.reason === 'dynamic-command')).toBe(true);
+    expect(mcpEdgeRefs.some((r) => r.rawToken === './nested.sh')).toBe(true);
+    expect(mcpEdgeRefs.some((r) => r.rawToken === './arg.js')).toBe(true);
+
+    const yamlFile = Buffer.from(
+      [
+        '# comment',
+        'tags:',
+        '  - ignored',
+        'hooks: |',
+        '  ./scripts/block-hook.sh',
+        'command: ./scripts/top-cmd.sh',
+        'args:',
+        '  - ./scripts/list-arg.sh',
+        '  - nested:',
+        '      script: >-',
+        '        ./scripts/nested-block.sh',
+        'other: value',
+      ].join('\n'),
+      'utf-8',
+    );
+    const yamlRefs = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, '_bmad', 'workflow.yaml'),
+      content: yamlFile,
+      isJsonConfig: false,
+      isSettingsJson: false,
+      allowShellBangBlocks: false,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    const yamlTokens = yamlRefs.map((r) => r.rawToken);
+    expect(yamlTokens).toContain('./scripts/block-hook.sh');
+    expect(yamlTokens).toContain('./scripts/top-cmd.sh');
+    expect(yamlTokens).toContain('./scripts/list-arg.sh');
+    expect(yamlTokens).toContain('./scripts/nested-block.sh');
+    expect(hasExecutableFrontmatter(Buffer.from('# no frontmatter', 'utf-8'))).toBe(false);
+    expect(
+      hasExecutableFrontmatter(Buffer.from('---\nhooks:\n  PreToolUse: []\n---\n', 'utf-8')),
+    ).toBe(true);
+  });
+
+  it('covers all opaque runners, dynamic tokens, encoded flags, safe shell vars, operators, script-dir patterns, subcommand flags, and YAML keys', () => {
+    for (const runner of [
+      'npm',
+      'pnpm',
+      'yarn',
+      'npx',
+      'bunx',
+      'uvx',
+      'pipx',
+      'make',
+      'cargo',
+      'go',
+    ]) {
+      const cmdRefs = collectShellCommandRefs(`${runner} run x`, WORKSPACE, HOME);
+      expect(
+        cmdRefs.some((r) => r.unverifiable === true && r.reason === 'opaque-runner'),
+        `Expected opaque-runner for ${runner}`,
+      ).toBe(true);
+      expect(collectShellCommandRefs(`echo ${runner}`, WORKSPACE, HOME)).toEqual([]);
+    }
+
+    for (const token of ['eval', 'iex', 'Invoke-Expression']) {
+      const cmdRefs = collectShellCommandRefs(`${token} "hi"`, WORKSPACE, HOME);
+      expect(
+        cmdRefs.some((r) => r.unverifiable === true && r.reason === 'dynamic-command'),
+        `Expected dynamic-command for ${token}`,
+      ).toBe(true);
+      expect(collectShellCommandRefs(`echo ${token}`, WORKSPACE, HOME)).toEqual([]);
+    }
+
+    for (const flag of ['-e', '-ec', '-enc', '-EncodedCommand']) {
+      const refs = collectShellCommandRefs(`pwsh ${flag} ZWNv`, WORKSPACE, HOME);
+      expect(
+        refs.some((r) => r.unverifiable === true && r.reason === 'encoded-command'),
+        `Expected encoded-command for ${flag}`,
+      ).toBe(true);
+    }
+
+    for (const safeVar of [
+      '$0',
+      '$1',
+      '$2',
+      '$3',
+      '$4',
+      '$5',
+      '$6',
+      '$7',
+      '$8',
+      '$9',
+      '$@',
+      '$*',
+      '$#',
+      '$?',
+      '$$',
+      '${1:-fallback}',
+    ]) {
+      expect(collectShellCommandRefs(`echo ${safeVar}`, WORKSPACE, HOME), safeVar).toEqual([]);
+    }
+    expect(
+      collectShellCommandRefs('echo $FOO', WORKSPACE, HOME).some(
+        (r) => r.unverifiable === true && r.reason === 'dynamic-command',
+      ),
+    ).toBe(true);
+    expect(
+      collectShellCommandRefs('echo ${BAR}', WORKSPACE, HOME).some(
+        (r) => r.unverifiable === true && r.reason === 'dynamic-command',
+      ),
+    ).toBe(true);
+    expect(collectShellCommandRefs("echo '$FOO'", WORKSPACE, HOME)).toEqual([]);
+
+    for (const op of [';', '|', '&', '(', ')', '<', '>', '\n', '\r']) {
+      const refs = collectShellCommandRefs(`./a.sh${op}npm run x`, WORKSPACE, HOME);
+      expect(refs.map((r) => r.rawToken)).toContain('./a.sh');
+      expect(
+        refs.some((r) => r.unverifiable === true && r.reason === 'opaque-runner'),
+        `Expected operator ${JSON.stringify(op)} to reset command position`,
+      ).toBe(true);
+    }
+
+    const scriptDir = path.join(WORKSPACE, 'scripts');
+    for (const expr of [
+      '$(dirname "$0")',
+      '$(dirname $0)',
+      '$(dirname "${BASH_SOURCE[0]}")',
+      '$(dirname "${BASH_SOURCE}")',
+      '${0%/*}',
+      '${BASH_SOURCE[0]%/*}',
+      '${BASH_SOURCE%/*}',
+      '$PSScriptRoot',
+      '%~dp0',
+    ]) {
+      const refs = collectShellCommandRefs(`source "${expr}/lib.sh"`, scriptDir, HOME, WORKSPACE);
+      expect(refs, expr).toEqual([
+        {
+          rawToken: `${scriptDir}/lib.sh`,
+          resolvedPath: path.resolve(scriptDir, 'lib.sh'),
+          executesCommands: true,
+          explicit: true,
+          fallbackBaseDir: WORKSPACE,
+        },
+      ]);
+    }
+
+    for (const flag of ['-c', '-lc', '-Command', '-File', '/c', '/k']) {
+      const refs = collectShellCommandRefs(`sh ${flag} "./inner.sh"`, WORKSPACE, HOME);
+      expect(
+        refs.map((r) => r.rawToken),
+        flag,
+      ).toContain('./inner.sh');
+    }
+
+    expect(
+      collectShellCommandRefs('echo "foo \'$(evil)\'"', WORKSPACE, HOME).some(
+        (r) => r.reason === 'dynamic-command',
+      ),
+    ).toBe(true);
+    expect(
+      collectShellCommandRefs('echo "`evil`"', WORKSPACE, HOME).some(
+        (r) => r.reason === 'dynamic-command',
+      ),
+    ).toBe(true);
+    expect(
+      collectShellCommandRefs('echo "\\$(safe)"', WORKSPACE, HOME).some(
+        (r) => r.unverifiable === true,
+      ),
+    ).toBe(false);
+    expect(collectShellCommandRefs('echo =leading trailing=', WORKSPACE, HOME)).toEqual([]);
+    expect(
+      collectShellCommandRefs('echo \\"escaped\\" \\\'single\\\' a\\\\b', WORKSPACE, HOME).some(
+        (r) => r.unverifiable === true,
+      ),
+    ).toBe(false);
+
+    for (const emptyVal of ['{}', '[]', 'null', '~']) {
+      expect(
+        hasExecutableFrontmatter(Buffer.from(`---\nhooks: ${emptyVal}\n---\n`, 'utf-8')),
+        emptyVal,
+      ).toBe(false);
+    }
+    expect(
+      hasExecutableFrontmatter(Buffer.from('\uFEFF---\nmcpServers:\n  a: {}\n---\n', 'utf-8')),
+    ).toBe(true);
+
+    for (const key of ['hooks', 'mcpServers', 'command', 'args', 'script', 'cwd']) {
+      for (const scalar of ['|', '>', '|-', '>-']) {
+        const refs = extractPulledInReferences({
+          sourceFilePath: path.join(WORKSPACE, 'cfg.yml'),
+          content: Buffer.from(`${key}: ${scalar}\n  ./run-${key}.sh\n`, 'utf-8'),
+          isJsonConfig: false,
+          isSettingsJson: false,
+          allowShellBangBlocks: false,
+          workspaceRoot: WORKSPACE,
+          scanDir: WORKSPACE,
+          homeDir: HOME,
+          isBenignSettingEntry: isBenign,
+        });
+        expect(
+          refs.map((r) => r.rawToken),
+          `${key} ${scalar}`,
+        ).toContain(`./run-${key}.sh`);
+      }
+      const singleQuoted = extractPulledInReferences({
+        sourceFilePath: path.join(WORKSPACE, 'cfg.yml'),
+        content: Buffer.from(`${key}: './sq-${key}.sh'\n`, 'utf-8'),
+        isJsonConfig: false,
+        isSettingsJson: false,
+        allowShellBangBlocks: false,
+        workspaceRoot: WORKSPACE,
+        scanDir: WORKSPACE,
+        homeDir: HOME,
+        isBenignSettingEntry: isBenign,
+      });
+      expect(
+        singleQuoted.map((r) => r.rawToken),
+        `${key} sq`,
+      ).toContain(`./sq-${key}.sh`);
+      const doubleQuoted = extractPulledInReferences({
+        sourceFilePath: path.join(WORKSPACE, 'cfg.yml'),
+        content: Buffer.from(`${key}: "./dq-${key}.sh"\n`, 'utf-8'),
+        isJsonConfig: false,
+        isSettingsJson: false,
+        allowShellBangBlocks: false,
+        workspaceRoot: WORKSPACE,
+        scanDir: WORKSPACE,
+        homeDir: HOME,
+        isBenignSettingEntry: isBenign,
+      });
+      expect(
+        doubleQuoted.map((r) => r.rawToken),
+        `${key} dq`,
+      ).toContain(`./dq-${key}.sh`);
+    }
+  });
+
+  it('kills remaining mutant gaps in assignment unwrapping, subshell scanning, MCP leaf routing, and YAML frontmatter guards', () => {
+    // Unwrap assignment boundaries & subshell/escape scanning
+    expect(
+      collectShellCommandRefs('echo --flag=./a.sh', WORKSPACE, HOME).map((r) => r.rawToken),
+    ).toEqual(['./a.sh']);
+    expect(collectShellCommandRefs("echo 'a$(safe)b'", WORKSPACE, HOME)).toEqual([]);
+    expect(
+      collectShellCommandRefs('echo \\$(safe)', WORKSPACE, HOME).some(
+        (r) => r.unverifiable === true,
+      ),
+    ).toBe(false);
+    expect(
+      collectShellCommandRefs('echo "line1\n$(evil)"', WORKSPACE, HOME).some(
+        (r) => r.unverifiable === true && r.reason === 'dynamic-command',
+      ),
+    ).toBe(true);
+
+    // MCP leaf routing edge cases (command vs cwd vs args vs env vs non-string prev)
+    const mcpCwdRefs = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, '.mcp.json'),
+      content: Buffer.from(
+        JSON.stringify({
+          mcpServers: {
+            cwdOnly: { command: 'node', cwd: 'echo ./not-cwd.sh', args: ['echo ./not-arg.sh'] },
+            cwdRunner: { command: 'node', cwd: 'npm' },
+            cmdFallthrough: { command: 'node -e ZWNv' },
+            nonStrPrev: { command: 'node', args: ['./first.sh', 123, '-c', './after-num.sh'] },
+            envNested: { command: 'node', env: { HOOK: './from-env.sh' } },
+          },
+        }),
+        'utf-8',
+      ),
+      isJsonConfig: true,
+      isSettingsJson: false,
+      allowShellBangBlocks: false,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    const mcpTokens = mcpCwdRefs.map((r) => r.rawToken);
+    expect(mcpTokens).not.toContain('./not-cwd.sh');
+    expect(mcpTokens).not.toContain('./not-arg.sh');
+    expect(mcpCwdRefs.some((r) => r.rawToken === 'npm' && r.reason === 'opaque-runner')).toBe(
+      false,
+    );
+    expect(mcpCwdRefs.some((r) => r.rawToken === '-e' && r.reason === 'encoded-command')).toBe(
+      true,
+    );
+    expect(mcpTokens).toContain('./first.sh');
+    expect(mcpTokens).toContain('./after-num.sh');
+    expect(mcpTokens).toContain('./from-env.sh');
+
+    // Non-object root JSON with isSettingsJson=true still scans strings
+    expect(
+      extractPulledInReferences({
+        sourceFilePath: path.join(WORKSPACE, 'settings.json'),
+        content: Buffer.from(JSON.stringify('bash -c "./root-str.sh"'), 'utf-8'),
+        isJsonConfig: true,
+        isSettingsJson: true,
+        allowShellBangBlocks: false,
+        workspaceRoot: WORKSPACE,
+        scanDir: WORKSPACE,
+        homeDir: HOME,
+        isBenignSettingEntry: isBenign,
+      }).map((r) => r.rawToken),
+    ).toEqual(['./root-str.sh']);
+
+    // YAML frontmatter executable-hook boolean & empty/comment/mismatch guards
+    expect(hasExecutableFrontmatter(Buffer.from('---\ncommand: ./a.sh\n---\n', 'utf-8'))).toBe(
+      false,
+    );
+    expect(hasExecutableFrontmatter(Buffer.from('---\nhooks: ./a.sh\n---\n', 'utf-8'))).toBe(true);
+    expect(hasExecutableFrontmatter(Buffer.from('---\nmcpServers: ./a.sh\n---\n', 'utf-8'))).toBe(
+      true,
+    );
+    expect(
+      hasExecutableFrontmatter(Buffer.from('---\nmcpServers:\n  demo: {}\n---\n', 'utf-8')),
+    ).toBe(true);
+    expect(
+      hasExecutableFrontmatter(
+        Buffer.from('---\n# comment\n\nname: safe\n  nested: value\n---\n', 'utf-8'),
+      ),
+    ).toBe(false);
+
+    const yamlGuards = extractPulledInReferences({
+      sourceFilePath: path.join(WORKSPACE, 'guards.yaml'),
+      content: Buffer.from(
+        [
+          '# top comment',
+          '',
+          'command: ',
+          'args: {}',
+          'otherKey: ./not-exec.sh',
+          'script: "\'"',
+          'cwd: \'./mismatch"',
+          'hooks:',
+          '  # inner comment',
+          '  - ./from-hook.sh',
+        ].join('\n'),
+        'utf-8',
+      ),
+      isJsonConfig: false,
+      isSettingsJson: false,
+      allowShellBangBlocks: false,
+      workspaceRoot: WORKSPACE,
+      scanDir: WORKSPACE,
+      homeDir: HOME,
+      isBenignSettingEntry: isBenign,
+    });
+    expect(yamlGuards.map((r) => r.rawToken)).toEqual([
+      "'",
+      '\'./mismatch"',
+      './mismatch"',
+      './from-hook.sh',
+    ]);
+
+    // Markdown @import URL & empty-after-trim guards
+    expect(
+      extractPulledInReferences({
+        sourceFilePath: path.join(WORKSPACE, 'CLAUDE.md'),
+        content: Buffer.from('@http://example.com/a.md @., @...', 'utf-8'),
+        isJsonConfig: false,
+        isSettingsJson: false,
+        allowShellBangBlocks: false,
+        workspaceRoot: WORKSPACE,
+        scanDir: WORKSPACE,
+        homeDir: HOME,
+        isBenignSettingEntry: isBenign,
+      }),
+    ).toEqual([]);
   });
 });
