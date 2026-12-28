@@ -17,10 +17,16 @@ import {
 } from '../../../shared/types/domain/render-markdown';
 import type { TutorialArtifact } from '../../../shared/types/domain/tutorial-steps';
 import type { TutorialTelemetryEvent } from '../../../shared/types/domain/tutorial-telemetry';
+import type { UpdateStatus } from '../../../shared/types/domain/updater';
 import type {
   WorkspaceTrustAssessment,
   WorkspaceTrustDecision,
 } from '../../../shared/types/domain/workspace-trust';
+import type {
+  SessionOrigin,
+  WritebackResult,
+  WritebackTarget,
+} from '../../../shared/types/domain/writeback';
 import type { AvatarAnimationState } from '../../hooks/useAvatarState';
 import { useDisplayMode } from '../../hooks/useDisplayMode';
 import { useLayoutState, type LayoutMode } from '../../hooks/useLayoutState';
@@ -48,6 +54,7 @@ import { ActionPanel } from '../overlay/ActionPanel';
 import { ConfirmPlan } from '../overlay/ConfirmPlan';
 import { ErrorRecovery } from '../overlay/ErrorRecovery';
 import { WorkspaceTrustDialog } from '../overlay/WorkspaceTrustDialog';
+import { WritebackModal } from '../overlay/WritebackModal';
 import { AuditLog } from './AuditLog';
 import { OnboardingFunnelReport } from './OnboardingFunnelReport';
 import { QuestionCardStack } from './QuestionCardStack';
@@ -55,6 +62,13 @@ import { SuggestionChips } from './SuggestionChips';
 
 const DEFAULT_PERSONA = getPersonaById('mary');
 const MAX_ACTIVITY_ENTRIES = 100;
+const PREFERENCES_RESET_MESSAGE = "Done — I've forgotten your saved preferences for this project.";
+const PREFERENCES_RESET_ERROR_MESSAGE = "I couldn't reset your saved preferences right now.";
+const RESET_PREFERENCE_PHRASES = new Set([
+  'forget my preferences',
+  'reset my preferences',
+  'stop suggesting defaults',
+]);
 
 function formatFeedTimestamp(): string {
   return new Date().toISOString().slice(11, 19);
@@ -164,6 +178,16 @@ export function ConversationView({
   const [trustAssessment, setTrustAssessment] = useState<WorkspaceTrustAssessment | null>(null);
   const [trustAssessFailed, setTrustAssessFailed] = useState(false);
   const [trustAssessRetrySeq, setTrustAssessRetrySeq] = useState(0);
+  const [preferredTitles, setPreferredTitles] = useState<ReadonlySet<string>>(() => new Set());
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const [writebackState, setWritebackState] = useState<{
+    content: string;
+    defaultOrigin: SessionOrigin;
+    isSubmitting: boolean;
+    errorMessage: string | null;
+  } | null>(null);
+  const [writebackConfirmation, setWritebackConfirmation] = useState<WritebackResult | null>(null);
+  const agentType = avatarName.toLowerCase();
   const shownArtifactKeyRef = useRef<string | null>(null);
   const displayMode = useDisplayMode();
   const {
@@ -319,6 +343,66 @@ export function ConversationView({
     };
   }, [workspacePath, trustAssessRetrySeq]);
 
+  // Load learned menu preferences for this avatar & workspace
+  useEffect(() => {
+    if (
+      workspacePath === undefined ||
+      workspacePath === '' ||
+      typeof window.electronAPI.listPreferences !== 'function'
+    ) {
+      setPreferredTitles(new Set());
+      return;
+    }
+    let cancelled = false;
+    void window.electronAPI
+      .listPreferences(agentType, workspacePath)
+      .then((preferences) => {
+        if (cancelled) {
+          return;
+        }
+        const titles = new Set<string>();
+        for (const pref of preferences) {
+          if (pref.key === 'menu-choice') {
+            titles.add(pref.value);
+          }
+        }
+        setPreferredTitles(titles);
+      })
+      .catch(() => {
+        // Preference loading failure must not block conversation view
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [agentType, workspacePath]);
+
+  // Subscribe to auto-updater status updates and fetch initial status when available
+  useEffect(() => {
+    let cancelled = false;
+    if (typeof window.electronAPI.getUpdateStatus === 'function') {
+      void window.electronAPI
+        .getUpdateStatus()
+        .then((status) => {
+          if (!cancelled) {
+            setUpdateStatus(status);
+          }
+        })
+        .catch(() => {
+          // Update status failure must not block conversation view
+        });
+    }
+    const unsubscribe =
+      typeof window.electronAPI.onUpdateStatusChange === 'function'
+        ? window.electronAPI.onUpdateStatusChange((status) => {
+            setUpdateStatus(status);
+          })
+        : undefined;
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, []);
+
   const appendActivityEntry = useCallback(
     (actionType: string, description: string): void => {
       const nextEntries = [
@@ -338,6 +422,8 @@ export function ConversationView({
 
   /** Ref to startListening so flushPendingText can access it without circular deps */
   const startListeningRef = useRef<(() => void) | null>(null);
+  /** Ref to latest handleSendInternal so long-lived STT callbacks never capture stale props */
+  const handleSendInternalRef = useRef<((text: string) => void) | null>(null);
 
   // Barge-in: in live mode, start STT during TTS so voice can interrupt
   useEffect(() => {
@@ -360,13 +446,13 @@ export function ConversationView({
               }));
               return;
             }
-            handleSendInternal(text);
+            handleSendInternalRef.current?.(text);
           }
         };
         stt.start();
       }
     }
-  }, [liveMode, avatarState]); // eslint-disable-line react-hooks/exhaustive-deps -- handleSendInternal is stable
+  }, [liveMode, avatarState]);
 
   // Speak the active question aloud during live-mode guided answering (FR59)
   const speakActiveQuestion = useCallback(
@@ -839,7 +925,7 @@ export function ConversationView({
             }));
             return;
           }
-          handleSendInternal(text);
+          handleSendInternalRef.current?.(text);
         }
       } else {
         setCaption(result.transcript);
@@ -879,7 +965,7 @@ export function ConversationView({
     setAvatarState('listening');
     setCaption('Listening...');
     setIsCaptionVisible(true);
-  }, [clearRestartListeningTimer]); // eslint-disable-line react-hooks/exhaustive-deps -- handleSendInternal is stable
+  }, [clearRestartListeningTimer]);
 
   // Keep ref in sync so flushPendingText can call startListening without circular deps
   startListeningRef.current = startListening;
@@ -927,7 +1013,57 @@ export function ConversationView({
     onReplayTutorial?.();
   }
 
+  function announceResetOutcome(message: string, clearPreferences: boolean): void {
+    if (clearPreferences) {
+      setPreferredTitles(new Set());
+    }
+    setCaption(message);
+    setIsCaptionVisible(true);
+    setAvatarState('speaking');
+    if (ttsRef.current !== null) {
+      ttsRef.current.onEnd = (): void => {
+        setAvatarState('ready');
+        scheduleLiveModeRestart();
+      };
+      ttsRef.current.speak(message, voiceRef.current);
+    } else {
+      setAvatarState('ready');
+      scheduleLiveModeRestart();
+    }
+  }
+
   function handleSendInternal(text: string): void {
+    const normalized = text
+      .trim()
+      .toLowerCase()
+      .replace(/[.!?]+$/, '')
+      .replace(/\s+/g, ' ');
+    if (RESET_PREFERENCE_PHRASES.has(normalized)) {
+      clearRestartListeningTimer();
+      sttRef.current?.stop();
+      ttsRef.current?.stop();
+      setInputValue('');
+      setSuggestions([]);
+      if (typeof window.electronAPI.resetPreferences !== 'function') {
+        announceResetOutcome(PREFERENCES_RESET_ERROR_MESSAGE, false);
+        return;
+      }
+      const targetWorkspace =
+        workspacePath !== undefined && workspacePath !== '' ? workspacePath : undefined;
+      const resetPromise =
+        targetWorkspace !== undefined
+          ? window.electronAPI.resetPreferences(targetWorkspace, agentType)
+          : window.electronAPI.resetPreferences(undefined, agentType);
+      void resetPromise
+        .then(() => {
+          announceResetOutcome(PREFERENCES_RESET_MESSAGE, true);
+        })
+        .catch(() => {
+          announceResetOutcome(PREFERENCES_RESET_ERROR_MESSAGE, false);
+        });
+      return;
+    }
+
     const hadPendingPrompt =
       pendingQuestionRequestIdRef.current !== null || pendingConfirmRef.current !== null;
     clearRestartListeningTimer();
@@ -969,6 +1105,8 @@ export function ConversationView({
       setIsCaptionVisible(true);
     });
   }
+
+  handleSendInternalRef.current = handleSendInternal;
 
   function handleSend(text: string): void {
     handleSendInternal(text);
@@ -1163,12 +1301,133 @@ export function ConversationView({
     }
   }
 
-  /** Handle menu item selection — send the chosen label to the agent */
+  /** Handle menu item selection — record preference choice and send the chosen label to the agent */
   function handleMenuSelect(label: string): void {
     setSpokenQuestionAnswer(null);
     setActiveQuestionSet(null);
+    if (
+      workspacePath !== undefined &&
+      workspacePath !== '' &&
+      typeof window.electronAPI.recordPreferenceChoice === 'function'
+    ) {
+      void window.electronAPI
+        .recordPreferenceChoice({
+          sessionId,
+          agentType,
+          workspacePath,
+          key: 'menu-choice',
+          value: label,
+        })
+        .then((result) => {
+          if (result.established !== null) {
+            const established = result.established;
+            setPreferredTitles((prev) =>
+              prev.size === 1 && prev.has(established) ? prev : new Set([established]),
+            );
+          }
+        })
+        .catch(() => {
+          // Preference recording failure must not block menu selection
+        });
+    }
     handleSendInternal(label);
   }
+
+  function handleRestartToUpdate(): void {
+    const install = window.electronAPI.installUpdate;
+    if (typeof install !== 'function') {
+      return;
+    }
+    void install().catch(() => {
+      setCaption("I couldn't restart to install the update right now.");
+      setIsCaptionVisible(true);
+    });
+  }
+
+  const handleOpenWriteback = useCallback(
+    (markdown: string): void => {
+      if (typeof window.electronAPI.detectWritebackOrigin !== 'function') {
+        setWritebackState({
+          content: markdown,
+          defaultOrigin: 'local-files',
+          isSubmitting: false,
+          errorMessage: null,
+        });
+        return;
+      }
+      void window.electronAPI
+        .detectWritebackOrigin(sessionId)
+        .then((origin) => {
+          setWritebackState({
+            content: markdown,
+            defaultOrigin: origin,
+            isSubmitting: false,
+            errorMessage: null,
+          });
+        })
+        .catch(() => {
+          setWritebackState({
+            content: markdown,
+            defaultOrigin: 'local-files',
+            isSubmitting: false,
+            errorMessage: null,
+          });
+        });
+    },
+    [sessionId],
+  );
+
+  const handleExecuteWriteback = useCallback(
+    async (target: WritebackTarget): Promise<void> => {
+      const current = writebackState;
+      if (current === null || current.isSubmitting) {
+        return;
+      }
+      if (typeof window.electronAPI.executeWriteback !== 'function') {
+        setWritebackState((prev) =>
+          prev === null
+            ? null
+            : {
+                ...prev,
+                isSubmitting: false,
+                errorMessage: 'Saving output is unavailable right now.',
+              },
+        );
+        return;
+      }
+      setWritebackState((prev) =>
+        prev === null ? null : { ...prev, isSubmitting: true, errorMessage: null },
+      );
+      try {
+        const result = await window.electronAPI.executeWriteback(
+          target,
+          current.content,
+          sessionId,
+        );
+        if (result.success) {
+          setWritebackState(null);
+          setWritebackConfirmation(result);
+          setCaption('Output sent — see confirmation in the panel.');
+          setIsCaptionVisible(true);
+        } else {
+          setWritebackState((prev) =>
+            prev === null ? null : { ...prev, isSubmitting: false, errorMessage: result.summary },
+          );
+        }
+      } catch {
+        setWritebackState((prev) =>
+          prev === null
+            ? null
+            : {
+                ...prev,
+                isSubmitting: false,
+                errorMessage: "I couldn't save or send that output right now. Please try again.",
+              },
+        );
+      }
+    },
+    [sessionId, writebackState],
+  );
 
   function handleMicClick(): void {
     if (!sttSupported) {
@@ -1201,7 +1460,8 @@ export function ConversationView({
     activeQuestionSet !== null ||
     displayMode.mode !== 'none' ||
     activeDocument !== null ||
-    showAuditLog;
+    showAuditLog ||
+    writebackConfirmation !== null;
   const targetLayoutMode: LayoutMode =
     hasDecision && hasOutput
       ? 'output-review'
@@ -1315,6 +1575,26 @@ export function ConversationView({
         </button>
       </div>
 
+      {updateStatus?.state === 'downloaded' && (
+        <div
+          role="status"
+          className="mx-4 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/60 bg-surface-muted px-3 py-2 text-small text-text-on-dark"
+        >
+          <span>
+            {updateStatus.releaseVersion !== undefined && updateStatus.releaseVersion !== ''
+              ? `Update ${updateStatus.releaseVersion} is ready to install.`
+              : 'An update is ready to install.'}
+          </span>
+          <button
+            type="button"
+            onClick={handleRestartToUpdate}
+            className="min-h-8 min-w-8 rounded-lg bg-primary px-3 py-1 text-caption font-semibold text-white transition-colors hover:bg-primary-dark"
+          >
+            Restart to update
+          </button>
+        </div>
+      )}
+
       <div className="flex flex-1 flex-col items-center justify-center gap-4">
         <AvatarCanvas state={avatarState} riveAssetPath={riveAssetPath} accentColor={accentColor} />
         <StatusIndicator state={avatarState} />
@@ -1382,17 +1662,19 @@ export function ConversationView({
 
       {/* Bottom: suggestion chips + attach button + text input + mic */}
       <div className="w-full max-w-2xl pb-6">
-        {suggestions.length > 0 && (
-          <div className="px-4 pb-2">
-            <SuggestionChips
-              suggestions={suggestions}
-              selected={[]}
-              onToggle={(chip) => {
-                handleSendInternal(chip);
-              }}
-            />
-          </div>
-        )}
+        {/* A quick reply sends immediately and would discard answers typed into an open form */}
+        {suggestions.length > 0 &&
+          (activeQuestionSet === null || activeQuestionSet.kind === 'menu') && (
+            <div className="px-4 pb-2">
+              <SuggestionChips
+                suggestions={suggestions}
+                selected={[]}
+                onToggle={(chip) => {
+                  handleSendInternal(chip);
+                }}
+              />
+            </div>
+          )}
         <div className="flex items-end gap-1">
           <button
             type="button"
@@ -1438,6 +1720,42 @@ export function ConversationView({
       )}
       {hasContentOutput && (
         <div className={showAuditLog ? 'hidden' : 'flex h-full w-full flex-col overflow-hidden'}>
+          {writebackConfirmation !== null && (
+            <section
+              role="status"
+              aria-label="Writeback confirmation"
+              className="m-3 flex flex-col gap-2 rounded-xl border border-primary/60 bg-stage-bg p-3 text-small text-text-on-dark"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <p className="font-medium text-text-on-dark">{writebackConfirmation.summary}</p>
+                <button
+                  type="button"
+                  aria-label="Dismiss confirmation"
+                  onClick={() => {
+                    setWritebackConfirmation(null);
+                  }}
+                  className="min-h-8 min-w-8 shrink-0 rounded-md px-2 text-text-muted-on-dark hover:text-text-on-dark"
+                >
+                  ✕
+                </button>
+              </div>
+              {writebackConfirmation.location !== '' &&
+                (writebackConfirmation.location.startsWith('https://') ? (
+                  <a
+                    href={writebackConfirmation.location}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="break-all text-caption text-primary underline hover:text-primary-dark"
+                  >
+                    {writebackConfirmation.location}
+                  </a>
+                ) : (
+                  <p className="break-all text-caption text-text-muted-on-dark">
+                    {writebackConfirmation.location}
+                  </p>
+                ))}
+            </section>
+          )}
           {/* FR57-59 — Question Card Stack or Menu Panel */}
           {activeQuestionSet !== null && (
             <div className="min-h-0 flex-1 overflow-y-auto">
@@ -1445,6 +1763,7 @@ export function ConversationView({
                 <ActionPanel
                   title={`${avatarName}'s Menu`}
                   aria-label="Agent menu options"
+                  preferredTitles={preferredTitles}
                   cards={activeQuestionSet.questions.map((q): ActionCardData => {
                     // Extract description after em-dash to avoid repeating title
                     const dashIdx = q.body.indexOf('—');
@@ -1490,6 +1809,7 @@ export function ConversationView({
                   displayModeRef.current = 'none';
                   displayMode.clear();
                 }}
+                onSendTo={handleOpenWriteback}
               />
             </div>
           )}
@@ -1503,6 +1823,7 @@ export function ConversationView({
                   pendingNativePlanRef.current = false;
                   setActiveDocument(null);
                 }}
+                onSendTo={handleOpenWriteback}
               />
             </div>
           )}
@@ -1526,6 +1847,19 @@ export function ConversationView({
       </FileDropZone>
       {trustAssessment !== null && (
         <WorkspaceTrustDialog assessment={trustAssessment} onDecision={handleTrustDecision} />
+      )}
+      {writebackState !== null && (
+        <WritebackModal
+          content={writebackState.content}
+          defaultOrigin={writebackState.defaultOrigin}
+          workspacePath={workspacePath ?? ''}
+          isSubmitting={writebackState.isSubmitting}
+          errorMessage={writebackState.errorMessage}
+          onConfirm={handleExecuteWriteback}
+          onCancel={() => {
+            setWritebackState((prev) => (prev?.isSubmitting === true ? prev : null));
+          }}
+        />
       )}
       {showOnboardingMetrics && telemetryEvents !== undefined && (
         <OnboardingFunnelReport

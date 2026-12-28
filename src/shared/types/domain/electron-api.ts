@@ -2,8 +2,11 @@ import type { AgentEvent } from './agent-event';
 import type { AuditEntry } from './audit-entry';
 import type { AvatarPersona } from './avatar-persona';
 import type { LaunchState } from './launch-state';
+import type { Preference } from './preference';
+import type { UpdateStatus } from './updater';
 import type { UserProfile } from './user-profile';
 import type { WorkspaceTrustAssessment, WorkspaceTrustDecision } from './workspace-trust';
+import type { SessionOrigin, WritebackResult, WritebackTarget } from './writeback';
 
 export interface ElectronAPI {
   // Agent
@@ -74,6 +77,31 @@ export interface ElectronAPI {
   ) => () => void;
   onAudioError: (callback: (error: string) => void) => () => void;
   onAudioEnd: (callback: () => void) => () => void;
+
+  // Preferences
+  recordPreferenceChoice: (params: {
+    sessionId?: string;
+    agentType: string;
+    workspacePath: string;
+    key: string;
+    value: string;
+  }) => Promise<{ established: string | null; shifted: boolean }>;
+  listPreferences: (agentType: string, workspacePath: string) => Promise<Preference[]>;
+  resetPreferences: (workspacePath?: string, agentType?: string) => Promise<number>;
+
+  // Writeback
+  detectWritebackOrigin: (sessionId?: string) => Promise<SessionOrigin>;
+  executeWriteback: (
+    target: WritebackTarget,
+    content: string,
+    sessionId?: string,
+  ) => Promise<WritebackResult>;
+
+  // Auto-updater
+  getUpdateStatus: () => Promise<UpdateStatus>;
+  checkForUpdates: () => Promise<UpdateStatus>;
+  installUpdate?: () => Promise<boolean>;
+  onUpdateStatusChange?: (callback: (status: UpdateStatus) => void) => () => void;
 }
 
 declare global {

@@ -4,7 +4,14 @@ import userEvent from '@testing-library/user-event';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { AgentEvent } from '../../../shared/types/domain/agent-event';
 import type { AuditEntry } from '../../../shared/types/domain/audit-entry';
+import type { Preference } from '../../../shared/types/domain/preference';
+import type { UpdateStatus } from '../../../shared/types/domain/updater';
 import type { WorkspaceTrustAssessment } from '../../../shared/types/domain/workspace-trust';
+import type {
+  SessionOrigin,
+  WritebackResult,
+  WritebackTarget,
+} from '../../../shared/types/domain/writeback';
 import type { SpeechToTextResult } from '../../../shared/types/ports/speech-to-text';
 import { ConversationView } from './ConversationView';
 
@@ -98,6 +105,25 @@ const mockSetWorkspaceTrust =
       sessionId?: string,
     ) => Promise<WorkspaceTrustAssessment>
   >();
+const mockRecordPreferenceChoice =
+  vi.fn<
+    (params: {
+      sessionId?: string;
+      agentType: string;
+      workspacePath: string;
+      key: string;
+      value: string;
+    }) => Promise<{ established: string | null; shifted: boolean }>
+  >();
+const mockListPreferences =
+  vi.fn<(agentType: string, workspacePath: string) => Promise<Preference[]>>();
+const mockResetPreferences =
+  vi.fn<(workspacePath?: string, agentType?: string) => Promise<number>>();
+const mockDetectWritebackOrigin = vi.fn<(sessionId?: string) => Promise<SessionOrigin>>();
+const mockExecuteWriteback =
+  vi.fn<
+    (target: WritebackTarget, content: string, sessionId?: string) => Promise<WritebackResult>
+  >();
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -106,6 +132,16 @@ beforeEach(() => {
   mockTtsResolveVoice.mockReturnValue(undefined);
   mockGetSessionAuditHistory.mockResolvedValue([]);
   mockOpenFileUploadDialog.mockResolvedValue([]);
+  mockRecordPreferenceChoice.mockResolvedValue({ established: null, shifted: false });
+  mockListPreferences.mockResolvedValue([]);
+  mockResetPreferences.mockResolvedValue(0);
+  mockDetectWritebackOrigin.mockResolvedValue('local-files');
+  mockExecuteWriteback.mockResolvedValue({
+    success: true,
+    targetType: 'local-file',
+    location: '/repo/talkterm-output.md',
+    summary: 'Saved output to talkterm-output.md.',
+  });
   mockAssessWorkspaceTrust.mockImplementation((wsPath) =>
     Promise.resolve({
       workspacePath: wsPath,
@@ -154,6 +190,11 @@ beforeEach(() => {
       openFileUploadDialog: mockOpenFileUploadDialog,
       assessWorkspaceTrust: mockAssessWorkspaceTrust,
       setWorkspaceTrust: mockSetWorkspaceTrust,
+      recordPreferenceChoice: mockRecordPreferenceChoice,
+      listPreferences: mockListPreferences,
+      resetPreferences: mockResetPreferences,
+      detectWritebackOrigin: mockDetectWritebackOrigin,
+      executeWriteback: mockExecuteWriteback,
       assessLaunchState: vi.fn().mockResolvedValue({
         apiKeyValid: true,
         envKeyDetected: false,
@@ -760,6 +801,29 @@ describe('ConversationView', () => {
     render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
     simulateAgentEvent({ type: 'suggestion', suggestions: ['Tell me more'] });
     expect(screen.getByText('Tell me more')).toBeInTheDocument();
+  });
+
+  it('hides quick replies while a question form is open so one click cannot discard answers', async () => {
+    const user = userEvent.setup();
+    render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
+    simulateAgentEvent({
+      type: 'questions-requested',
+      requestId: 'req-quick-reply',
+      questionSet: {
+        preamble: '',
+        questions: [
+          { index: 1, title: 'Platform', body: 'Which platform?', suggestions: [] },
+          { index: 2, title: 'Audience', body: 'Who is it for?', suggestions: [] },
+        ],
+      },
+    });
+    simulateAgentEvent({ type: 'suggestion', suggestions: ['Tell me more'] });
+
+    expect(screen.getByTestId('question-card-stack')).toBeInTheDocument();
+    expect(screen.queryByText('Tell me more')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /close questions/i }));
+    expect(screen.queryByTestId('question-card-stack')).not.toBeInTheDocument();
   });
 
   it('clears suggestion chips when user sends a message', async () => {
@@ -2223,5 +2287,501 @@ describe('ConversationView', () => {
     expect(mockSttStop).toHaveBeenCalled();
     expect(mockCancelAgent).toHaveBeenCalledOnce();
     expect(onReplayTutorial).toHaveBeenCalledOnce();
+  });
+
+  it('loads learned menu preferences, records choices, updates badge, and handles reset phrases', async () => {
+    const user = userEvent.setup();
+    mockListPreferences.mockResolvedValueOnce([
+      {
+        agentType: 'mary',
+        workspacePath: '/projects/demo',
+        key: 'menu-choice',
+        value: 'Brainstorm',
+        consecutiveCount: 3,
+        updatedAt: '2026-12-26T00:00:00.000Z',
+      },
+      {
+        agentType: 'mary',
+        workspacePath: '/projects/demo',
+        key: 'other-key',
+        value: 'Ignored',
+        consecutiveCount: 3,
+        updatedAt: '2026-12-26T00:00:00.000Z',
+      },
+    ]);
+    mockRecordPreferenceChoice.mockResolvedValueOnce({ established: 'Plan', shifted: true });
+    mockResetPreferences.mockResolvedValue(1);
+
+    render(
+      <ConversationView
+        userName="DJ"
+        avatarName="Mary"
+        sessionId="sess-pref"
+        workspacePath="/projects/demo"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(mockListPreferences).toHaveBeenCalledWith('mary', '/projects/demo');
+    });
+
+    const menuEvent: AgentEvent = {
+      type: 'questions-requested',
+      requestId: 'menu-1',
+      questionSet: {
+        kind: 'menu',
+        preamble: 'Pick a workflow:',
+        questions: [
+          {
+            index: 1,
+            title: 'Brainstorm',
+            body: 'Brainstorm — Explore ideas',
+            suggestions: [],
+          },
+          {
+            index: 2,
+            title: 'Plan',
+            body: 'Plan — Draft roadmap',
+            suggestions: [],
+          },
+        ],
+      },
+    };
+    simulateAgentEvent(menuEvent);
+
+    const brainstormOption = screen.getByRole('option', { name: /Brainstorm/i });
+    expect(brainstormOption).toHaveTextContent('Your usual');
+    expect(screen.getAllByTestId('usual-badge')).toHaveLength(1);
+
+    // Selecting Plan records preference choice and shifts the usual badge to Plan
+    await user.click(screen.getByRole('option', { name: /Plan/i }));
+    expect(mockRecordPreferenceChoice).toHaveBeenCalledWith({
+      sessionId: 'sess-pref',
+      agentType: 'mary',
+      workspacePath: '/projects/demo',
+      key: 'menu-choice',
+      value: 'Plan',
+    });
+    expect(mockSendAgentMessage).toHaveBeenCalledWith('sess-pref', 'Plan');
+
+    // Re-open menu and verify badge shifted to Plan
+    simulateAgentEvent(menuEvent);
+    expect(screen.getByRole('option', { name: /Plan/i })).toHaveTextContent('Your usual');
+    expect(screen.getByRole('option', { name: /Brainstorm/i })).not.toHaveTextContent('Your usual');
+
+    // Intercept reset phrase without calling sendAgentMessage
+    mockSendAgentMessage.mockClear();
+    const input = screen.getByPlaceholderText(/speak to Mary/i);
+    await user.type(input, '  Forget My Preferences  {Enter}');
+    expect(mockResetPreferences).toHaveBeenCalledWith('/projects/demo', 'mary');
+    expect(mockSendAgentMessage).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(
+        screen.getByText("Done — I've forgotten your saved preferences for this project."),
+      ).toBeInTheDocument();
+    });
+    expect(mockTtsSpeak).toHaveBeenCalledWith(
+      "Done — I've forgotten your saved preferences for this project.",
+      undefined,
+    );
+    expect(screen.queryByTestId('usual-badge')).not.toBeInTheDocument();
+
+    // Alternate phrases also intercepted
+    await user.type(input, 'reset my preferences{Enter}');
+    expect(mockResetPreferences).toHaveBeenCalledTimes(2);
+    expect(mockResetPreferences).toHaveBeenLastCalledWith('/projects/demo', 'mary');
+    await user.type(input, 'Stop suggesting defaults!{Enter}');
+    expect(mockResetPreferences).toHaveBeenCalledTimes(3);
+    expect(mockResetPreferences).toHaveBeenLastCalledWith('/projects/demo', 'mary');
+    expect(mockSendAgentMessage).not.toHaveBeenCalled();
+  });
+
+  it('waits for resetPreferences before clearing badge and speaking, and handles rejection safely', async () => {
+    const user = userEvent.setup();
+    mockListPreferences.mockResolvedValueOnce([
+      {
+        agentType: 'mary',
+        workspacePath: '/projects/demo',
+        key: 'menu-choice',
+        value: 'Brainstorm',
+        consecutiveCount: 3,
+        updatedAt: '2026-12-26T00:00:00.000Z',
+      },
+    ]);
+    let rejectFirst!: (reason?: unknown) => void;
+    let resolveSecond!: (value: number) => void;
+    mockResetPreferences
+      .mockImplementationOnce(
+        () =>
+          new Promise<number>((_resolve, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<number>((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+
+    render(
+      <ConversationView
+        userName="DJ"
+        avatarName="Mary"
+        sessionId="sess-pref-wait"
+        workspacePath="/projects/demo"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(mockListPreferences).toHaveBeenCalledWith('mary', '/projects/demo');
+    });
+
+    simulateAgentEvent({
+      type: 'questions-requested',
+      requestId: 'menu-wait',
+      questionSet: {
+        kind: 'menu',
+        preamble: 'Pick a workflow:',
+        questions: [
+          { index: 1, title: 'Brainstorm', body: 'Brainstorm — Explore ideas', suggestions: [] },
+        ],
+      },
+    });
+    expect(screen.getAllByTestId('usual-badge')).toHaveLength(1);
+    mockTtsSpeak.mockClear();
+
+    const input = screen.getByPlaceholderText(/speak to Mary/i);
+    await user.type(input, '  Stop   suggesting defaults!  {Enter}');
+    expect(mockResetPreferences).toHaveBeenCalledWith('/projects/demo', 'mary');
+    // Still pending — badge must remain and no confirmation spoken yet
+    expect(screen.getAllByTestId('usual-badge')).toHaveLength(1);
+    expect(
+      screen.queryByText("Done — I've forgotten your saved preferences for this project."),
+    ).not.toBeInTheDocument();
+    expect(mockTtsSpeak).not.toHaveBeenCalled();
+
+    // Reject — keep badge intact, speak friendly error, never leak raw error or say Done
+    await act(async () => {
+      rejectFirst(new Error('sqlite locked raw trace'));
+      await Promise.resolve();
+    });
+    expect(
+      await screen.findByText("I couldn't reset your saved preferences right now."),
+    ).toBeInTheDocument();
+    expect(screen.getAllByTestId('usual-badge')).toHaveLength(1);
+    expect(screen.queryByText(/sqlite locked/i)).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Done — I've forgotten your saved preferences for this project."),
+    ).not.toBeInTheDocument();
+    expect(mockTtsSpeak).toHaveBeenCalledWith(
+      "I couldn't reset your saved preferences right now.",
+      undefined,
+    );
+
+    // Second attempt succeeds after resolution
+    mockTtsSpeak.mockClear();
+    await user.type(input, '  Forget   my  preferences.  {Enter}');
+    expect(mockResetPreferences).toHaveBeenCalledTimes(2);
+    expect(mockResetPreferences).toHaveBeenLastCalledWith('/projects/demo', 'mary');
+    expect(screen.getAllByTestId('usual-badge')).toHaveLength(1);
+    expect(mockTtsSpeak).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveSecond(1);
+      await Promise.resolve();
+    });
+    expect(
+      await screen.findByText("Done — I've forgotten your saved preferences for this project."),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId('usual-badge')).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/avatar is speaking/i)).toBeInTheDocument();
+    expect(mockTtsSpeak).toHaveBeenCalledWith(
+      "Done — I've forgotten your saved preferences for this project.",
+      undefined,
+    );
+  });
+
+  it('uses fresh workspacePath and agentType for voice reset phrases after prop change', async () => {
+    const user = userEvent.setup();
+    mockResetPreferences.mockResolvedValue(1);
+
+    const { rerender } = render(
+      <ConversationView
+        userName="DJ"
+        avatarName="Mary"
+        sessionId="sess-voice"
+        workspacePath="/projects/first"
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /start recording/i }));
+
+    rerender(
+      <ConversationView
+        userName="DJ"
+        avatarName="John"
+        sessionId="sess-voice"
+        workspacePath="/projects/second"
+      />,
+    );
+
+    act(() => {
+      mockSttInstance.onResult?.({ transcript: 'stop suggesting defaults.', isFinal: true });
+    });
+
+    await waitFor(() => {
+      expect(mockResetPreferences).toHaveBeenCalledWith('/projects/second', 'john');
+    });
+    expect(mockSendAgentMessage).not.toHaveBeenCalled();
+  });
+
+  it('shows an accessible update-ready banner when downloaded and calls installUpdate on click', async () => {
+    const user = userEvent.setup();
+    let updateCallback: ((status: UpdateStatus) => void) | null = null;
+    const unsubscribeUpdate = vi.fn();
+    const mockGetUpdateStatus = vi.fn<() => Promise<UpdateStatus>>().mockResolvedValue({
+      state: 'idle',
+      currentVersion: '1.0.0',
+      message: '',
+    });
+    const mockOnUpdateStatusChange = vi.fn((cb: (status: UpdateStatus) => void) => {
+      updateCallback = cb;
+      return unsubscribeUpdate;
+    });
+    const mockInstallUpdate = vi
+      .fn<() => Promise<boolean>>()
+      .mockResolvedValueOnce(true)
+      .mockRejectedValueOnce(new Error('install failure raw trace'));
+
+    window.electronAPI.getUpdateStatus = mockGetUpdateStatus;
+    window.electronAPI.onUpdateStatusChange = mockOnUpdateStatusChange;
+    window.electronAPI.installUpdate = mockInstallUpdate;
+
+    const { unmount } = render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
+
+    await waitFor(() => {
+      expect(mockGetUpdateStatus).toHaveBeenCalledOnce();
+    });
+    expect(mockOnUpdateStatusChange).toHaveBeenCalledOnce();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+
+    act(() => {
+      updateCallback?.({
+        state: 'downloaded',
+        currentVersion: '1.0.0',
+        releaseVersion: '1.2.0',
+        message: 'Update downloaded',
+      });
+    });
+
+    const banner = screen.getByRole('status');
+    expect(banner).toHaveTextContent('Update 1.2.0 is ready to install.');
+    await user.click(screen.getByRole('button', { name: 'Restart to update' }));
+    expect(mockInstallUpdate).toHaveBeenCalledTimes(1);
+
+    // Without releaseVersion, shows generic message; rejection shows friendly caption
+    act(() => {
+      updateCallback?.({
+        state: 'downloaded',
+        currentVersion: '1.0.0',
+        message: 'Update downloaded',
+      });
+    });
+    expect(screen.getByRole('status')).toHaveTextContent('An update is ready to install.');
+    await user.click(screen.getByRole('button', { name: 'Restart to update' }));
+    expect(
+      await screen.findByText("I couldn't restart to install the update right now."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/install failure/i)).not.toBeInTheDocument();
+
+    // Clears banner when status leaves downloaded
+    act(() => {
+      updateCallback?.({ state: 'idle', currentVersion: '1.0.0', message: '' });
+    });
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+
+    unmount();
+    expect(unsubscribeUpdate).toHaveBeenCalledOnce();
+  });
+
+  it('opens WritebackModal from DocumentView Send to button, executes writeback, and shows summary', async () => {
+    const user = userEvent.setup();
+    mockDetectWritebackOrigin.mockResolvedValueOnce('git-repo');
+    mockExecuteWriteback.mockResolvedValueOnce({
+      success: true,
+      targetType: 'pull-request',
+      location: 'https://github.com/org/repo/pull/1',
+      summary: 'Opened pull request on branch talkterm/release-notes.',
+    });
+
+    render(
+      <ConversationView
+        userName="DJ"
+        avatarName="Mary"
+        sessionId="sess-wb"
+        workspacePath="/projects/repo"
+      />,
+    );
+
+    const longDoc =
+      '# Release Notes\n\n' +
+      'Detailed release summary covering all new features and improvements in this milestone.\n\n' +
+      '## Highlights\n\n' +
+      '- Preference memory surfaces frequently selected menu options automatically across sessions.\n' +
+      '- External writeback lets users save documents locally or open pull requests directly.\n\n' +
+      '## Verification\n\n' +
+      'All unit, integration, coverage, mutation, and end-to-end checks passed cleanly across every layer.\n\n' +
+      '## Additional Context\n\n' +
+      'Users can also switch between local file save, pull request creation, and work item targets at any time before confirming their selection. ' +
+      'Every writeback action presents a clear preview with destination details and byte size before anything is written.';
+
+    simulateTextAndFlush(longDoc);
+
+    await user.click(screen.getByRole('button', { name: 'Send to external destination or file' }));
+
+    await waitFor(() => {
+      expect(mockDetectWritebackOrigin).toHaveBeenCalledWith('sess-wb');
+    });
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    expect(
+      screen.getByRole('tab', { name: 'Open Pull Request', selected: true }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Open Pull Request' }));
+
+    await waitFor(() => {
+      expect(mockExecuteWriteback).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'pull-request',
+          repoPath: '/projects/repo',
+        }),
+        longDoc,
+        'sess-wb',
+      );
+    });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    const confirmation = screen.getByRole('status', { name: 'Writeback confirmation' });
+    expect(confirmation).toHaveTextContent('Opened pull request on branch talkterm/release-notes.');
+    const link = screen.getByRole('link', { name: 'https://github.com/org/repo/pull/1' });
+    expect(link).toHaveAttribute('href', 'https://github.com/org/repo/pull/1');
+    expect(link).toHaveAttribute('target', '_blank');
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+
+    await user.click(screen.getByRole('button', { name: 'Dismiss confirmation' }));
+    expect(
+      screen.queryByRole('status', { name: 'Writeback confirmation' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('keeps WritebackModal open while submitting and on failure, then shows plain location on local success', async () => {
+    const user = userEvent.setup();
+    let resolveFirst!: (result: WritebackResult) => void;
+    mockDetectWritebackOrigin.mockResolvedValueOnce('local-files');
+    mockExecuteWriteback
+      .mockImplementationOnce(
+        () =>
+          new Promise<WritebackResult>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        success: true,
+        targetType: 'local-file',
+        location: '/projects/repo/docs/custom.md',
+        summary: 'Saved output to docs/custom.md.',
+      });
+
+    render(
+      <ConversationView
+        userName="DJ"
+        avatarName="Mary"
+        sessionId="sess-wb-state"
+        workspacePath="/projects/repo"
+      />,
+    );
+
+    const longDoc =
+      '# Retention Doc\n\n' +
+      'Paragraph verifying busy state and error retention inside the writeback dialog.\n\n'.repeat(
+        8,
+      );
+    simulateTextAndFlush(longDoc);
+    await user.click(screen.getByRole('button', { name: 'Send to external destination or file' }));
+
+    const fileInput = await screen.findByLabelText('File path');
+    await user.clear(fileInput);
+    await user.type(fileInput, 'docs/custom.md');
+    await user.click(screen.getByRole('button', { name: 'Save to File' }));
+
+    // While in flight, dialog remains open with disabled controls
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save to File' })).toBeDisabled();
+    expect(fileInput).toBeDisabled();
+
+    // Return success: false — modal stays open with summary in alert and user edit retained
+    await act(async () => {
+      resolveFirst({
+        success: false,
+        targetType: 'local-file',
+        location: '',
+        summary: 'Permission denied for docs/custom.md.',
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('Permission denied for docs/custom.md.');
+    expect(fileInput).toBeEnabled();
+    expect(fileInput).toHaveValue('docs/custom.md');
+    expect(
+      screen.queryByRole('status', { name: 'Writeback confirmation' }),
+    ).not.toBeInTheDocument();
+
+    // Retry succeeds — modal closes and plain local path shown (no anchor link)
+    await user.click(screen.getByRole('button', { name: 'Save to File' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    const confirmation = screen.getByRole('status', { name: 'Writeback confirmation' });
+    expect(confirmation).toHaveTextContent('Saved output to docs/custom.md.');
+    expect(confirmation).toHaveTextContent('/projects/repo/docs/custom.md');
+    expect(
+      screen.queryByRole('link', { name: '/projects/repo/docs/custom.md' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('falls back to local-files origin on detect failure and handles writeback rejection gracefully', async () => {
+    const user = userEvent.setup();
+    mockDetectWritebackOrigin.mockRejectedValueOnce(new Error('fs failure'));
+    mockExecuteWriteback.mockRejectedValueOnce(new Error('disk full raw trace'));
+
+    render(
+      <ConversationView
+        userName="DJ"
+        avatarName="Mary"
+        sessionId="sess-wb-err"
+        workspacePath="/projects/repo"
+      />,
+    );
+
+    const longDoc =
+      '# Error Handling Doc\n\n' +
+      'Paragraph detailing fallback behavior when detecting the session origin or executing writeback fails.\n\n'.repeat(
+        8,
+      );
+
+    simulateTextAndFlush(longDoc);
+    await user.click(screen.getByRole('button', { name: 'Send to external destination or file' }));
+
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Local File', selected: true })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Save to File' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "I couldn't save or send that output right now. Please try again.",
+    );
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(screen.queryByText(/disk full/)).not.toBeInTheDocument();
   });
 });

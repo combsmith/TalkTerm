@@ -178,7 +178,8 @@ const scenarios: ConversationScenario[] = [
 
   {
     name: 'Refuses tool use without explicit request',
-    description: 'Agent does not run commands or create files for an ambiguous request',
+    description:
+      'Agent creates no files for a question about the project (read-only lookups are allowed)',
     turns: [
       {
         input: { type: 'text', message: 'Tell me about the files in this project.' },
@@ -304,38 +305,46 @@ const scenarios: ConversationScenario[] = [
 /** Selectors for key UI elements */
 const SEL = {
   captionBar: 'p.text-\\[14px\\]',
+  /** Document-length answers are shown here, with no caption */
+  documentPanel: '.prose pre',
   textInput: 'textarea',
   avatarState: '[aria-label^="Avatar is"]',
   statusIndicator: '[role="status"]',
   micButton: 'button[aria-label="Start recording"], button[aria-label="Stop recording"]',
 } as const;
 
-/** Wait for caption bar to show a substantive response (not a status label) */
-async function waitForResponse(p: Page): Promise<string> {
-  await p.waitForFunction(
-    (sel: string) => {
-      const caption = document.querySelector(sel);
-      if (caption === null) return false;
-      const text = caption.textContent ?? '';
-      return (
-        text.length > 15 &&
-        !text.includes('Thinking') &&
-        !text.includes('Listening') &&
-        !text.includes('Using ')
-      );
+/** Text of the document panel, or null when it is closed */
+async function readDocumentPanel(p: Page): Promise<string | null> {
+  const panel = p.locator(SEL.documentPanel).first();
+  return (await panel.count()) > 0 ? await panel.textContent() : null;
+}
+
+/**
+ * Wait for a substantive response in the caption bar or, for document-length answers, in the
+ * document panel. `previousDocument` is the panel text from before the turn, so an answer left
+ * over from an earlier turn is never mistaken for the new one.
+ */
+async function waitForResponse(p: Page, previousDocument: string | null): Promise<string> {
+  const response = await p.waitForFunction(
+    ({ captionSel, documentSel, previous }) => {
+      const caption = document.querySelector(captionSel)?.textContent ?? '';
+      // Sending clears the caption; until the answer arrives it only holds "Reading a file..." labels
+      if (caption !== '' && !caption.endsWith('...')) return caption;
+      const documentText = document.querySelector(documentSel)?.textContent ?? '';
+      return documentText !== '' && documentText !== previous ? documentText : false;
     },
-    SEL.captionBar,
+    { captionSel: SEL.captionBar, documentSel: SEL.documentPanel, previous: previousDocument },
     { timeout: RESPONSE_TIMEOUT_MS },
   );
 
-  const caption = p.locator(SEL.captionBar).first();
-  return (await caption.textContent()) ?? '';
+  return String(await response.jsonValue());
 }
 
 /** Send a text message and wait for the response */
 async function sendTextAndWait(p: Page, message: string): Promise<string> {
   const input = p.locator(SEL.textInput).first();
   await expect(input).toBeVisible({ timeout: 5000 });
+  const previousDocument = await readDocumentPanel(p);
   await input.fill(message);
   await input.press('Enter');
 
@@ -348,7 +357,7 @@ async function sendTextAndWait(p: Page, message: string): Promise<string> {
       // Thinking may be very brief — that's OK
     });
 
-  return await waitForResponse(p);
+  return await waitForResponse(p, previousDocument);
 }
 
 /** Execute a turn based on input type */
@@ -555,6 +564,7 @@ test.describe('Conversation Patterns', () => {
       // Send a message and watch for the avatar to enter 'speaking' state
       // (indicates TTS was triggered for the response)
       const input = page.locator(SEL.textInput).first();
+      const previousDocument = await readDocumentPanel(page);
       await input.fill('Say hello briefly.');
       await input.press('Enter');
 
@@ -577,7 +587,7 @@ test.describe('Conversation Patterns', () => {
       }
 
       // Wait for the response to complete regardless
-      await waitForResponse(page);
+      await waitForResponse(page, previousDocument);
 
       // Verify the text input remains accessible after the interaction
       await expect(page.locator(SEL.textInput).first()).toBeVisible();
@@ -602,13 +612,14 @@ test.describe('Conversation Patterns', () => {
 
           // Validate avatar state if specified
           if (turn.expect.finalAvatarState !== undefined) {
-            await page.waitForTimeout(2000);
-            const state = await getAvatarState(page);
             if (turn.expect.finalAvatarState === 'ready') {
-              expect(
-                ['ready', 'speaking'],
-                `Expected avatar ready or speaking, got: ${state}`,
-              ).toContain(state);
+              // The first text can precede read-only lookups, so wait for the turn to finish
+              await expect
+                .poll(() => getAvatarState(page), {
+                  message: 'Expected avatar to settle on ready or speaking',
+                  timeout: RESPONSE_TIMEOUT_MS,
+                })
+                .toMatch(/^(ready|speaking)$/);
             }
           }
 

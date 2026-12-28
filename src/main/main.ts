@@ -1,13 +1,23 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { app, BrowserWindow, dialog, safeStorage, session, shell } from 'electron';
+import {
+  app,
+  autoUpdater as electronAutoUpdater,
+  BrowserWindow,
+  dialog,
+  safeStorage,
+  session,
+  shell,
+} from 'electron';
 import { IPC_CHANNELS } from '../shared/types/domain/ipc-channels';
 import type { AuthMode } from '../shared/types/ports/agent-backend';
 import { AgentMessageRouter } from './agent/agent-message-router';
 import { ClaudeSdkBackend } from './agent/claude-sdk-backend';
 import { findSessionsBoundToWorkspace } from './agent/workspace-sessions';
+import { detectSessionOrigin, executeWriteback } from './agent/writeback-service';
 import { AgentIPCHandler } from './ipc/agent-ipc-handler';
+import { FeatureIPCHandler } from './ipc/feature-ipc-handler';
 import { SessionIPCHandler } from './ipc/session-ipc-handler';
 import { SettingsIPCHandler } from './ipc/settings-ipc-handler';
 import { SpeechIPCHandler } from './ipc/speech-ipc-handler';
@@ -18,8 +28,10 @@ import { SherpaOnnxStt } from './speech/sherpa-onnx-stt';
 import { initializeDatabase, type Database } from './storage/database-initializer';
 import { ElectronConfigStore } from './storage/electron-config-store';
 import { MemoryIndexStore } from './storage/memory-index-store';
+import { PreferenceTracker } from './storage/preference-tracker';
 import { SqliteAuditRepository } from './storage/sqlite-audit-repository';
 import { SqliteSessionRepository } from './storage/sqlite-session-repository';
+import { AutoUpdateManager, type UpdaterBackend } from './updater/auto-update-manager';
 
 // Squirrel.Windows startup handling — only needed on Windows
 if (process.platform === 'win32') {
@@ -44,6 +56,53 @@ declare const MAIN_WINDOW_VITE_NAME: string;
 let mainWindow: BrowserWindow | null = null;
 let cachedAdminResult: AdminCheckResult | null = null;
 let onMainWindowClosed: (() => void) | null = null;
+let onInitialWindowLoaded: (() => void) | null = null;
+
+function createElectronUpdaterBackend(): UpdaterBackend {
+  return {
+    setFeedURL: (options): void => {
+      electronAutoUpdater.setFeedURL(options);
+    },
+    checkForUpdates: (): void => {
+      electronAutoUpdater.checkForUpdates();
+    },
+    quitAndInstall: (): void => {
+      electronAutoUpdater.quitAndInstall();
+    },
+    on: (event, listener): void => {
+      switch (event) {
+        case 'checking-for-update':
+          electronAutoUpdater.on('checking-for-update', () => {
+            listener();
+          });
+          break;
+        case 'update-available':
+          electronAutoUpdater.on('update-available', () => {
+            listener();
+          });
+          break;
+        case 'update-not-available':
+          electronAutoUpdater.on('update-not-available', () => {
+            listener();
+          });
+          break;
+        case 'update-downloaded':
+          electronAutoUpdater.on(
+            'update-downloaded',
+            (ev, releaseNotes, releaseName, releaseDate, updateURL) => {
+              listener(ev, releaseNotes, releaseName, releaseDate, updateURL);
+            },
+          );
+          break;
+        case 'error':
+          electronAutoUpdater.on('error', (err) => {
+            listener(err);
+          });
+          break;
+      }
+    },
+  };
+}
 
 function getActiveWebContents(): Electron.WebContents | null {
   if (mainWindow === null || mainWindow.isDestroyed()) {
@@ -106,6 +165,10 @@ function createMainWindow(adminResult: AdminCheckResult): void {
   // Send admin check result to renderer
   win.webContents.on('did-finish-load', () => {
     getActiveWebContents()?.send(IPC_CHANNELS.ADMIN_CHECK_RESULT, adminResult);
+  });
+  win.webContents.once('did-finish-load', () => {
+    onInitialWindowLoaded?.();
+    onInitialWindowLoaded = null;
   });
 
   // Log renderer errors to stderr for debugging
@@ -178,8 +241,29 @@ function bootstrap(): void {
   const sessionRepo = new SqliteSessionRepository(db);
   const auditRepo = new SqliteAuditRepository(db);
   const memoryStore = new MemoryIndexStore(db);
+  const preferenceTracker = new PreferenceTracker(db);
   const configStore = new ElectronConfigStore(path.join(userDataDir, 'config.json'));
   const trustScanner = new WorkspaceTrustScanner(configStore, auditRepo);
+  const updateUrl = process.env['TALKTERM_UPDATE_URL'];
+  const updaterBackend =
+    app.isPackaged && (process.platform === 'darwin' || process.platform === 'win32')
+      ? createElectronUpdaterBackend()
+      : undefined;
+  const autoUpdateManager = new AutoUpdateManager({
+    isPackaged: app.isPackaged,
+    currentVersion: app.getVersion(),
+    ...(updateUrl !== undefined && updateUrl !== '' ? { feedUrl: updateUrl } : {}),
+    ...(updaterBackend !== undefined ? { backend: updaterBackend } : {}),
+    onStatusChange: (status) => {
+      getActiveWebContents()?.send(IPC_CHANNELS.UPDATER_STATUS_CHANGED, status);
+    },
+  });
+  autoUpdateManager.initialize();
+  if (app.isPackaged) {
+    onInitialWindowLoaded = (): void => {
+      autoUpdateManager.checkForUpdates();
+    };
+  }
 
   // 3. Security — use Electron's safeStorage for API key encryption, persisted in configStore
   const keyManager = new SafeStorageKeyManager(
@@ -324,6 +408,19 @@ function bootstrap(): void {
     },
   );
   const sessionHandler = new SessionIPCHandler(sessionRepo, configStore, keyManager, agentRouter);
+  const featureHandler = new FeatureIPCHandler(
+    preferenceTracker,
+    { detectOrigin: detectSessionOrigin, execute: executeWriteback },
+    {
+      getStatus: () => autoUpdateManager.getStatus(),
+      checkForUpdates: () => autoUpdateManager.checkForUpdates(),
+      quitAndInstall: () => autoUpdateManager.quitAndInstall(),
+    },
+    sessionRepo,
+    configStore,
+    auditRepo,
+    getActiveWebContents,
+  );
   const sherpaOnnxStt = new SherpaOnnxStt();
   const speechHandler = new SpeechIPCHandler(sherpaOnnxStt, getActiveWebContents);
   onMainWindowClosed = (): void => {
@@ -333,6 +430,7 @@ function bootstrap(): void {
   agentHandler.register(ipcMain);
   settingsHandler.register(ipcMain);
   sessionHandler.register(ipcMain);
+  featureHandler.register(ipcMain);
   speechHandler.register(ipcMain);
 
   // 5a. Admin check and app lifecycle IPC handlers

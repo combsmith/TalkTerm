@@ -8,6 +8,7 @@
     "start": "electron-forge start",
     "package": "electron-forge package",
     "make": "electron-forge make",
+    "verify:package": "node scripts/verify-package.mjs",
     "publish": "electron-forge publish",
     "dev": "electron-forge start",
     "build": "electron-forge make",

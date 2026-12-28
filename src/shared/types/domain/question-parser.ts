@@ -83,6 +83,15 @@ function extractSuggestions(blockLines: string[]): string[] {
   return suggestions;
 }
 
+/** True when the item itself asks something, ignoring a closing paragraph after the list. */
+function asksQuestion(blockLines: string[]): boolean {
+  const closingIdx = blockLines.findIndex(
+    (line, i) => i > 0 && blockLines[i - 1]?.trim() === '' && /^[^\s*-]/.test(line),
+  );
+  const itemLines = closingIdx === -1 ? blockLines : blockLines.slice(0, closingIdx);
+  return itemLines.some((line) => line.includes('?'));
+}
+
 /** Strategy 1: Numbered items like "1. **Title** — question?" */
 function parseNumberedQuestions(text: string): QuestionSet | null {
   const lines = text.split('\n');
@@ -105,9 +114,8 @@ function parseNumberedQuestions(text: string): QuestionSet | null {
     blocks.push(collectBlockLines(lines, start, end));
   }
 
-  // Question-ness heuristic: at least one numbered block must contain a question mark
-  const looksLikeQuestions = blocks.some((block) => block.some((line) => line.includes('?')));
-  if (!looksLikeQuestions) return null;
+  // Two or more items must themselves ask something; an explanation in list form does not.
+  if (blocks.filter(asksQuestion).length < 2) return null;
 
   const firstIdx = numberedIndices[0] ?? 0;
   const preamble = lines.slice(0, firstIdx).join('\n').trim();

@@ -58,7 +58,7 @@ const SEL = {
   reviewOverlay: '[data-testid="question-review"]',
   reviewAnswerRow: '[data-testid="review-answer-row"]',
   reviewEditButton: '[data-testid="review-edit"]',
-  reviewConfirmButton: 'button:has-text("Send to")',
+  reviewConfirmButton: '[data-testid="question-review"] button:has-text("Send to")',
 } as const;
 
 // ---------------------------------------------------------------------------
