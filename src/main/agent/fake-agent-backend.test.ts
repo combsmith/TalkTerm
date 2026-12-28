@@ -109,7 +109,7 @@ describe('FakeAgentBackend', () => {
   it('records question answers via respondToQuestions', () => {
     const backend = new FakeAgentBackend();
     const answers = { 'What stack?': 'React' };
-    backend.respondToQuestions(answers);
+    backend.respondToQuestions(answers, 'q-fake-1');
     expect(backend.questionAnswers).toEqual([{ 'What stack?': 'React' }]);
   });
 });

@@ -13,11 +13,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   cancelAgent: (): void => {
     ipcRenderer.send(IPC_CHANNELS.AGENT_CANCEL);
   },
-  respondToConfirmation: (approved: boolean): void => {
-    ipcRenderer.send(IPC_CHANNELS.AGENT_CONFIRM, approved);
+  respondToConfirmation: (approved: boolean, requestId: string): void => {
+    ipcRenderer.send(IPC_CHANNELS.AGENT_CONFIRM, approved, requestId);
   },
-  answerAgentQuestions: (answers: Record<string, string>): void => {
-    ipcRenderer.send(IPC_CHANNELS.AGENT_ANSWER_QUESTIONS, answers);
+  answerAgentQuestions: (answers: Record<string, string>, requestId: string): void => {
+    ipcRenderer.send(IPC_CHANNELS.AGENT_ANSWER_QUESTIONS, answers, requestId);
   },
   getSessionAuditHistory: (sessionId: string): Promise<AuditEntry[]> =>
     ipcRenderer.invoke(IPC_CHANNELS.AUDIT_GET_SESSION_HISTORY, sessionId) as Promise<AuditEntry[]>,
@@ -93,12 +93,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
     workspacePath: string,
     decision: WorkspaceTrustDecision,
     sessionId?: string,
+    expectedSnapshotSha256?: string,
   ): Promise<WorkspaceTrustAssessment> =>
     ipcRenderer.invoke(
       IPC_CHANNELS.WORKSPACE_SET_TRUST,
       workspacePath,
       decision,
       sessionId,
+      expectedSnapshotSha256,
     ) as Promise<WorkspaceTrustAssessment>,
 
   // Launch

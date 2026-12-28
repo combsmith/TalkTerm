@@ -145,10 +145,12 @@ export function ConversationView({
     recoveryOptions: RecoveryOption[];
   } | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<{
+    requestId: string;
     action: string;
     description: string;
   } | null>(null);
   const pendingConfirmRef = useRef<{
+    requestId: string;
     action: string;
     description: string;
   } | null>(null);
@@ -710,7 +712,11 @@ export function ConversationView({
           clearPendingTimers();
           pendingTextRef.current = '';
           turnActiveRef.current = false;
-          const confirmRequest = { action: event.action, description: event.description };
+          const confirmRequest = {
+            requestId: event.requestId,
+            action: event.action,
+            description: event.description,
+          };
           pendingConfirmRef.current = confirmRequest;
           avatarStateRef.current = 'ready';
           setAvatarState('ready');
@@ -983,7 +989,7 @@ export function ConversationView({
       setAvatarState('thinking');
       setCaption(null);
       setIsCaptionVisible(false);
-      window.electronAPI.answerAgentQuestions(answers);
+      window.electronAPI.answerAgentQuestions(answers, pendingRequestId);
       return;
     }
 
@@ -1087,12 +1093,15 @@ export function ConversationView({
       return;
     }
     void window.electronAPI
-      .setWorkspaceTrust(currentWorkspace, decision, sessionId)
+      .setWorkspaceTrust(currentWorkspace, decision, sessionId, previousAssessment?.snapshotSha256)
       .then((updated) => {
         if (decision === 'trust' && updated.requiresPrompt) {
           setTrustAssessment(updated);
           setCaption(
-            "This folder couldn't be trusted because some files couldn't be inspected completely. Choose Ignore to continue safely.",
+            previousAssessment !== null &&
+              updated.snapshotSha256 !== previousAssessment.snapshotSha256
+              ? "This folder's AI instruction files changed before confirmation. Please review the updated list or choose Ignore."
+              : "This folder couldn't be trusted because some files couldn't be inspected completely. Choose Ignore to continue safely.",
           );
           setIsCaptionVisible(true);
           return;
@@ -1106,30 +1115,33 @@ export function ConversationView({
       });
   }
 
-  /** Handle confirmation for destructive actions (ConfirmPlan) — resolves the pending SDK permission */
-  function handleConfirmApprove(): void {
+  /** Handle confirmation for destructive actions (ConfirmPlan) — resolves the matching SDK permission */
+  function handleConfirmApprove(requestId: string): void {
+    window.electronAPI.respondToConfirmation(true, requestId);
+    if (pendingConfirmRef.current?.requestId !== requestId) return;
     pendingNativePlanRef.current = false;
     pendingConfirmRef.current = null;
     setPendingConfirm(null);
     turnActiveRef.current = true;
-    window.electronAPI.respondToConfirmation(true);
     setAvatarState('thinking');
     setCaption(null);
     setIsCaptionVisible(false);
   }
-  function handleConfirmModify(): void {
+  function handleConfirmModify(requestId: string): void {
+    window.electronAPI.respondToConfirmation(false, requestId);
+    if (pendingConfirmRef.current?.requestId !== requestId) return;
     pendingNativePlanRef.current = false;
     pendingConfirmRef.current = null;
     setPendingConfirm(null);
-    window.electronAPI.respondToConfirmation(false);
     setCaption('What would you like to change?');
     setIsCaptionVisible(true);
   }
-  function handleConfirmCancel(): void {
+  function handleConfirmCancel(requestId: string): void {
+    window.electronAPI.respondToConfirmation(false, requestId);
+    if (pendingConfirmRef.current?.requestId !== requestId) return;
     pendingNativePlanRef.current = false;
     pendingConfirmRef.current = null;
     setPendingConfirm(null);
-    window.electronAPI.respondToConfirmation(false);
     window.electronAPI.cancelAgent();
     setCaption('Action cancelled.');
     setIsCaptionVisible(true);
@@ -1222,10 +1234,17 @@ export function ConversationView({
     <div className="flex h-full flex-col gap-4 overflow-y-auto border-r border-stage-bg bg-surface-muted p-4">
       {pendingConfirm !== null && (
         <ConfirmPlan
+          key={pendingConfirm.requestId}
           actionDescription={pendingConfirm.description}
-          onApprove={handleConfirmApprove}
-          onModify={handleConfirmModify}
-          onCancel={handleConfirmCancel}
+          onApprove={() => {
+            handleConfirmApprove(pendingConfirm.requestId);
+          }}
+          onModify={() => {
+            handleConfirmModify(pendingConfirm.requestId);
+          }}
+          onCancel={() => {
+            handleConfirmCancel(pendingConfirm.requestId);
+          }}
         />
       )}
       {activeError !== null && (

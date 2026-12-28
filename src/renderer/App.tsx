@@ -41,6 +41,7 @@ const TELEMETRY_EVENT_NAME_MAP: Readonly<Record<TutorialTelemetryEventName, true
   tutorial_skipped: true,
   tutorial_completed: true,
   first_artifact_created: true,
+  greeting_reached: true,
   first_real_workflow_started: true,
 };
 
@@ -177,7 +178,7 @@ export function App(): ReactElement | null {
   const tutorialPersistenceRef = useRef(tutorialPersistence);
   tutorialPersistenceRef.current = tutorialPersistence;
   const telemetryEventsRef = useRef(telemetryEvents);
-  const emittedFirstRealWorkflowUsersRef = useRef(new Set<string>());
+  const emittedActivationEventsRef = useRef(new Set<string>());
   const firstLaunchAtRef = useRef(firstLaunchAt);
   firstLaunchAtRef.current = firstLaunchAt;
 
@@ -193,31 +194,44 @@ export function App(): ReactElement | null {
     writeSetting(TUTORIAL_TELEMETRY_KEY, next);
   }, []);
 
-  const emitFirstRealWorkflowStarted = useCallback((): void => {
-    const resolvedUserId = userName.trim() !== '' ? userName.trim() : 'anonymous';
-    if (
-      emittedFirstRealWorkflowUsersRef.current.has(resolvedUserId) ||
-      telemetryEventsRef.current.some(
-        (evt) => evt.eventName === 'first_real_workflow_started' && evt.userId === resolvedUserId,
-      )
-    ) {
-      return;
+  /** Records an activation event at most once per user, tagged with that user's cohort. */
+  const emitActivationEventOnce = useCallback(
+    (eventName: 'greeting_reached' | 'first_real_workflow_started'): void => {
+      const resolvedUserId = userName.trim() !== '' ? userName.trim() : 'anonymous';
+      const emittedKey = `${eventName}:${resolvedUserId}`;
+      if (
+        emittedActivationEventsRef.current.has(emittedKey) ||
+        telemetryEventsRef.current.some(
+          (evt) => evt.eventName === eventName && evt.userId === resolvedUserId,
+        )
+      ) {
+        return;
+      }
+      emittedActivationEventsRef.current.add(emittedKey);
+      const cohort: OnboardingCohort = tutorialPersistenceRef.current.tutorialSeen
+        ? 'guided-onboarding'
+        : 'pre-onboarding-baseline';
+      const event: TutorialTelemetryEvent = {
+        eventName,
+        userId: resolvedUserId,
+        timestamp: new Date().toISOString(),
+        firstLaunchAt: firstLaunchAtRef.current,
+        cohort,
+      };
+      emitTutorialEventNonBlocking(event, (evt) => {
+        recordTelemetryEvent(evt);
+      });
+    },
+    [recordTelemetryEvent, userName],
+  );
+
+  // Users who never saw the tutorial emit no tutorial events, so reaching the greeting is what
+  // counts them in the baseline whether or not they go on to start a workflow.
+  useEffect(() => {
+    if (phase === 'greeting' && !tutorialPersistenceRef.current.tutorialSeen) {
+      emitActivationEventOnce('greeting_reached');
     }
-    emittedFirstRealWorkflowUsersRef.current.add(resolvedUserId);
-    const cohort: OnboardingCohort = tutorialPersistenceRef.current.tutorialSeen
-      ? 'guided-onboarding'
-      : 'pre-onboarding-baseline';
-    const event: TutorialTelemetryEvent = {
-      eventName: 'first_real_workflow_started',
-      userId: resolvedUserId,
-      timestamp: new Date().toISOString(),
-      firstLaunchAt: firstLaunchAtRef.current,
-      cohort,
-    };
-    emitTutorialEventNonBlocking(event, (evt) => {
-      recordTelemetryEvent(evt);
-    });
-  }, [recordTelemetryEvent, userName]);
+  }, [phase, emitActivationEventOnce]);
 
   const persistTutorialSeen = useCallback((): void => {
     const next = markTutorialSeen(tutorialPersistenceRef.current);
@@ -259,7 +273,7 @@ export function App(): ReactElement | null {
         return;
       }
       setSessionId(id);
-      emitFirstRealWorkflowStarted();
+      emitActivationEventOnce('first_real_workflow_started');
       updatePhase('conversation');
     } catch (err: unknown) {
       if (requestId !== sessionRequestIdRef.current || phaseRef.current !== 'greeting') {
@@ -336,9 +350,7 @@ export function App(): ReactElement | null {
             }
             const savedEvents = parseTelemetryEvents(rawTelemetry);
             for (const evt of savedEvents) {
-              if (evt.eventName === 'first_real_workflow_started') {
-                emittedFirstRealWorkflowUsersRef.current.add(evt.userId);
-              }
+              emittedActivationEventsRef.current.add(`${evt.eventName}:${evt.userId}`);
             }
             const cappedSavedEvents = savedEvents.slice(-MAX_TELEMETRY_EVENTS);
             telemetryEventsRef.current = cappedSavedEvents;
@@ -627,7 +639,7 @@ export function App(): ReactElement | null {
                 return;
               }
               setSessionId(sessionIdToResume);
-              emitFirstRealWorkflowStarted();
+              emitActivationEventOnce('first_real_workflow_started');
               updatePhase('conversation');
             })
             .catch(() => {

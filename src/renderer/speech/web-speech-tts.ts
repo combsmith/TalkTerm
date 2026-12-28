@@ -9,17 +9,26 @@ export const DEFAULT_PREFERRED_VOICES = [
   'Google US English',
 ] as const;
 
-function findMatchingVoice(
-  voices: readonly SpeechSynthesisVoice[],
-  target: string,
-): SpeechSynthesisVoice | undefined {
-  const exact = voices.find((v) => v.name === target);
-  if (exact !== undefined) {
-    return exact;
-  }
+const VENDOR_VOICE_PREFIXES = new Set(['microsoft', 'google', 'apple']);
+
+function isEnglishVoice(voice: SpeechSynthesisVoice): boolean {
+  return /^en(?:-|_|$)/i.test(voice.lang);
+}
+
+function hasWordBoundaryPrefix(name: string, prefix: string): boolean {
+  return (
+    name.startsWith(prefix) &&
+    (name.length === prefix.length || /[\s(-]/.test(name.charAt(prefix.length)))
+  );
+}
+
+function getFallbackPrefix(target: string): string {
   const spaceIndex = target.indexOf(' ');
-  const firstWord = spaceIndex === -1 ? target : target.slice(0, spaceIndex);
-  return voices.find((v) => v.name.includes(firstWord));
+  if (spaceIndex === -1) {
+    return target;
+  }
+  const firstWord = target.slice(0, spaceIndex);
+  return VENDOR_VOICE_PREFIXES.has(firstWord.toLowerCase()) ? target : firstWord;
 }
 
 export function selectBestVoiceFromList(
@@ -28,20 +37,35 @@ export function selectBestVoiceFromList(
 ): string | undefined {
   const trimmedPreferred = preferredVoiceName?.trim();
   if (trimmedPreferred !== undefined && trimmedPreferred !== '') {
-    const preferredMatch = findMatchingVoice(voices, trimmedPreferred);
-    if (preferredMatch !== undefined) {
-      return preferredMatch.name;
+    const exactPreferred = voices.find((v) => v.name === trimmedPreferred);
+    if (exactPreferred !== undefined) {
+      return exactPreferred.name;
+    }
+    const preferredPrefix = getFallbackPrefix(trimmedPreferred);
+    const partialPreferred = voices.find((v) => hasWordBoundaryPrefix(v.name, preferredPrefix));
+    if (partialPreferred !== undefined) {
+      return partialPreferred.name;
     }
   }
 
   for (const preferred of DEFAULT_PREFERRED_VOICES) {
-    const match = findMatchingVoice(voices, preferred);
-    if (match !== undefined) {
-      return match.name;
+    const exactMatch = voices.find((v) => v.name === preferred);
+    if (exactMatch !== undefined) {
+      return exactMatch.name;
     }
   }
 
-  const englishFemale = voices.find((v) => v.lang.startsWith('en') && v.name.includes('Female'));
+  for (const preferred of DEFAULT_PREFERRED_VOICES) {
+    const prefix = getFallbackPrefix(preferred);
+    const partialMatch = voices.find(
+      (v) => isEnglishVoice(v) && hasWordBoundaryPrefix(v.name, prefix),
+    );
+    if (partialMatch !== undefined) {
+      return partialMatch.name;
+    }
+  }
+
+  const englishFemale = voices.find((v) => isEnglishVoice(v) && v.name.includes('Female'));
   return englishFemale?.name;
 }
 

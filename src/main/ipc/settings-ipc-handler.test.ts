@@ -655,19 +655,53 @@ describe('SettingsIPCHandler', () => {
     await expect(openDialog?.({})).resolves.toEqual([]);
   });
 
+  it('does not report a trust change when Trust is refused', () => {
+    const refused: WorkspaceTrustAssessment = {
+      workspacePath: '/tmp/ws',
+      requiresPrompt: true,
+      decision: 'ignore',
+      settingSources: [],
+      snapshotSha256: 'snap-new',
+      findings: [],
+    };
+    const onTrustChanged = vi.fn();
+    const handler = new SettingsIPCHandler(
+      createMockKeyManager(),
+      new InMemoryConfigStore(),
+      undefined,
+      undefined,
+      undefined,
+      { assess: vi.fn(), recordDecision: vi.fn().mockReturnValue(refused) },
+      onTrustChanged,
+    );
+    handler.register(ipcMain);
+    const setTrust = handlers.get(IPC_CHANNELS.WORKSPACE_SET_TRUST);
+
+    expect(setTrust?.({}, '/tmp/ws', 'trust', undefined, 'snap-old')).toEqual(refused);
+    expect(onTrustChanged).not.toHaveBeenCalled();
+    setTrust?.({}, '/tmp/ws', 'ignore');
+    expect(onTrustChanged).toHaveBeenCalledWith('/tmp/ws', refused);
+  });
+
   it('registers workspace trust channels and validates inputs', () => {
     const assessment: WorkspaceTrustAssessment = {
       workspacePath: '/tmp/ws',
       requiresPrompt: true,
       decision: 'ignore',
       settingSources: [],
+      snapshotSha256: 'snap-123',
       findings: [],
     };
     const trustScanner = {
       assess: vi.fn().mockReturnValue(assessment),
-      recordDecision: vi.fn().mockReturnValue({ ...assessment, requiresPrompt: false }),
+      recordDecision: vi.fn((_path: string, decision: 'trust' | 'ignore') => ({
+        ...assessment,
+        requiresPrompt: false,
+        decision,
+      })),
     };
 
+    const onTrustChanged = vi.fn();
     const handler = new SettingsIPCHandler(
       createMockKeyManager(),
       new InMemoryConfigStore(),
@@ -675,6 +709,7 @@ describe('SettingsIPCHandler', () => {
       undefined,
       undefined,
       trustScanner,
+      onTrustChanged,
     );
     handler.register(ipcMain);
 
@@ -685,24 +720,63 @@ describe('SettingsIPCHandler', () => {
     expect(trustScanner.assess).toHaveBeenCalledWith('/tmp/ws');
     expect(() => assess?.({}, '')).toThrow('Workspace path must be a non-empty string');
 
-    expect(setTrust?.({}, '/tmp/ws', 'trust')).toEqual({ ...assessment, requiresPrompt: false });
-    expect(trustScanner.recordDecision).toHaveBeenCalledWith('/tmp/ws', 'trust');
-    expect(setTrust?.({}, '/tmp/ws', 'trust', 'session-99')).toEqual({
+    expect(setTrust?.({}, '/tmp/ws', 'trust', undefined, 'snap-123')).toEqual({
+      ...assessment,
+      requiresPrompt: false,
+      decision: 'trust',
+    });
+    expect(onTrustChanged).toHaveBeenCalledWith('/tmp/ws', {
+      ...assessment,
+      requiresPrompt: false,
+      decision: 'trust',
+    });
+    expect(trustScanner.recordDecision).toHaveBeenCalledWith(
+      '/tmp/ws',
+      'trust',
+      'workspace-trust',
+      'snap-123',
+    );
+    expect(setTrust?.({}, '/tmp/ws', 'trust', 'session-99', 'snap-123')).toEqual({
+      ...assessment,
+      requiresPrompt: false,
+      decision: 'trust',
+    });
+    expect(trustScanner.recordDecision).toHaveBeenCalledWith(
+      '/tmp/ws',
+      'trust',
+      'session-99',
+      'snap-123',
+    );
+    expect(setTrust?.({}, '/tmp/ws', 'ignore')).toEqual({ ...assessment, requiresPrompt: false });
+    expect(trustScanner.recordDecision).toHaveBeenCalledWith('/tmp/ws', 'ignore');
+    expect(setTrust?.({}, '/tmp/ws', 'ignore', 'session-99', 'snap-ignore')).toEqual({
       ...assessment,
       requiresPrompt: false,
     });
-    expect(trustScanner.recordDecision).toHaveBeenCalledWith('/tmp/ws', 'trust', 'session-99');
-    expect(setTrust?.({}, '/tmp/ws', 'ignore')).toEqual({ ...assessment, requiresPrompt: false });
-    expect(trustScanner.recordDecision).toHaveBeenCalledWith('/tmp/ws', 'ignore');
-    expect(() => setTrust?.({}, '', 'trust')).toThrow('Workspace path must be a non-empty string');
+    expect(trustScanner.recordDecision).toHaveBeenCalledWith('/tmp/ws', 'ignore', 'session-99');
+    expect(() => setTrust?.({}, '', 'trust', undefined, 'snap-123')).toThrow(
+      'Workspace path must be a non-empty string',
+    );
     expect(() => setTrust?.({}, '/tmp/ws', 'allow')).toThrow(
       'Trust decision must be either "ignore" or "trust"',
     );
-    expect(() => setTrust?.({}, '/tmp/ws', 'trust', '')).toThrow(
+    expect(() => setTrust?.({}, '/tmp/ws', 'trust', '', 'snap-123')).toThrow(
       'Session ID must be a non-empty string',
     );
-    expect(() => setTrust?.({}, '/tmp/ws', 'trust', 123)).toThrow(
+    expect(() => setTrust?.({}, '/tmp/ws', 'trust', 123, 'snap-123')).toThrow(
       'Session ID must be a non-empty string',
+    );
+    expect(() => setTrust?.({}, '/tmp/ws', 'trust')).toThrow(
+      'Assessment snapshot must be a non-empty string',
+    );
+    expect(() => setTrust?.({}, '/tmp/ws', 'trust', 'session-99', '')).toThrow(
+      'Assessment snapshot must be a non-empty string',
+    );
+    expect(() => setTrust?.({}, '/tmp/ws', 'trust', 'session-99', 42)).toThrow(
+      'Assessment snapshot must be a non-empty string',
+    );
+    expect(() => setTrust?.({}, '/tmp/ws', 'ignore', 'session-99', '')).toThrow(
+      'Assessment snapshot must be a non-empty string',
     );
   });
 });

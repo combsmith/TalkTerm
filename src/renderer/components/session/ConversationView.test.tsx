@@ -112,6 +112,7 @@ beforeEach(() => {
       requiresPrompt: false,
       decision: 'ignore',
       settingSources: [],
+      snapshotSha256: 'snap-default',
       findings: [],
     }),
   );
@@ -121,6 +122,7 @@ beforeEach(() => {
       requiresPrompt: false,
       decision,
       settingSources: [],
+      snapshotSha256: 'snap-default',
       findings: [],
     }),
   );
@@ -603,6 +605,7 @@ describe('ConversationView', () => {
     render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
     simulateAgentEvent({
       type: 'confirm-request',
+      requestId: 'c-1',
       action: 'delete-file',
       description: 'Delete important-file.ts',
     });
@@ -616,11 +619,12 @@ describe('ConversationView', () => {
     render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
     simulateAgentEvent({
       type: 'confirm-request',
+      requestId: 'c-2',
       action: 'delete-file',
       description: 'Delete dangerous thing',
     });
     await user.click(screen.getByText('Cancel'));
-    expect(mockRespondToConfirmation).toHaveBeenCalledWith(false);
+    expect(mockRespondToConfirmation).toHaveBeenCalledWith(false, 'c-2');
     expect(mockCancelAgent).toHaveBeenCalled();
     expect(screen.queryByText('Approve')).not.toBeInTheDocument();
   });
@@ -630,11 +634,12 @@ describe('ConversationView', () => {
     render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
     simulateAgentEvent({
       type: 'confirm-request',
+      requestId: 'c-3',
       action: 'Bash',
       description: 'Bash: npm install',
     });
     await user.click(screen.getByText('Approve'));
-    expect(mockRespondToConfirmation).toHaveBeenCalledWith(true);
+    expect(mockRespondToConfirmation).toHaveBeenCalledWith(true, 'c-3');
     expect(mockSendAgentMessage).not.toHaveBeenCalled();
     expect(screen.queryByText('Approve')).not.toBeInTheDocument();
     expect(screen.getByLabelText(/avatar is thinking/i)).toBeInTheDocument();
@@ -645,11 +650,12 @@ describe('ConversationView', () => {
     render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
     simulateAgentEvent({
       type: 'confirm-request',
+      requestId: 'c-4',
       action: 'rename-file',
       description: 'Rename old.ts to new.ts',
     });
     await user.click(screen.getByText('Modify'));
-    expect(mockRespondToConfirmation).toHaveBeenCalledWith(false);
+    expect(mockRespondToConfirmation).toHaveBeenCalledWith(false, 'c-4');
     expect(screen.queryByText('Rename old.ts to new.ts')).not.toBeInTheDocument();
     expect(screen.getByText('What would you like to change?')).toBeInTheDocument();
   });
@@ -1436,6 +1442,7 @@ describe('ConversationView', () => {
       requiresPrompt: true,
       decision: 'ignore',
       settingSources: [],
+      snapshotSha256: 'snap-initial',
       findings: [
         {
           filePath: '/untrusted/repo/CLAUDE.md',
@@ -1461,7 +1468,12 @@ describe('ConversationView', () => {
     await user.click(screen.getByRole('button', { name: /trust and load folder instructions/i }));
 
     await waitFor(() => {
-      expect(mockSetWorkspaceTrust).toHaveBeenCalledWith('/untrusted/repo', 'trust', 's1');
+      expect(mockSetWorkspaceTrust).toHaveBeenCalledWith(
+        '/untrusted/repo',
+        'trust',
+        's1',
+        'snap-initial',
+      );
       expect(screen.queryByText('This folder has AI instructions')).not.toBeInTheDocument();
     });
   });
@@ -1502,10 +1514,13 @@ describe('ConversationView', () => {
     await user.click(screen.getByRole('button', { name: /submit all answers/i }));
     await user.click(screen.getByRole('button', { name: /send to mary/i }));
 
-    expect(mockAnswerAgentQuestions).toHaveBeenCalledWith({
-      'Which framework do you prefer?': 'React',
-      'Which CSS approach?': 'Tailwind',
-    });
+    expect(mockAnswerAgentQuestions).toHaveBeenCalledWith(
+      {
+        'Which framework do you prefer?': 'React',
+        'Which CSS approach?': 'Tailwind',
+      },
+      'req-1',
+    );
     expect(mockSendAgentMessage).not.toHaveBeenCalled();
     expect(screen.queryByTestId('question-card-stack')).not.toBeInTheDocument();
 
@@ -1548,6 +1563,7 @@ describe('ConversationView', () => {
 
     simulateAgentEvent({
       type: 'confirm-request',
+      requestId: 'c-plan',
       action: 'ExitPlanMode',
       description: 'ExitPlanMode: ExitPlanMode',
     });
@@ -1596,6 +1612,7 @@ describe('ConversationView', () => {
 
     simulateAgentEvent({
       type: 'confirm-request',
+      requestId: 'c-free-form',
       action: 'Bash',
       description: 'Run rm -rf temp',
     });
@@ -1644,6 +1661,7 @@ describe('ConversationView', () => {
 
     simulateAgentEvent({
       type: 'confirm-request',
+      requestId: 'c-stop',
       action: 'Bash',
       description: 'Delete cache folder',
     });
@@ -1738,6 +1756,7 @@ describe('ConversationView', () => {
     simulateAgentEvent({ type: 'text', content: 'Draft text before confirm' });
     simulateAgentEvent({
       type: 'confirm-request',
+      requestId: 'c-timer',
       action: 'Bash',
       description: 'Apply migration',
     });
@@ -1852,6 +1871,7 @@ describe('ConversationView', () => {
       requiresPrompt: true,
       decision: 'ignore' as const,
       settingSources: [] as const,
+      snapshotSha256: 'snap-unverified',
       findings: [
         {
           filePath: '/unverified/repo/.claude/rules',
@@ -1863,11 +1883,17 @@ describe('ConversationView', () => {
         },
       ],
     };
+    const changedAssessment = {
+      ...unverifiedAssessment,
+      snapshotSha256: 'snap-changed',
+    };
 
     mockAssessWorkspaceTrust
       .mockRejectedValueOnce(new Error('disk error'))
       .mockResolvedValueOnce(unverifiedAssessment);
-    mockSetWorkspaceTrust.mockResolvedValueOnce(unverifiedAssessment);
+    mockSetWorkspaceTrust
+      .mockResolvedValueOnce(changedAssessment)
+      .mockResolvedValueOnce(changedAssessment);
 
     render(
       <ConversationView
@@ -1884,8 +1910,20 @@ describe('ConversationView', () => {
 
     await user.click(screen.getByRole('button', { name: /trust and load folder instructions/i }));
     expect(
+      await screen.findByText(/instruction files changed before confirmation/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText('This folder has AI instructions')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /trust and load folder instructions/i }));
+    expect(
       await screen.findByText(/couldn't be trusted because some files couldn't be inspected/i),
     ).toBeInTheDocument();
+    expect(mockSetWorkspaceTrust).toHaveBeenLastCalledWith(
+      '/unverified/repo',
+      'trust',
+      's1',
+      'snap-changed',
+    );
     expect(screen.getByText('This folder has AI instructions')).toBeInTheDocument();
   });
 
@@ -1962,10 +2000,76 @@ describe('ConversationView', () => {
     await user.click(screen.getByRole('button', { name: /submit all answers/i }));
     await user.click(screen.getByRole('button', { name: /send to mary/i }));
 
-    expect(mockAnswerAgentQuestions).toHaveBeenCalledWith({
-      'Which framework?': 'React',
-      'Which test runner?': 'Vitest',
-    });
+    expect(mockAnswerAgentQuestions).toHaveBeenCalledWith(
+      {
+        'Which framework?': 'React',
+        'Which test runner?': 'Vitest',
+      },
+      'req-preserve',
+    );
+  });
+
+  it('sends the rendered confirmation requestId even if a replacement request arrives before commit', async () => {
+    render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s-confirm-race" />);
+
+    const cases: ReadonlyArray<{
+      firstId: string;
+      firstDesc: string;
+      secondId: string;
+      secondDesc: string;
+      buttonLabel: string;
+      expectedApproved: boolean;
+    }> = [
+      {
+        firstId: 'req-A',
+        firstDesc: 'First safe action',
+        secondId: 'req-B',
+        secondDesc: 'Second unseen action',
+        buttonLabel: 'Approve',
+        expectedApproved: true,
+      },
+      {
+        firstId: 'req-M1',
+        firstDesc: 'First modify action',
+        secondId: 'req-M2',
+        secondDesc: 'Second unseen modify',
+        buttonLabel: 'Modify',
+        expectedApproved: false,
+      },
+      {
+        firstId: 'req-C1',
+        firstDesc: 'First cancel action',
+        secondId: 'req-C2',
+        secondDesc: 'Second unseen cancel',
+        buttonLabel: 'Cancel',
+        expectedApproved: false,
+      },
+    ];
+
+    for (const c of cases) {
+      mockRespondToConfirmation.mockClear();
+      mockCancelAgent.mockClear();
+      simulateAgentEvent({
+        type: 'confirm-request',
+        requestId: c.firstId,
+        action: 'Bash',
+        description: c.firstDesc,
+      });
+      const btn = await screen.findByText(c.buttonLabel);
+      act(() => {
+        agentEventCallback?.({
+          type: 'confirm-request',
+          requestId: c.secondId,
+          action: 'Bash',
+          description: c.secondDesc,
+        });
+        fireEvent.click(btn);
+      });
+      expect(mockRespondToConfirmation).toHaveBeenCalledWith(c.expectedApproved, c.firstId);
+      expect(mockRespondToConfirmation).not.toHaveBeenCalledWith(expect.anything(), c.secondId);
+      expect(mockCancelAgent).not.toHaveBeenCalled();
+      expect(screen.getByText(c.secondDesc)).toBeInTheDocument();
+    }
   });
 
   it('displays initialArtifact in OutputPanel, supports Replay tutorial, and toggles Onboarding metrics', async () => {
@@ -2068,6 +2172,7 @@ describe('ConversationView', () => {
     );
     simulateAgentEvent({
       type: 'confirm-request',
+      requestId: 'req-replay',
       action: 'Bash',
       description: 'Run destructive command',
     });
