@@ -178,7 +178,8 @@ const scenarios: ConversationScenario[] = [
 
   {
     name: 'Refuses tool use without explicit request',
-    description: 'Agent does not run commands or create files for an ambiguous request',
+    description:
+      'Agent creates no files for a question about the project (read-only lookups are allowed)',
     turns: [
       {
         input: { type: 'text', message: 'Tell me about the files in this project.' },
@@ -611,13 +612,14 @@ test.describe('Conversation Patterns', () => {
 
           // Validate avatar state if specified
           if (turn.expect.finalAvatarState !== undefined) {
-            await page.waitForTimeout(2000);
-            const state = await getAvatarState(page);
             if (turn.expect.finalAvatarState === 'ready') {
-              expect(
-                ['ready', 'speaking'],
-                `Expected avatar ready or speaking, got: ${state}`,
-              ).toContain(state);
+              // The first text can precede read-only lookups, so wait for the turn to finish
+              await expect
+                .poll(() => getAvatarState(page), {
+                  message: 'Expected avatar to settle on ready or speaking',
+                  timeout: RESPONSE_TIMEOUT_MS,
+                })
+                .toMatch(/^(ready|speaking)$/);
             }
           }
 
