@@ -125,12 +125,12 @@ const JS_PARTIAL_LITERAL_IMPORT_PATTERN =
 const JS_PATH_CALL_PATTERN = /\bpath\.(join|resolve)\s*\(/g;
 /** A module string continued over a line break (`'./wor\\<newline>ker.js'`). */
 const JS_CONTINUED_MODULE_STRING_PATTERN =
-  /(?:\bfrom|\bimport|\brequire(?:\.resolve)?)\s*\(?\s*(['"])(?:(?!\1)[^\\\r\n]|\\[^\r\n])*\\[\r\n]/;
+  /(?:\bfrom|\bimport|\brequire(?:\.resolve)?)\s*(?:\(\s*)?(['"])(?:(?!\1)[^\\\r\n]|\\[^\r\n])*\\[\r\n]/;
 /** Non-empty: an empty value would let the text after `$VAR` start a new word or comment. */
 const SAFE_STATIC_SHELL_VALUE = /^[A-Za-z0-9_./~+:@%,=-]+$/;
 /** Anything after which a later line may run conditionally, in a function, or not at all. */
 const SHELL_CONDITIONAL_CONTEXT =
-  /(?:^|[\s;&|!`])(?:if|while|until|for|select|case|function)(?!\w)|(?<!\$)[({]|<<|(?:&&|\|)\s*$/;
+  /(?:^|[\s;&|!`])(?:if|while|until|for|select|case|function)(?!\w)|(?<!\$)[({]|<<|(?:(?:&&|\|)\s*$)/;
 const JS_NEW_URL_PATTERN = /\bnew\s+URL\s*\(\s*(['"])([^'"]+)\1\s*,\s*import\.meta\.url\s*\)/g;
 const PY_DYNAMIC_PATTERN = /\b(?:eval|exec|__import__|importlib\.import_module)\s*\(/;
 const PY_MODULE_CHARS_PATTERN = /^[A-Za-z0-9_.]+$/;
