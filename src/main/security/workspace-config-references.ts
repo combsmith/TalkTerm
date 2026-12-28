@@ -435,7 +435,7 @@ export function normalizeScriptDirExpressions(input: string, scriptDir: string):
     result = result.replace(pattern, scriptDir);
   }
   const sep = scriptDir.includes('\\') && !scriptDir.includes('/') ? '\\' : '/';
-  const trimmedDir = scriptDir.replace(/[\\/]+$/, '');
+  const trimmedDir = trimTrailingChars(scriptDir, '\\/');
   result = result.replace(
     /%~dp0(?!(?:[\\/\s;|&()<>]|$)|["'](?:[\\/\s;|&()<>]|$))/gi,
     `${trimmedDir}${sep}`,
@@ -834,7 +834,7 @@ function collectCommandReferencesInternal(
   recursionDepth: number,
 ): void {
   const primaryUsesBackslash = primaryBaseDir.includes('\\') && !primaryBaseDir.includes('/');
-  const trimmedPrimary = primaryBaseDir.replace(/[\\/]+$/, '');
+  const trimmedPrimary = trimTrailingChars(primaryBaseDir, '\\/');
   const restoreScriptDir = (value: string): string =>
     (primaryUsesBackslash
       ? value.replaceAll(`${SCRIPT_DIR_PLACEHOLDER}/`, `${trimmedPrimary}\\`)
