@@ -803,6 +803,29 @@ describe('ConversationView', () => {
     expect(screen.getByText('Tell me more')).toBeInTheDocument();
   });
 
+  it('hides quick replies while a question form is open so one click cannot discard answers', async () => {
+    const user = userEvent.setup();
+    render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);
+    simulateAgentEvent({
+      type: 'questions-requested',
+      requestId: 'req-quick-reply',
+      questionSet: {
+        preamble: '',
+        questions: [
+          { index: 1, title: 'Platform', body: 'Which platform?', suggestions: [] },
+          { index: 2, title: 'Audience', body: 'Who is it for?', suggestions: [] },
+        ],
+      },
+    });
+    simulateAgentEvent({ type: 'suggestion', suggestions: ['Tell me more'] });
+
+    expect(screen.getByTestId('question-card-stack')).toBeInTheDocument();
+    expect(screen.queryByText('Tell me more')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /close questions/i }));
+    expect(screen.queryByTestId('question-card-stack')).not.toBeInTheDocument();
+  });
+
   it('clears suggestion chips when user sends a message', async () => {
     const user = userEvent.setup();
     render(<ConversationView userName="DJ" avatarName="Mary" sessionId="s1" />);

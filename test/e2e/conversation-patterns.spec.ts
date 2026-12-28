@@ -327,16 +327,10 @@ async function waitForResponse(p: Page, previousDocument: string | null): Promis
   const response = await p.waitForFunction(
     ({ captionSel, documentSel, previous }) => {
       const caption = document.querySelector(captionSel)?.textContent ?? '';
-      if (
-        caption.length > 15 &&
-        !caption.includes('Thinking') &&
-        !caption.includes('Listening') &&
-        !caption.includes('Using ')
-      ) {
-        return caption;
-      }
+      // Sending clears the caption; until the answer arrives it only holds "Reading a file..." labels
+      if (caption !== '' && !caption.endsWith('...')) return caption;
       const documentText = document.querySelector(documentSel)?.textContent ?? '';
-      return documentText.length > 15 && documentText !== previous ? documentText : false;
+      return documentText !== '' && documentText !== previous ? documentText : false;
     },
     { captionSel: SEL.captionBar, documentSel: SEL.documentPanel, previous: previousDocument },
     { timeout: RESPONSE_TIMEOUT_MS },

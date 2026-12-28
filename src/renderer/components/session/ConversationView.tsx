@@ -1662,17 +1662,19 @@ export function ConversationView({
 
       {/* Bottom: suggestion chips + attach button + text input + mic */}
       <div className="w-full max-w-2xl pb-6">
-        {suggestions.length > 0 && (
-          <div className="px-4 pb-2">
-            <SuggestionChips
-              suggestions={suggestions}
-              selected={[]}
-              onToggle={(chip) => {
-                handleSendInternal(chip);
-              }}
-            />
-          </div>
-        )}
+        {/* A quick reply sends immediately and would discard answers typed into an open form */}
+        {suggestions.length > 0 &&
+          (activeQuestionSet === null || activeQuestionSet.kind === 'menu') && (
+            <div className="px-4 pb-2">
+              <SuggestionChips
+                suggestions={suggestions}
+                selected={[]}
+                onToggle={(chip) => {
+                  handleSendInternal(chip);
+                }}
+              />
+            </div>
+          )}
         <div className="flex items-end gap-1">
           <button
             type="button"
