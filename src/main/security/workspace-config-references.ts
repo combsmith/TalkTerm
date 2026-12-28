@@ -253,7 +253,10 @@ const UNQUOTED_ESCAPES = new Set([
   '<',
   '>',
   '#',
+  '\t',
 ]);
+export const SPECIAL_SHELL_PARAM_CHAR = /^[$!?#*@\-0-9]$/;
+const SHELL_BLANK = /^[ \t]$/;
 const WRAPPER_VALUE_FLAGS: Record<string, ReadonlySet<string>> = {
   env: new Set(['-u', '--unset']),
   nice: new Set(['-n']),
@@ -540,6 +543,13 @@ function tokenizeShellWords(input: string): TokenizeResult {
       hasContent = true;
       continue;
     }
+    if (ch === '$' && SPECIAL_SHELL_PARAM_CHAR.test(input.charAt(i + 1))) {
+      current += ch + input.charAt(i + 1);
+      expandable += ch + input.charAt(i + 1);
+      hasContent = true;
+      i += 1;
+      continue;
+    }
     if (ch === '$' && input.charAt(i + 1) === '{') {
       paramBraceDepth += 1;
       current += '${';
@@ -577,7 +587,7 @@ function tokenizeShellWords(input: string): TokenizeResult {
       nextIsRedirectTarget = false;
       continue;
     }
-    if (paramBraceDepth === 0 && ch !== '\r' && /\s/.test(ch)) {
+    if (paramBraceDepth === 0 && SHELL_BLANK.test(ch)) {
       flush();
       continue;
     }
@@ -757,6 +767,11 @@ function hasUnquotedSubshellOrBacktick(input: string): boolean {
     if (ch === '`' || (ch === '$' && input.charAt(i + 1) === '(')) {
       return true;
     }
+    if (ch === '$' && SPECIAL_SHELL_PARAM_CHAR.test(input.charAt(i + 1))) {
+      atCommentBoundary = false;
+      i += 1;
+      continue;
+    }
     if (ch === '$' && input.charAt(i + 1) === '{') {
       paramBraceDepth += 1;
       atCommentBoundary = false;
@@ -768,7 +783,7 @@ function hasUnquotedSubshellOrBacktick(input: string): boolean {
       atCommentBoundary = false;
       continue;
     }
-    atCommentBoundary = ch !== '\r' && /[\s;|&()<>]/.test(ch);
+    atCommentBoundary = /[ \t\n;|&()<>]/.test(ch);
   }
   return false;
 }

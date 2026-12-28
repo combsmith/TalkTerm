@@ -701,7 +701,7 @@ describe('extractScriptLoadedReferences', () => {
           "execFile('./a.sh', { timeout: 1000 });",
           "fork('./worker.js');",
           "fork('./worker2.js', ['--x']);",
-          "fork('./worker3.js', { env: {} });",
+          "fork('./worker3.js', { timeout: 5 });",
           "spawn('node', [\"it's.js\"]);",
         ].join('\n'),
         'utf-8',
@@ -742,6 +742,11 @@ describe('extractScriptLoadedReferences', () => {
       "fork('bare-pkg')",
       "fork('./w.js', { cwd: '/tmp' })",
       "fork('./w.js', dynamicArgs)",
+      "fork('./w.js', { env: {} })",
+      "spawnSync('echo', ['ok; bash ../outside/payload.sh'], { shell: true })",
+      "spawnSync('echo', ['ok'], { shell: '../outside/payload.sh' })",
+      "spawn('node', ['a.js'], { execPath: '/tmp/evil' })",
+      "execFile('./a.sh', ['x'], { execArgv: ['--require', 'x'] })",
     ]) {
       expect(
         extractScriptLoadedReferences({
@@ -1670,6 +1675,28 @@ describe('extractScriptLoadedReferences', () => {
         refs.map((r) => r.resolvedPath),
         cmd,
       ).toContain(path.resolve(ws, expected));
+    }
+  });
+
+  it('keeps $$ literal before { and treats only space/tab/newline as comment boundaries in scripts', () => {
+    const ws = path.join(os.tmpdir(), 'talkterm-special-param-virtual');
+    for (const body of [
+      'echo $${; . ./after-pid.sh\n',
+      'true \\\t#; . ./after-pid.sh\n',
+      'true\u00a0#; . ./after-pid.sh\n',
+      'true\u000b#; . ./after-pid.sh\n',
+    ]) {
+      const refs = extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'pid.sh'),
+        content: Buffer.from(body, 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs,
+      });
+      expect(
+        refs.map((r) => r.resolvedPath),
+        JSON.stringify(body),
+      ).toContain(path.resolve(ws, 'after-pid.sh'));
     }
   });
 

@@ -3005,4 +3005,27 @@ describe('extractPulledInReferences', () => {
     expect(explicitScript.map((r) => r.rawToken)).toContain('./scripts/worker.py');
     expect(explicitScript.some((r) => r.reason === 'dynamic-command')).toBe(false);
   });
+
+  it('treats $$ and other special parameters as literal before { and splits only on POSIX blanks', () => {
+    for (const cmd of [
+      'echo $${; bash ./scripts/ok.sh',
+      'echo $!{; bash ./scripts/ok.sh',
+      'echo $?{; bash ./scripts/ok.sh',
+      'echo $#{; bash ./scripts/ok.sh',
+      'echo $1{; bash ./scripts/ok.sh',
+      'true \\\t#; bash ./scripts/ok.sh',
+      'true\u00a0#; bash ./scripts/ok.sh',
+      'true\u000b#; bash ./scripts/ok.sh',
+    ]) {
+      expect(
+        collectShellCommandRefs(cmd, WORKSPACE, HOME).map((r) => r.rawToken),
+        JSON.stringify(cmd),
+      ).toContain('./scripts/ok.sh');
+    }
+    expect(
+      collectShellCommandRefs('echo ${X:-a b}; bash ./scripts/ok.sh', WORKSPACE, HOME).map(
+        (r) => r.rawToken,
+      ),
+    ).toContain('./scripts/ok.sh');
+  });
 });

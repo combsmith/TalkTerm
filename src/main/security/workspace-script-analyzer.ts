@@ -5,6 +5,7 @@ import {
   isExecutableScriptPath,
   normalizeScriptDirExpressions,
   SCRIPT_DIR_PLACEHOLDER,
+  SPECIAL_SHELL_PARAM_CHAR,
   type PulledInReference,
   type ScriptLanguage,
 } from './workspace-config-references';
@@ -265,6 +266,12 @@ function splitLogicalShellLines(text: string): string[] {
       current += ch;
       continue;
     }
+    if (ch === '$' && SPECIAL_SHELL_PARAM_CHAR.test(text.charAt(i + 1))) {
+      atCommentBoundary = false;
+      current += ch + text.charAt(i + 1);
+      i += 1;
+      continue;
+    }
     if (ch === '$' && text.charAt(i + 1) === '{') {
       paramBraceDepth += 1;
       atCommentBoundary = false;
@@ -297,7 +304,7 @@ function splitLogicalShellLines(text: string): string[] {
       atCommentBoundary = true;
       continue;
     }
-    atCommentBoundary = ch !== '\r' && /[\s;|&()]/.test(ch);
+    atCommentBoundary = /[ \t\n;|&()]/.test(ch);
     current += ch;
   }
   lines.push(current);
@@ -511,7 +518,7 @@ function isSafeJsProcessOptions(raw: string): boolean {
     trimmed.startsWith('{') &&
     trimmed.endsWith('}') &&
     extractBalancedArgs(trimmed, 0, undefined, true) !== null &&
-    !/\bcwd\b|\.\.\.|\[|\\/.test(trimmed)
+    !/\b(?:cwd|shell|env|execPath|execArgv|argv0|uid|gid)\b|\.\.\.|\[|\\/.test(trimmed)
   );
 }
 
