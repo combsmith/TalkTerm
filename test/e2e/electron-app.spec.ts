@@ -51,6 +51,12 @@ test.afterAll(async () => {
  * single DOM event to await here since we are sniffing multiple possible screens. */
 async function getCurrentScreen(p: Page): Promise<string> {
   await p.waitForTimeout(500);
+  // Check the guided tutorial first: its step headings ("Meet Your Partner") and textarea
+  // also match the avatar and conversation checks below.
+  const skipTutorialBtn = p.getByRole('button', { name: /skip tutorial/i });
+  if (await skipTutorialBtn.isVisible().catch(() => false)) {
+    return 'tutorial';
+  }
   const heading = p.locator('h1').first();
   if (await heading.isVisible().catch(() => false)) {
     const text = (await heading.textContent()) ?? '';
@@ -68,11 +74,6 @@ async function getCurrentScreen(p: Page): Promise<string> {
     if (text.includes('project') || text.includes('Connect')) return 'workspace';
     if (text.includes('Loading') || text.includes('Welcome') || text.includes('Hey'))
       return 'greeting';
-  }
-  // Check for guided tutorial before text input (TutorialSessionView also renders a textarea)
-  const skipTutorialBtn = p.getByRole('button', { name: /skip tutorial/i });
-  if (await skipTutorialBtn.isVisible().catch(() => false)) {
-    return 'tutorial';
   }
   // Check for conversation view — has the text input
   const input = p.locator('textarea, input[type="text"]').first();

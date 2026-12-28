@@ -15,6 +15,7 @@ export default tseslint.config(
       '**/*.config.js',
       'postcss.config.js',
       'test/',
+      'scripts/*.mjs',
     ],
   },
   ...tseslint.configs.strictTypeChecked,

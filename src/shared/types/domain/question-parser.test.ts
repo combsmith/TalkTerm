@@ -201,6 +201,22 @@ describe('parseQuestions', () => {
     expect(result).toBeNull();
   });
 
+  it('returns null for a numbered explanation that ends with a follow-up question', () => {
+    const text = [
+      'Test-driven development helps in three ways:',
+      '',
+      '1. **Better design:** Writing the test first pushes you toward clear interfaces.',
+      '2. **Fewer regressions:** The suite catches breakage early.',
+      '3. **Confidence:** You can refactor safely.',
+      '',
+      'Want me to walk through an example?',
+    ].join('\n');
+    expect(parseQuestions(text)).toBeNull();
+    expect(
+      parseQuestions(text.replace('You can refactor safely.', 'Ready to refactor?')),
+    ).toBeNull();
+  });
+
   it('returns null for numbered plan items with bold labels and em-dashes but no question marks', () => {
     const text = '1. **Build** — create the schema\n2. **Test** — run tests';
     expect(parseQuestions(text)).toBeNull();
@@ -260,9 +276,9 @@ describe('parseQuestions', () => {
   // --- extractTitle edge cases (em-dash, period, and plain fallback) ---
 
   it('extracts title up to em-dash when line has no bold text and no question mark', () => {
-    // Two questions needed to pass threshold; only the first exercises the em-dash path
+    // Two asking items are needed to pass the threshold; the first asks nothing and exercises the em-dash path
     const text =
-      '1. Consider this approach — a detailed rationale\n2. **Platform** — Which platform?';
+      '1. Consider this approach — a detailed rationale\n2. **Platform** — Which platform?\n3. Which budget?';
     const result = parseQuestions(text);
     expect(result).not.toBeNull();
     // First question has no bold, no '?', has '—' → em-dash branch
@@ -272,7 +288,7 @@ describe('parseQuestions', () => {
   it('extracts title up to first period when line has no bold, question mark, or em-dash', () => {
     // "Review the architecture. It covers the key decisions." — no bold, no ?, no —
     const text =
-      '1. Review the architecture. It covers the key decisions\n2. **Platform** — Which platform?';
+      '1. Review the architecture. It covers the key decisions\n2. **Platform** — Which platform?\n3. Which budget?';
     const result = parseQuestions(text);
     expect(result).not.toBeNull();
     // First question: period mid-sentence → period branch
@@ -281,7 +297,8 @@ describe('parseQuestions', () => {
 
   it('returns full trimmed line as title when no bold, question mark, em-dash, or period', () => {
     // No markers at all — hits the fallback return
-    const text = '1. Plain title without markers\n2. **Platform** — Which platform?';
+    const text =
+      '1. Plain title without markers\n2. **Platform** — Which platform?\n3. Which budget?';
     const result = parseQuestions(text);
     expect(result).not.toBeNull();
     // First question: no markers → fallback

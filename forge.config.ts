@@ -1,6 +1,7 @@
 import type { ForgeConfig } from '@electron-forge/shared-types';
 import { VitePlugin } from '@electron-forge/plugin-vite';
 import { MakerZIP } from '@electron-forge/maker-zip';
+import { copyRuntimeModules } from './scripts/runtime-modules';
 
 const config: ForgeConfig = {
   packagerConfig: {
@@ -18,6 +19,11 @@ const config: ForgeConfig = {
   //   - Windows: @electron-forge/maker-squirrel (requires Authenticode signing cert)
   //   - Linux: @electron-forge/maker-deb
   makers: [new MakerZIP({}, ['darwin', 'linux', 'win32'])],
+  hooks: {
+    packageAfterCopy: async (_config, buildPath, _electronVersion, platform, arch) => {
+      await copyRuntimeModules(import.meta.dirname, buildPath, platform, arch);
+    },
+  },
   plugins: [
     new VitePlugin({
       build: [

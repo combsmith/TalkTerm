@@ -88,6 +88,7 @@ jobs:
           cache: npm
       - run: npm ci --legacy-peer-deps # NOSONAR(githubactions:S6505) Electron binary download and native module compilation require lifecycle scripts
       - run: npm run make
+      - run: npm run verify:package
       - run: npm run playwright:install
       - run: npm run test:e2e:electron
         env:
