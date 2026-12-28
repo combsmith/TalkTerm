@@ -123,7 +123,14 @@ const JS_DYNAMIC_IMPORT_PATTERN = /\b(?:require(?:\.resolve)?|import)\s*\(\s*(?!
 const JS_PARTIAL_LITERAL_IMPORT_PATTERN =
   /\b(?:require(?:\.resolve)?|import)\s*\(\s*(['"])(?:(?!\1)[^\\\r\n]|\\.)*\1\s*(?![\s)])/;
 const JS_PATH_CALL_PATTERN = /\bpath\.(join|resolve)\s*\(/g;
-const SAFE_STATIC_SHELL_VALUE = /^[A-Za-z0-9_./~+:@%,=-]*$/;
+/** A module string continued over a line break (`'./wor\\<newline>ker.js'`). */
+const JS_CONTINUED_MODULE_STRING_PATTERN =
+  /(?:\bfrom|\bimport|\brequire(?:\.resolve)?)\s*\(?\s*(['"])(?:(?!\1)[^\\\r\n]|\\[^\r\n])*\\[\r\n]/;
+/** Non-empty: an empty value would let the text after `$VAR` start a new word or comment. */
+const SAFE_STATIC_SHELL_VALUE = /^[A-Za-z0-9_./~+:@%,=-]+$/;
+/** Anything after which a later line may run conditionally, in a function, or not at all. */
+const SHELL_CONDITIONAL_CONTEXT =
+  /(?:^|[\s;&|!`])(?:if|while|until|for|select|case|function)(?!\w)|(?<!\$)[({]|<<|(?:&&|\|)\s*$/;
 const JS_NEW_URL_PATTERN = /\bnew\s+URL\s*\(\s*(['"])([^'"]+)\1\s*,\s*import\.meta\.url\s*\)/g;
 const PY_DYNAMIC_PATTERN = /\b(?:eval|exec|__import__|importlib\.import_module)\s*\(/;
 const PY_MODULE_CHARS_PATTERN = /^[A-Za-z0-9_.]+$/;
@@ -378,6 +385,7 @@ function analyzeShellScript(
   const scriptDirPosix = scriptDir.replace(/\\/g, '/');
   const staticVars = new Map<string, string>();
   const logicalLines = splitLogicalShellLines(text);
+  let mayBeConditional = false;
 
   for (const rawLine of logicalLines) {
     const line = normalizeScriptDirExpressions(rawLine, SCRIPT_DIR_PLACEHOLDER).trim();
@@ -396,13 +404,15 @@ function analyzeShellScript(
           : rawVal;
       // An unsubstituted `$VAR` stays dynamic, so anything but one safe literal fails closed.
       if (
-        SAFE_STATIC_SHELL_VALUE.test(unquoted.replaceAll(SCRIPT_DIR_PLACEHOLDER, '')) &&
+        !mayBeConditional &&
+        SAFE_STATIC_SHELL_VALUE.test(unquoted) &&
         isNamedOnlyByItsAssignment(logicalLines, varName)
       ) {
         staticVars.set(varName, unquoted.replaceAll(SCRIPT_DIR_PLACEHOLDER, scriptDirPosix));
       }
       continue;
     }
+    mayBeConditional ||= SHELL_CONDITIONAL_CONTEXT.test(line);
     const substituted = substituteStaticVars(line, staticVars).replaceAll(
       scriptDirPosix,
       SCRIPT_DIR_PLACEHOLDER,
@@ -766,7 +776,8 @@ function analyzeJsScript(
   if (
     JS_DYNAMIC_EXEC_PATTERN.test(stripped) ||
     JS_DYNAMIC_IMPORT_PATTERN.test(stripped) ||
-    JS_PARTIAL_LITERAL_IMPORT_PATTERN.test(stripped)
+    JS_PARTIAL_LITERAL_IMPORT_PATTERN.test(stripped) ||
+    JS_CONTINUED_MODULE_STRING_PATTERN.test(stripped)
   ) {
     pushUnverifiable(
       out,

@@ -542,7 +542,7 @@ describe('extractScriptLoadedReferences', () => {
       'source "./lib/common.sh"',
       'source ./lib/common.sh',
       'source ./lib/common.sh',
-      'echo  x $UNSET',
+      'echo $D x $UNSET',
       'echo node python3',
     ]);
 
@@ -1729,6 +1729,10 @@ describe('extractScriptLoadedReferences', () => {
     const hashVar = shell("S='#'\necho $S; . ./worker.sh\n");
     expect(hashVar.map((r) => r.resolvedPath)).toContain(path.resolve(ws, 'worker.sh'));
 
+    // An empty value must not turn the text after it into a comment.
+    const emptyVar = shell("S=''\necho $S#; . ./worker.sh\n");
+    expect(emptyVar.map((r) => r.resolvedPath)).toContain(path.resolve(ws, 'worker.sh'));
+
     // Any second write to the variable makes a later use unverifiable, never a decoy.
     for (const body of [
       'S=./worker.sh\nif false; then\n  S=./safe.sh\nfi\n. "$S"\n',
@@ -1736,6 +1740,11 @@ describe('extractScriptLoadedReferences', () => {
       'S=./safe.sh\nread -r S\n. "$S"\n',
       'S=./safe.sh\nfor S in ./*.sh; do . "$S"; done\n',
       'S=\necho "${S:=./worker.sh}"\n. "$S"\n',
+      // One assignment that may never run: the value could come from the environment instead.
+      'if false; then\n  S=./safe.sh\nfi\n. "$S"\n',
+      'false &&\nS=./safe.sh\n. "$S"\n',
+      'setup() {\n  S=./safe.sh\n}\n. "$S"\n',
+      'cat <<EOF\nS=./safe.sh\nEOF\n. "$S"\n',
     ]) {
       const refs = shell(body);
       expect(
@@ -1761,6 +1770,17 @@ describe('extractScriptLoadedReferences', () => {
       "const name = 'worker'; require('./' + name + '.js');",
       "import('./' + name)",
       "require.resolve('./a' + b)",
+    ]) {
+      expect(
+        js(body).some((r) => r.unverifiable === true && r.reason === 'dynamic-load'),
+        body,
+      ).toBe(true);
+    }
+    for (const body of [
+      "require('./wor\\\nker.js')",
+      'import("./wor\\\r\nker.js")',
+      "import x from './wor\\\nker.js'",
+      "import './wor\\\nker.js'",
     ]) {
       expect(
         js(body).some((r) => r.unverifiable === true && r.reason === 'dynamic-load'),
