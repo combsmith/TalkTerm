@@ -115,11 +115,13 @@ describe('SqliteSessionRepository', () => {
     expect(stmt.run).toHaveBeenCalledWith('completed', expect.any(String), 'sess-001');
   });
 
-  it('updates SDK session ID', () => {
+  it('updates and clears SDK session ID', () => {
     const stmt = createMockStatement();
     const db = createMockDb(stmt);
     const repo = new SqliteSessionRepository(db);
     repo.updateSdkSessionId('sess-001', 'sdk-abc');
     expect(stmt.run).toHaveBeenCalledWith('sdk-abc', expect.any(String), 'sess-001');
+    repo.updateSdkSessionId('sess-001', null);
+    expect(stmt.run).toHaveBeenCalledWith(null, expect.any(String), 'sess-001');
   });
 });

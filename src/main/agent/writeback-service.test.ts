@@ -1,7 +1,8 @@
-import { mkdir, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   detectSessionOrigin,
   executeWriteback,
@@ -14,6 +15,8 @@ function makeMockFs(overrides: Partial<WritebackFs> = {}): WritebackFs {
     existsSync: vi.fn(() => false),
     mkdir: vi.fn(() => Promise.resolve()),
     writeFile: vi.fn(() => Promise.resolve()),
+    readFile: vi.fn((targetPath: string) => Promise.reject(makeEnoentError(targetPath))),
+    rm: vi.fn(() => Promise.resolve()),
     realpath: vi.fn((targetPath: string) => Promise.resolve(path.resolve(targetPath))),
     lstat: vi.fn((targetPath: string) => Promise.reject(makeEnoentError(targetPath))),
     ...overrides,
@@ -1071,6 +1074,78 @@ describe('executeWriteback - pull-request', () => {
       ['git', ['checkout', 'main', '--']],
       ['git', ['branch', '-D', '--', 'talkterm/write-fail']],
     ]);
+  });
+
+  describe('in a real git repository', () => {
+    let repo = '';
+    const git = (...args: string[]): string =>
+      execFileSync('git', args, { cwd: repo, encoding: 'utf-8' });
+    const openPr = async (): Promise<boolean> => {
+      const result = await executeWriteback(
+        repo,
+        { type: 'pull-request', repoPath: repo, branchName: 'talkterm/out', prTitle: 'Out' },
+        'agent output',
+      );
+      return result.success;
+    };
+    const artifact = (): string => path.join(repo, 'talkterm-output.md');
+
+    beforeEach(async () => {
+      repo = await mkdtemp(path.join(os.tmpdir(), 'talkterm-pr-'));
+      git('init', '--quiet', '--initial-branch=main');
+      git('config', 'user.name', 'Test');
+      git('config', 'user.email', 'test@example.invalid');
+      git('config', 'commit.gpgsign', 'false');
+      git('config', 'core.autocrlf', 'false');
+      git('commit', '--quiet', '--allow-empty', '--message=init');
+    });
+
+    afterEach(async () => {
+      await rm(repo, { recursive: true, force: true });
+    });
+
+    it('leaves nothing staged or on disk when the commit fails', async () => {
+      git('config', 'commit.gpgsign', 'true');
+      git('config', 'gpg.program', 'talkterm-no-such-gpg');
+
+      expect(await openPr()).toBe(false);
+      expect(git('status', '--porcelain')).toBe('');
+      expect(git('branch', '--format=%(refname:short)').trim()).toBe('main');
+    });
+
+    it.each([['the commit fails'], ['the push fails']])(
+      "keeps the user's own uncommitted copy when %s",
+      async (when) => {
+        await writeFile(artifact(), 'my notes');
+        if (when === 'the commit fails') {
+          git('config', 'commit.gpgsign', 'true');
+          git('config', 'gpg.program', 'talkterm-no-such-gpg');
+        }
+
+        // No `origin` remote exists, so the push always fails.
+        expect(await openPr()).toBe(false);
+        expect(await readFile(artifact(), 'utf-8')).toBe('my notes');
+        expect(git('status', '--porcelain')).toBe('?? talkterm-output.md\n');
+        expect(git('branch', '--show-current').trim()).toBe('main');
+      },
+    );
+  });
+
+  it('never writes, removes or restores a file it could not read first', async () => {
+    const root = path.resolve('/workspace/repo');
+    const fs = makeMockFs({ readFile: vi.fn(() => Promise.reject(new Error('EACCES'))) });
+    const execFile = vi.fn<ExecFileRunner>(() => Promise.resolve({ stdout: 'main\n', stderr: '' }));
+
+    const result = await executeWriteback(
+      root,
+      { type: 'pull-request', repoPath: root, branchName: 'talkterm/x', prTitle: 'X' },
+      'content',
+      { execFile, fs },
+    );
+
+    expect(result.success).toBe(false);
+    expect(fs.writeFile).not.toHaveBeenCalled();
+    expect(fs.rm).not.toHaveBeenCalled();
   });
 
   it('handles cleanup failures, empty detached SHA, and matching priorRef safely in finally', async () => {

@@ -185,6 +185,7 @@ describe('Agent Message Flow Integration', () => {
     const events: AgentEvent[] = [
       {
         type: 'confirm-request',
+        requestId: 'req-flow-1',
         action: 'file:delete',
         description: 'Delete /home/user/project/temp.log',
       },

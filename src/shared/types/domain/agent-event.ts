@@ -5,7 +5,7 @@ export type AgentEvent =
   | { type: 'text'; content: string }
   | { type: 'tool-call'; toolName: string; toolInput: Record<string, unknown> }
   | { type: 'tool-result'; toolName: string; output: string; success: boolean }
-  | { type: 'confirm-request'; action: string; description: string }
+  | { type: 'confirm-request'; requestId: string; action: string; description: string }
   | { type: 'questions-requested'; requestId: string; questionSet: QuestionSet }
   | { type: 'plan-proposed'; planMarkdown: string }
   | { type: 'error'; userMessage: string; recoveryOptions: RecoveryOption[] }

@@ -4,7 +4,9 @@ import {
   lstat as nodeLstat,
   mkdir as nodeMkdir,
   open as nodeOpen,
+  readFile as nodeReadFile,
   realpath as nodeRealpath,
+  rm as nodeRm,
 } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -39,7 +41,13 @@ export interface WritebackFileStats {
 export interface WritebackFs {
   readonly existsSync: (targetPath: string) => boolean;
   readonly mkdir: (dirPath: string, options: { recursive: boolean }) => Promise<void>;
-  readonly writeFile: (filePath: string, data: string, encoding: 'utf-8') => Promise<void>;
+  readonly writeFile: (
+    filePath: string,
+    data: string | Uint8Array,
+    encoding: 'utf-8',
+  ) => Promise<void>;
+  readonly readFile: (filePath: string) => Promise<Uint8Array>;
+  readonly rm: (filePath: string) => Promise<void>;
   readonly realpath: (targetPath: string) => Promise<string>;
   readonly lstat: (targetPath: string) => Promise<WritebackFileStats>;
 }
@@ -91,7 +99,11 @@ async function assertWritableRegularOrMissing(filePath: string): Promise<void> {
   }
 }
 
-async function writeFileNoFollow(filePath: string, data: string, encoding: 'utf-8'): Promise<void> {
+async function writeFileNoFollow(
+  filePath: string,
+  data: string | Uint8Array,
+  encoding: 'utf-8',
+): Promise<void> {
   await assertWritableRegularOrMissing(filePath);
   const handle = await nodeOpen(
     filePath,
@@ -115,6 +127,8 @@ const defaultFs: WritebackFs = {
     await nodeMkdir(dirPath, options);
   },
   writeFile: writeFileNoFollow,
+  readFile: (filePath) => nodeReadFile(filePath),
+  rm: (filePath) => nodeRm(filePath, { force: true }),
   realpath: nodeRealpath,
   lstat: nodeLstat,
 };
@@ -271,6 +285,18 @@ const PR_STEP_ERRORS: Record<PullRequestStep, string> = {
   pr: 'Could not open the pull request automatically. Your branch may still need to be reviewed in GitHub.',
 };
 
+/** The file's current bytes, or null when it does not exist. */
+async function readOriginal(fs: WritebackFs, filePath: string): Promise<Uint8Array | null> {
+  try {
+    return await fs.readFile(filePath);
+  } catch (err) {
+    if (isMissingPath(err)) {
+      return null;
+    }
+    throw err;
+  }
+}
+
 async function executePullRequestWriteback(
   workspacePath: string,
   branchName: string,
@@ -329,7 +355,10 @@ async function executePullRequestWriteback(
   let currentStep: PullRequestStep = 'checkout';
   let priorRef: { readonly ref: string; readonly detached: boolean } | null = null;
   let branchCreated = false;
+  let committed = false;
   let pushed = false;
+  // undefined until the artifact path has been read, so cleanup never touches a file it did not see
+  let original: Uint8Array | null | undefined;
   try {
     const revParse = await execFile('git', ['rev-parse', '--abbrev-ref', 'HEAD'], options);
     const currentBranch = revParse.stdout.trim();
@@ -343,11 +372,13 @@ async function executePullRequestWriteback(
     await execFile('git', ['checkout', '-b', branchName], options);
     branchCreated = true;
     currentStep = 'write';
+    original = await readOriginal(fs, canonicalArtifact);
     await fs.writeFile(canonicalArtifact, content, 'utf-8');
     currentStep = 'add';
     await execFile('git', ['add', '--', PR_ARTIFACT_FILENAME], options);
     currentStep = 'commit';
     await execFile('git', ['commit', `--message=${title}`, '--', PR_ARTIFACT_FILENAME], options);
+    committed = true;
     currentStep = 'push';
     await execFile('git', ['push', '-u', 'origin', '--', branchName], options);
     pushed = true;
@@ -377,12 +408,37 @@ async function executePullRequestWriteback(
     };
   } finally {
     if (branchCreated) {
+      // Until the commit lands, the artifact would follow the checkout onto the user's own branch.
+      if (!committed && (currentStep === 'add' || currentStep === 'commit')) {
+        try {
+          await execFile('git', ['reset', '--quiet', '--', PR_ARTIFACT_FILENAME], options);
+        } catch {
+          // Best-effort unstage; do not mask the primary writeback result.
+        }
+      }
+      if (!committed && original !== undefined) {
+        try {
+          await (original === null
+            ? fs.rm(canonicalArtifact)
+            : fs.writeFile(canonicalArtifact, original, 'utf-8'));
+        } catch {
+          // Best-effort undo; do not mask the primary writeback result.
+        }
+      }
       if (priorRef !== null && (priorRef.detached || priorRef.ref !== branchName)) {
         try {
           const restoreArgs = priorRef.detached
             ? ['checkout', '--detach', priorRef.ref]
             : ['checkout', priorRef.ref, '--'];
           await execFile('git', restoreArgs, options);
+        } catch {
+          // Best-effort restore; do not mask the primary writeback result.
+        }
+      }
+      // The new branch took over any uncommitted version of the file; give the user theirs back.
+      if (committed && original !== undefined && original !== null) {
+        try {
+          await fs.writeFile(canonicalArtifact, original, 'utf-8');
         } catch {
           // Best-effort restore; do not mask the primary writeback result.
         }

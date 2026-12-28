@@ -12,9 +12,9 @@ export interface ElectronAPI {
   // Agent
   sendAgentMessage: (sessionId: string, message: string) => Promise<void>;
   cancelAgent: () => void;
-  /** Approve or decline the pending tool-permission confirm-request */
-  respondToConfirmation: (approved: boolean) => void;
-  answerAgentQuestions: (answers: Record<string, string>) => void;
+  /** Approve or decline the on-screen tool-permission confirm-request bound to `requestId` */
+  respondToConfirmation: (approved: boolean, requestId: string) => void;
+  answerAgentQuestions: (answers: Record<string, string>, requestId: string) => void;
   getSessionAuditHistory: (sessionId: string) => Promise<AuditEntry[]>;
   onAgentEvent: (callback: (event: AgentEvent) => void) => () => void;
 
@@ -50,6 +50,7 @@ export interface ElectronAPI {
     workspacePath: string,
     decision: WorkspaceTrustDecision,
     sessionId?: string,
+    expectedSnapshotSha256?: string,
   ) => Promise<WorkspaceTrustAssessment>;
 
   // Launch

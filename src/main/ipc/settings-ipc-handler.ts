@@ -12,6 +12,7 @@ import type {
   TutorialTelemetryEvent,
   TutorialTelemetryEventName,
 } from '../../shared/types/domain/tutorial-telemetry';
+import type { WorkspaceTrustAssessment } from '../../shared/types/domain/workspace-trust';
 import type { KeyManager } from '../security/safe-storage-key-manager';
 import type { WorkspaceTrustScanner } from '../security/workspace-trust-scanner';
 import type { ConfigStore } from '../storage/electron-config-store';
@@ -48,6 +49,7 @@ const VALID_TELEMETRY_EVENT_NAMES: Readonly<Record<TutorialTelemetryEventName, t
   tutorial_skipped: true,
   tutorial_completed: true,
   first_artifact_created: true,
+  greeting_reached: true,
   first_real_workflow_started: true,
 };
 
@@ -264,6 +266,10 @@ export class SettingsIPCHandler implements IPCRegistrar {
       WorkspaceTrustScanner,
       'assess' | 'recordDecision'
     >,
+    private readonly onWorkspaceTrustChanged?: (
+      workspacePath: string,
+      assessment: WorkspaceTrustAssessment,
+    ) => void,
   ) {}
 
   register(ipcMain: IPCMain): void {
@@ -417,16 +423,42 @@ export class SettingsIPCHandler implements IPCRegistrar {
 
       ipcMain.handle(
         IPC_CHANNELS.WORKSPACE_SET_TRUST,
-        (_event: unknown, workspacePath: unknown, decision: unknown, sessionId?: unknown) => {
+        (
+          _event: unknown,
+          workspacePath: unknown,
+          decision: unknown,
+          sessionId?: unknown,
+          expectedSnapshotSha256?: unknown,
+        ) => {
           const validPath = validateString(workspacePath, 'Workspace path');
           if (decision !== 'ignore' && decision !== 'trust') {
             throw new Error('Trust decision must be either "ignore" or "trust"');
           }
-          if (sessionId !== undefined) {
-            const validSessionId = validateString(sessionId, 'Session ID');
-            return trustScanner.recordDecision(validPath, decision, validSessionId);
+          const validSessionId =
+            sessionId !== undefined ? validateString(sessionId, 'Session ID') : undefined;
+          if (decision === 'trust') {
+            const validSnapshot = validateString(expectedSnapshotSha256, 'Assessment snapshot');
+            const trustedAssessment = trustScanner.recordDecision(
+              validPath,
+              'trust',
+              validSessionId ?? 'workspace-trust',
+              validSnapshot,
+            );
+            // A refused Trust commits nothing, so it must not tear down existing sessions.
+            if (trustedAssessment.decision === 'trust') {
+              this.onWorkspaceTrustChanged?.(validPath, trustedAssessment);
+            }
+            return trustedAssessment;
           }
-          return trustScanner.recordDecision(validPath, decision);
+          if (expectedSnapshotSha256 !== undefined) {
+            validateString(expectedSnapshotSha256, 'Assessment snapshot');
+          }
+          const ignoredAssessment =
+            validSessionId !== undefined
+              ? trustScanner.recordDecision(validPath, 'ignore', validSessionId)
+              : trustScanner.recordDecision(validPath, 'ignore');
+          this.onWorkspaceTrustChanged?.(validPath, ignoredAssessment);
+          return ignoredAssessment;
         },
       );
     }

@@ -26,6 +26,7 @@ export interface WorkspaceTrustAssessment {
   readonly requiresPrompt: boolean;
   readonly decision: WorkspaceTrustDecision;
   readonly settingSources: readonly SettingSource[];
+  readonly snapshotSha256: string;
   readonly findings: readonly UntrustedConfigFinding[];
 }
 

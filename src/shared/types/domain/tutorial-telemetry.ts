@@ -6,6 +6,7 @@ export type TutorialTelemetryEventName =
   | 'tutorial_skipped'
   | 'tutorial_completed'
   | 'first_artifact_created'
+  | 'greeting_reached'
   | 'first_real_workflow_started';
 
 export interface TutorialTelemetryEvent {
@@ -140,6 +141,7 @@ export function computeOnboardingFunnelReport(
         }
         break;
       }
+      case 'greeting_reached':
       case 'first_real_workflow_started':
         break;
     }

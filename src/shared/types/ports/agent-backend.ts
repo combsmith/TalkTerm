@@ -20,14 +20,14 @@ export interface AgentBackend {
   ): AsyncIterable<AgentEvent> | Iterable<AgentEvent>;
   cancelCurrentAction(): void;
   /**
-   * Resolve the pending tool-permission request (surfaced as a `confirm-request` event).
-   * No-op when no permission request is pending.
+   * Resolve the pending tool-permission request matching `requestId` (surfaced as `confirm-request`).
+   * No-op when no matching permission request is currently active.
    */
-  respondToConfirmation(approved: boolean): void;
+  respondToConfirmation(approved: boolean, requestId: string): void;
   /**
-   * Resolve a pending native AskUserQuestion request with user-provided answers.
-   * No-op when no question request is pending.
+   * Resolve the pending native AskUserQuestion request matching `requestId`.
+   * No-op when no matching question request is currently active.
    */
-  respondToQuestions?(answers: Record<string, string>): void;
+  respondToQuestions?(answers: Record<string, string>, requestId: string): void;
   resumeSession(sessionId: string): AsyncIterable<AgentEvent> | Iterable<AgentEvent>;
 }

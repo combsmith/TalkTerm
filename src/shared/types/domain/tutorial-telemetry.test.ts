@@ -265,12 +265,12 @@ describe('computeOnboardingFunnelReport', () => {
   it('compares pre-onboarding-baseline and guided-onboarding activation rates and lift delta', () => {
     const events: TutorialTelemetryEvent[] = [
       // baseline: 4 users, 1 activated (0.25)
-      makeEvent('tutorial_started', 'b1', { cohort: 'pre-onboarding-baseline' }),
+      makeEvent('greeting_reached', 'b1', { cohort: 'pre-onboarding-baseline' }),
       makeEvent('first_real_workflow_started', 'b1', { cohort: 'pre-onboarding-baseline' }),
       makeEvent('first_real_workflow_started', 'b1', { cohort: 'pre-onboarding-baseline' }),
-      makeEvent('tutorial_started', 'b2', { cohort: 'pre-onboarding-baseline' }),
-      makeEvent('tutorial_started', 'b3', { cohort: 'pre-onboarding-baseline' }),
-      makeEvent('tutorial_skipped', 'b4', { cohort: 'pre-onboarding-baseline' }),
+      makeEvent('greeting_reached', 'b2', { cohort: 'pre-onboarding-baseline' }),
+      makeEvent('greeting_reached', 'b3', { cohort: 'pre-onboarding-baseline' }),
+      makeEvent('greeting_reached', 'b4', { cohort: 'pre-onboarding-baseline' }),
       // guided: 4 users, 3 activated (0.75)
       makeEvent('tutorial_started', 'g1', { cohort: 'guided-onboarding' }),
       makeEvent('first_real_workflow_started', 'g1', { cohort: 'guided-onboarding' }),

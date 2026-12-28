@@ -47,8 +47,8 @@ describe('AgentMessageRouter', () => {
     const backend = new FakeAgentBackend();
     const router = new AgentMessageRouter(backend);
 
-    router.respondToConfirmation(true);
-    router.respondToConfirmation(false);
+    router.respondToConfirmation(true, 'req-1');
+    router.respondToConfirmation(false, 'req-2');
 
     expect(backend.confirmations).toEqual([true, false]);
   });
@@ -57,7 +57,7 @@ describe('AgentMessageRouter', () => {
     const backend = new FakeAgentBackend();
     const router = new AgentMessageRouter(backend);
 
-    router.respondToQuestions({ 'Preferred stack?': 'TypeScript' });
+    router.respondToQuestions({ 'Preferred stack?': 'TypeScript' }, 'q-1');
 
     expect(backend.questionAnswers).toEqual([{ 'Preferred stack?': 'TypeScript' }]);
   });
@@ -73,7 +73,7 @@ describe('AgentMessageRouter', () => {
     const router = new AgentMessageRouter(backend);
 
     expect(() => {
-      router.respondToQuestions({ 'Q?': 'A' });
+      router.respondToQuestions({ 'Q?': 'A' }, 'q-2');
     }).not.toThrow();
   });
 

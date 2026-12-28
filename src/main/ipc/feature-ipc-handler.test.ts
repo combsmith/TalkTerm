@@ -317,6 +317,7 @@ describe('FeatureIPCHandler', () => {
           },
         ),
       ).toThrow('No approved workspace is configured');
+      expect(unconfigured.preferenceTracker.recordChoice).not.toHaveBeenCalled();
       expect(mocks.preferenceTracker.recordChoice).not.toHaveBeenCalled();
     });
 

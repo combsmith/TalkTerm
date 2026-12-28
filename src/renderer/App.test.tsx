@@ -48,6 +48,7 @@ beforeEach(() => {
           requiresPrompt: false,
           decision: 'ignore',
           settingSources: [],
+          snapshotSha256: 'snap-empty',
           findings: [],
         }),
       ),
@@ -57,6 +58,7 @@ beforeEach(() => {
           requiresPrompt: false,
           decision,
           settingSources: [],
+          snapshotSha256: 'snap-empty',
           findings: [],
         }),
       ),
@@ -870,7 +872,14 @@ describe('App', () => {
     expect(await screen.findByText(/Hey OptOutUser!/i)).toBeInTheDocument();
     expect(window.electronAPI.setSetting).not.toHaveBeenCalledWith('tutorialSeen', true);
     expect(window.electronAPI.setSetting).not.toHaveBeenCalledWith('tutorialSeen', false);
-    expect(mockSettings.get('tutorialTelemetryEvents')).toBeUndefined();
+    // Only the baseline user's arrival is recorded, once, even though the greeting was shown twice.
+    expect(mockSettings.get('tutorialTelemetryEvents')).toEqual([
+      expect.objectContaining({
+        eventName: 'greeting_reached',
+        userId: 'OptOutUser',
+        cohort: 'pre-onboarding-baseline',
+      }),
+    ]);
 
     // When greeting auto-advances to real conversation, cohort is pre-onboarding-baseline (onboarding did not auto-run)
     await waitFor(
@@ -879,9 +888,9 @@ describe('App', () => {
           | Array<{ eventName: string; cohort: string }>
           | undefined;
         expect(persisted).toBeDefined();
-        expect(persisted).toHaveLength(1);
-        expect(persisted?.[0]?.eventName).toBe('first_real_workflow_started');
-        expect(persisted?.[0]?.cohort).toBe('pre-onboarding-baseline');
+        expect(persisted).toHaveLength(2);
+        expect(persisted?.[1]?.eventName).toBe('first_real_workflow_started');
+        expect(persisted?.[1]?.cohort).toBe('pre-onboarding-baseline');
       },
       { timeout: 3500 },
     );

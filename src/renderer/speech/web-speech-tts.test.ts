@@ -66,11 +66,19 @@ describe('selectBestVoiceFromList', () => {
     ];
     expect(selectBestVoiceFromList(voices)).toBe('Google UK English Female');
 
-    const partialOnly = [
+    const exactOverPartial = [
       createMockVoice('Samantha', 'en-US'),
       createMockVoice('Google US English', 'en-US'),
     ];
-    expect(selectBestVoiceFromList(partialOnly)).toBe('Google US English');
+    expect(selectBestVoiceFromList(exactOverPartial)).toBe('Samantha');
+
+    const englishPrefixFallback = [
+      createMockVoice('Google UK English Female (Custom)', 'en-GB'),
+      createMockVoice('Alex', 'en-US'),
+    ];
+    expect(selectBestVoiceFromList(englishPrefixFallback)).toBe(
+      'Google UK English Female (Custom)',
+    );
   });
 
   it('falls back to first English voice whose name includes Female', () => {
@@ -86,6 +94,36 @@ describe('selectBestVoiceFromList', () => {
   it('returns undefined when no preferred or English Female voice matches', () => {
     const voices = [createMockVoice('Alex', 'en-US'), createMockVoice('Amelie Female', 'fr-FR')];
     expect(selectBestVoiceFromList(voices)).toBeUndefined();
+  });
+
+  it('prefers exact default matches and English full-name prefixes over vendor-word matches', () => {
+    const microsoftVoices = [
+      createMockVoice('Microsoft Hedda - German (Germany)', 'de-DE'),
+      createMockVoice('Microsoft David - English (United States)', 'en-US'),
+      createMockVoice('Microsoft Zira - English (United States)', 'en-US'),
+    ];
+    expect(selectBestVoiceFromList(microsoftVoices)).toBe(
+      'Microsoft Zira - English (United States)',
+    );
+
+    const googleVoices = [
+      createMockVoice('Google Deutsch', 'de-DE'),
+      createMockVoice('Google US English', 'en-US'),
+      createMockVoice('Google UK English Male', 'en-GB'),
+    ];
+    expect(selectBestVoiceFromList(googleVoices)).toBe('Google US English');
+
+    const nonEnglishPartial = [
+      createMockVoice('Samantha', 'fr-FR'),
+      createMockVoice('Karen (Enhanced)', 'en-AU'),
+    ];
+    expect(selectBestVoiceFromList(nonEnglishPartial)).toBe('Samantha');
+
+    const wordBoundaryOnly = [
+      createMockVoice('Samantha2', 'en-US'),
+      createMockVoice('Karen (Enhanced)', 'en-AU'),
+    ];
+    expect(selectBestVoiceFromList(wordBoundaryOnly)).toBe('Karen (Enhanced)');
   });
 });
 
@@ -144,12 +182,42 @@ describe('WebSpeechTts', () => {
   it('sets voice when voiceName matches an available voice', () => {
     const mockVoice = { name: 'Samantha', lang: 'en-US' };
     (window.speechSynthesis.getVoices as ReturnType<typeof vi.fn>).mockReturnValue([mockVoice]);
+    let capturedVoice: SpeechSynthesisVoice | null = null;
+    let capturedOnEnd: (() => void) | null = null;
+    vi.stubGlobal(
+      'SpeechSynthesisUtterance',
+      vi.fn().mockImplementation(function (text: string) {
+        capturedVoice = null;
+        capturedOnEnd = null;
+        const u: {
+          text: string;
+          voice: SpeechSynthesisVoice | null;
+          onend: (() => void) | null;
+          onerror: (() => void) | null;
+        } = { text, voice: null, onend: null, onerror: null };
+        return new Proxy(u, {
+          set(target, prop, value) {
+            if (prop === 'voice') capturedVoice = value as SpeechSynthesisVoice | null;
+            if (prop === 'onend') capturedOnEnd = value as (() => void) | null;
+            return Reflect.set(target, prop, value);
+          },
+        });
+      }),
+    );
 
     const tts = new WebSpeechTts();
     tts.speak('Hello', 'Samantha');
 
     expect(tts.isSpeaking).toBe(true);
-    expect(window.speechSynthesis.speak).toHaveBeenCalled();
+    expect(capturedVoice).toBe(mockVoice);
+    expect(() => {
+      capturedOnEnd?.();
+    }).not.toThrow();
+    expect(tts.isSpeaking).toBe(false);
+
+    tts.speak('Hello', 'Missing');
+    expect(capturedVoice).toBeNull();
+    expect(window.speechSynthesis.speak).toHaveBeenCalledTimes(2);
   });
 
   it('does nothing when speechSynthesis is not available', () => {
@@ -161,6 +229,7 @@ describe('WebSpeechTts', () => {
     const tts = new WebSpeechTts();
     expect(() => {
       tts.speak('Hello');
+      tts.stop();
     }).not.toThrow();
     expect(tts.isSpeaking).toBe(false);
   });
