@@ -1742,6 +1742,11 @@ describe('ClaudeSdkBackend', () => {
       expect(secondOpts.systemPrompt.append).not.toContain('Trusted Workspace Agent v1');
       expect(onSdkSessionContext).toHaveBeenCalledWith('sess-t', null);
 
+      // Revoking a parent folder leaves a nested workspace's own session alone.
+      onSdkSessionContext.mockClear();
+      backend.invalidateWorkspaceTrust('/ws');
+      expect(onSdkSessionContext).not.toHaveBeenCalled();
+
       // Direct invalidation API clears active session mappings and persisted context.
       backend.invalidateWorkspaceTrust('/ws/trust');
       expect(persistedIds.has('sess-t')).toBe(false);

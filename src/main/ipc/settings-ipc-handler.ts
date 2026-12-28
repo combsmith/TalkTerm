@@ -184,7 +184,10 @@ export class SettingsIPCHandler implements IPCRegistrar {
               validSessionId ?? 'workspace-trust',
               validSnapshot,
             );
-            this.onWorkspaceTrustChanged?.(validPath, trustedAssessment);
+            // A refused Trust commits nothing, so it must not tear down existing sessions.
+            if (trustedAssessment.decision === 'trust') {
+              this.onWorkspaceTrustChanged?.(validPath, trustedAssessment);
+            }
             return trustedAssessment;
           }
           if (expectedSnapshotSha256 !== undefined) {

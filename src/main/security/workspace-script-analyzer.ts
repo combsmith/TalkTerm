@@ -120,7 +120,10 @@ const JS_DYNAMIC_EXEC_PATTERN = /\b(?:eval|Function)\s*\(|\bvm\.runIn[A-Za-z]+\s
 const JS_CHILD_PROCESS_CALL_PATTERN =
   /\b(exec|execSync|spawn|spawnSync|execFile|execFileSync|fork)\s*\(/g;
 const JS_DYNAMIC_IMPORT_PATTERN = /\b(?:require(?:\.resolve)?|import)\s*\(\s*(?![\s'"])/;
-const JS_PATH_CALL_PATTERN = /\bpath\.(?:join|resolve)\s*\(/g;
+const JS_PARTIAL_LITERAL_IMPORT_PATTERN =
+  /\b(?:require(?:\.resolve)?|import)\s*\(\s*(['"])(?:(?!\1)[^\\\r\n]|\\.)*\1\s*(?![\s)])/;
+const JS_PATH_CALL_PATTERN = /\bpath\.(join|resolve)\s*\(/g;
+const SAFE_STATIC_SHELL_VALUE = /^[A-Za-z0-9_./~+:@%,=-]*$/;
 const JS_NEW_URL_PATTERN = /\bnew\s+URL\s*\(\s*(['"])([^'"]+)\1\s*,\s*import\.meta\.url\s*\)/g;
 const PY_DYNAMIC_PATTERN = /\b(?:eval|exec|__import__|importlib\.import_module)\s*\(/;
 const PY_MODULE_CHARS_PATTERN = /^[A-Za-z0-9_.]+$/;
@@ -346,6 +349,25 @@ function substituteStaticVars(line: string, vars: ReadonlyMap<string, string>): 
   });
 }
 
+/**
+ * True when the script names `varName` (outside `$VAR` / `${VAR}` reads) only in one assignment.
+ * Reassignment, `read`, `for`, `local`, `printf -v` and `${VAR:=x}` all name it again.
+ */
+function isNamedOnlyByItsAssignment(lines: readonly string[], varName: string): boolean {
+  const bareExport = new RegExp(`^\\s*(?:export|readonly)\\s+${varName}\\s*$`);
+  const naming = new RegExp(
+    `(?<![$\\w{\\r])${varName}(?!\\w)|\\$\\{${varName}:?=|(?<!\\$)\\{${varName}(?!\\w)`,
+    'g',
+  );
+  let count = 0;
+  for (const line of lines) {
+    if (!bareExport.test(line)) {
+      count += line.match(naming)?.length ?? 0;
+    }
+  }
+  return count === 1;
+}
+
 function analyzeShellScript(
   options: AnalyzeScriptOptions,
   text: string,
@@ -355,8 +377,9 @@ function analyzeShellScript(
   const scriptDir = path.dirname(options.sourceFilePath);
   const scriptDirPosix = scriptDir.replace(/\\/g, '/');
   const staticVars = new Map<string, string>();
+  const logicalLines = splitLogicalShellLines(text);
 
-  for (const rawLine of splitLogicalShellLines(text)) {
+  for (const rawLine of logicalLines) {
     const line = normalizeScriptDirExpressions(rawLine, SCRIPT_DIR_PLACEHOLDER).trim();
     if (line === '') {
       continue;
@@ -371,7 +394,13 @@ function analyzeShellScript(
           (rawVal.startsWith('"') && rawVal.endsWith('"')))
           ? rawVal.slice(1, -1)
           : rawVal;
-      staticVars.set(varName, unquoted.replaceAll(SCRIPT_DIR_PLACEHOLDER, scriptDirPosix));
+      // An unsubstituted `$VAR` stays dynamic, so anything but one safe literal fails closed.
+      if (
+        SAFE_STATIC_SHELL_VALUE.test(unquoted.replaceAll(SCRIPT_DIR_PLACEHOLDER, '')) &&
+        isNamedOnlyByItsAssignment(logicalLines, varName)
+      ) {
+        staticVars.set(varName, unquoted.replaceAll(SCRIPT_DIR_PLACEHOLDER, scriptDirPosix));
+      }
       continue;
     }
     const substituted = substituteStaticVars(line, staticVars).replaceAll(
@@ -568,13 +597,7 @@ function inspectJsChildProcessCalls(
         literalArg0.startsWith('../') ||
         path.isAbsolute(literalArg0)
       ) {
-        pushUnique(out, seen, {
-          rawToken: literalArg0,
-          resolvedPath: path.resolve(scriptDir, literalArg0),
-          executesCommands: true,
-          explicit: true,
-          probeExtensions: JS_PROBE_EXTENSIONS,
-        });
+        pushJsModuleRef(options.sourceFilePath, scriptDir, literalArg0, out, seen);
       } else {
         pushUnverifiable(out, seen, options.sourceFilePath, literalArg0, 'dynamic-load');
       }
@@ -647,6 +670,7 @@ function inspectJsPathCalls(
   JS_PATH_CALL_PATTERN.lastIndex = 0;
   let match = JS_PATH_CALL_PATTERN.exec(stripped);
   while (match !== null) {
+    const method = match[1] ?? '';
     const openParenIdx = stripped.indexOf('(', match.index);
     const args = extractBalancedArgs(stripped, openParenIdx, budget);
     if (args === null) {
@@ -687,7 +711,10 @@ function inspectJsPathCalls(
         } else if (segments.some((s) => s !== '')) {
           pushUnique(out, seen, {
             rawToken: segments.join('/'),
-            resolvedPath: path.resolve(scriptDir, ...segments),
+            resolvedPath:
+              method === 'join'
+                ? path.join(scriptDir, ...segments)
+                : path.resolve(scriptDir, ...segments),
             executesCommands: true,
             explicit: true,
           });
@@ -706,6 +733,27 @@ function inspectJsPathCalls(
   }
 }
 
+/** Node picks a directory's entry from its manifest, so a manifest makes the target unverifiable. */
+function pushJsModuleRef(
+  sourceFilePath: string,
+  scriptDir: string,
+  spec: string,
+  out: PulledInReference[],
+  seen: Set<string>,
+): void {
+  const resolvedPath = path.resolve(scriptDir, spec);
+  if (fs.existsSync(path.join(resolvedPath, 'package.json'))) {
+    pushUnverifiable(out, seen, sourceFilePath, spec, 'dynamic-load');
+  }
+  pushUnique(out, seen, {
+    rawToken: spec,
+    resolvedPath,
+    executesCommands: true,
+    explicit: true,
+    probeExtensions: JS_PROBE_EXTENSIONS,
+  });
+}
+
 function analyzeJsScript(
   options: AnalyzeScriptOptions,
   text: string,
@@ -715,7 +763,11 @@ function analyzeJsScript(
   const scriptDir = path.dirname(options.sourceFilePath);
   const stripped = stripJsComments(text);
 
-  if (JS_DYNAMIC_EXEC_PATTERN.test(stripped) || JS_DYNAMIC_IMPORT_PATTERN.test(stripped)) {
+  if (
+    JS_DYNAMIC_EXEC_PATTERN.test(stripped) ||
+    JS_DYNAMIC_IMPORT_PATTERN.test(stripped) ||
+    JS_PARTIAL_LITERAL_IMPORT_PATTERN.test(stripped)
+  ) {
     pushUnverifiable(
       out,
       seen,
@@ -735,14 +787,13 @@ function analyzeJsScript(
         match = pattern.exec(stripped);
         continue;
       }
+      if (spec.includes('\\')) {
+        pushUnverifiable(out, seen, options.sourceFilePath, spec, 'dynamic-load');
+        match = pattern.exec(stripped);
+        continue;
+      }
       if (spec.startsWith('./') || spec.startsWith('../') || path.isAbsolute(spec)) {
-        pushUnique(out, seen, {
-          rawToken: spec,
-          resolvedPath: path.resolve(scriptDir, spec),
-          executesCommands: true,
-          explicit: true,
-          probeExtensions: JS_PROBE_EXTENSIONS,
-        });
+        pushJsModuleRef(options.sourceFilePath, scriptDir, spec, out, seen);
       } else if (spec !== '') {
         pushUnverifiable(out, seen, options.sourceFilePath, spec, 'external-package');
       }
@@ -834,7 +885,7 @@ function parsePythonFromImport(
     return null;
   }
   const imported = afterSpec.slice(6).trim();
-  if (imported === '') {
+  if (!PY_IMPORT_LIST_CHARS_PATTERN.test(imported.replaceAll('*', ' x '))) {
     return null;
   }
   let dotCount = 0;
@@ -1170,6 +1221,65 @@ function inspectPythonProcessCalls(
   }
 }
 
+/**
+ * Split Python source into simple statements, honouring strings, comments, brackets, `\\`
+ * continuations, `;` and one-line suites (`if x: import y`). Returns null if a string never closes.
+ */
+function splitPythonStatements(text: string): string[] | null {
+  const statements: string[] = [];
+  let current = '';
+  let depth = 0;
+  let quote = '';
+  let i = 0;
+  while (i < text.length) {
+    const ch = text.charAt(i);
+    if (ch === '\\') {
+      const width = text.startsWith('\r\n', i + 1) ? 3 : 2;
+      current += quote === '' ? ' ' : '';
+      i += width;
+      continue;
+    }
+    if (quote !== '') {
+      if (text.startsWith(quote, i)) {
+        i += quote.length;
+        quote = '';
+        current += "''";
+      } else if (quote.length === 1 && ch === '\n') {
+        return null;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = text.startsWith(ch.repeat(3), i) ? ch.repeat(3) : ch;
+      i += quote.length;
+      continue;
+    }
+    if (ch === '#') {
+      const eol = text.indexOf('\n', i);
+      i = eol === -1 ? text.length : eol;
+      continue;
+    }
+    if ('([{'.includes(ch)) {
+      depth += 1;
+    } else if (')]}'.includes(ch)) {
+      depth = Math.max(0, depth - 1);
+    }
+    if (depth === 0 && (ch === '\n' || ch === ';' || ch === ':')) {
+      statements.push(current);
+      current = '';
+    } else {
+      current += /\s/.test(ch) ? ' ' : ch;
+    }
+    i += 1;
+  }
+  statements.push(current);
+  return quote === '' ? statements : null;
+}
+
+const PY_IMPORT_STATEMENT_PATTERN = /^(?:import|from)(?![A-Za-z0-9_])/;
+
 function analyzePythonScript(
   options: AnalyzeScriptOptions,
   text: string,
@@ -1194,7 +1304,20 @@ function analyzePythonScript(
     );
   }
 
-  for (const line of cleanedLines) {
+  const markUnparsedImport = (token: string): void => {
+    pushUnverifiable(out, seen, options.sourceFilePath, token, 'dynamic-load');
+  };
+  const statements = splitPythonStatements(text);
+  if (statements === null) {
+    markUnparsedImport(path.basename(options.sourceFilePath));
+  }
+
+  for (const rawStatement of statements ?? cleanedLines) {
+    const statement = rawStatement.trim();
+    if (!PY_IMPORT_STATEMENT_PATTERN.test(statement)) {
+      continue;
+    }
+    const line = statement.replace(/[()]/g, ' ');
     const fromMatch = parsePythonFromImport(line);
     if (fromMatch !== null) {
       const { dots, mod, imported } = fromMatch;
@@ -1255,6 +1378,8 @@ function analyzePythonScript(
           seen,
         );
       }
+    } else {
+      markUnparsedImport(statement);
     }
   }
 

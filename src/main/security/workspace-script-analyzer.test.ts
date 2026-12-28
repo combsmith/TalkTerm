@@ -649,7 +649,7 @@ describe('extractScriptLoadedReferences', () => {
       homeDir,
       collectShellCommandRefs: spyCollector,
     });
-    expect(pyEdge.map((r) => r.resolvedPath)).toEqual([
+    expect(pyEdge.filter((r) => r.unverifiable !== true).map((r) => r.resolvedPath)).toEqual([
       path.resolve(pySubDir, 'submod'),
       path.resolve(pySubDir, 'tabsub'),
       path.resolve(pySubDir, 'sub'),
@@ -659,7 +659,13 @@ describe('extractScriptLoadedReferences', () => {
       path.resolve(pySubDir, 'p3.py'),
       path.resolve(pySubDir, 'p4.py'),
     ]);
-    expect(pyEdge.some((r) => r.unverifiable === true)).toBe(false);
+    // Import statements that cannot be parsed are reported, never silently dropped.
+    expect(pyEdge.filter((r) => r.unverifiable === true).map((r) => r.rawToken)).toEqual([
+      'from .bad-char import x',
+      'from .only_spec',
+      'from . import',
+      'import bad-char',
+    ]);
   });
 
   it('handles shell comments, script-dir assignments, JS child_process literal launches, Python submodule chains, and formatFilePath language override', () => {
@@ -1697,6 +1703,159 @@ describe('extractScriptLoadedReferences', () => {
         refs.map((r) => r.resolvedPath),
         JSON.stringify(body),
       ).toContain(path.resolve(ws, 'after-pid.sh'));
+    }
+  });
+
+  it('fails closed on ambiguous shell vars, partial literal requires, and escaped module specifiers', () => {
+    const ws = path.join(os.tmpdir(), 'talkterm-fail-closed-virtual');
+    const shell = (body: string): PulledInReference[] =>
+      extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'h.sh'),
+        content: Buffer.from(body, 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs,
+      });
+    const js = (body: string): PulledInReference[] =>
+      extractScriptLoadedReferences({
+        sourceFilePath: path.join(ws, 'h.js'),
+        content: Buffer.from(body, 'utf-8'),
+        scanDir: ws,
+        homeDir: ws,
+        collectShellCommandRefs,
+      });
+
+    // Expanded `#` must not become a comment.
+    const hashVar = shell("S='#'\necho $S; . ./worker.sh\n");
+    expect(hashVar.map((r) => r.resolvedPath)).toContain(path.resolve(ws, 'worker.sh'));
+
+    // Any second write to the variable makes a later use unverifiable, never a decoy.
+    for (const body of [
+      'S=./worker.sh\nif false; then\n  S=./safe.sh\nfi\n. "$S"\n',
+      'S=./safe.sh\nS="$1"\n. "$S"\n',
+      'S=./safe.sh\nread -r S\n. "$S"\n',
+      'S=./safe.sh\nfor S in ./*.sh; do . "$S"; done\n',
+      'S=\necho "${S:=./worker.sh}"\n. "$S"\n',
+    ]) {
+      const refs = shell(body);
+      expect(
+        refs.some((r) => r.unverifiable === true && r.reason === 'dynamic-command'),
+        body,
+      ).toBe(true);
+      expect(
+        refs.map((r) => r.resolvedPath),
+        body,
+      ).not.toContain(path.resolve(ws, 'safe.sh'));
+    }
+    const exported = shell('S=./only.sh\nexport S\n. "${S}"\n');
+    expect(exported.map((r) => r.resolvedPath)).toContain(path.resolve(ws, 'only.sh'));
+    expect(exported.some((r) => r.unverifiable === true)).toBe(false);
+
+    // Straight-line single assignment still resolves.
+    const single = shell('S=./only.sh\n. "$S"\n');
+    expect(single.map((r) => r.resolvedPath)).toContain(path.resolve(ws, 'only.sh'));
+    expect(single.some((r) => r.reason === 'dynamic-command')).toBe(false);
+
+    // Partial literal require/import.
+    for (const body of [
+      "const name = 'worker'; require('./' + name + '.js');",
+      "import('./' + name)",
+      "require.resolve('./a' + b)",
+    ]) {
+      expect(
+        js(body).some((r) => r.unverifiable === true && r.reason === 'dynamic-load'),
+        body,
+      ).toBe(true);
+    }
+    expect(js("require( './ok.js' )").some((r) => r.reason === 'dynamic-load')).toBe(false);
+
+    // Escaped module specifiers fail closed.
+    const escaped = js("require('./\\u0077orker.js');\nimport x from './\\x77.js';");
+    expect(escaped.filter((r) => r.reason === 'dynamic-load')).toHaveLength(2);
+    expect(escaped.map((r) => r.resolvedPath)).not.toContain(path.resolve(ws, '\\u0077orker.js'));
+
+    // path.join keeps leading-slash segments under scriptDir; path.resolve does not.
+    const joined = js("path.join(__dirname, '/worker.js');\npath.resolve(__dirname, '/abs/x.js');");
+    expect(joined.map((r) => r.resolvedPath)).toEqual(
+      expect.arrayContaining([path.join(ws, 'worker.js'), path.resolve(ws, '/abs/x.js')]),
+    );
+  });
+
+  it('analyzes whole Python import statements and fails closed on forms it cannot parse', () => {
+    const write = (rel: string): string => {
+      const target = path.join(workspaceDir, rel);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, 'x = 1\n');
+      return target;
+    };
+    const worker = write('worker.py');
+    const member = write('pkg/member.py');
+    write('pkg/__init__.py');
+    const py = (body: string): PulledInReference[] =>
+      extractScriptLoadedReferences({
+        sourceFilePath: path.join(workspaceDir, 'hook.py'),
+        content: Buffer.from(body, 'utf-8'),
+        scanDir: workspaceDir,
+        homeDir,
+        collectShellCommandRefs,
+      });
+
+    for (const [body, expected] of [
+      ['import os; import worker\n', worker],
+      ['if True: import worker\n', worker],
+      ['import os, \\\n  worker\n', worker],
+      ['import os, \\\r\n  worker\r\n', worker],
+      ['from pkg import (  # members\n    member,\n)\n', member],
+      ['x = "#"; import worker\n', worker],
+      ['"""doc; it\'s\n"""\nimport worker\n', worker],
+    ] as const) {
+      const refs = py(body);
+      expect(
+        refs.map((r) => r.resolvedPath),
+        body,
+      ).toContain(expected);
+      expect(
+        refs.some((r) => r.unverifiable === true),
+        body,
+      ).toBe(false);
+    }
+
+    expect(py('"""\nimport missing_pkg\n"""\nfrom_x = 1\nimporter = 2\n')).toEqual([]);
+    for (const body of [
+      'import w\u00f6rker\n',
+      'from pkg import m\u00e9\n',
+      "x = 'open\nimport os\n",
+    ]) {
+      expect(
+        py(body).some((r) => r.unverifiable === true && r.reason === 'dynamic-load'),
+        body,
+      ).toBe(true);
+    }
+  });
+
+  it('marks a required directory with a package.json unverifiable but keeps index fallback', () => {
+    const pkgDir = path.join(workspaceDir, 'pkg');
+    fs.mkdirSync(pkgDir);
+    fs.writeFileSync(path.join(pkgDir, 'index.js'), '');
+    const js = (body: string): PulledInReference[] =>
+      extractScriptLoadedReferences({
+        sourceFilePath: path.join(workspaceDir, 'hook.js'),
+        content: Buffer.from(body, 'utf-8'),
+        scanDir: workspaceDir,
+        homeDir,
+        collectShellCommandRefs,
+      });
+    const bodies = ["require('./pkg')", "child_process.fork('./pkg')"];
+    for (const body of bodies) {
+      const refs = js(body);
+      expect(refs.map((r) => r.resolvedPath)).toContain(pkgDir);
+      expect(refs.some((r) => r.unverifiable === true)).toBe(false);
+    }
+    fs.writeFileSync(path.join(pkgDir, 'package.json'), '{"main":"entry.js"}');
+    for (const body of bodies) {
+      expect(js(body).some((r) => r.unverifiable === true && r.reason === 'dynamic-load')).toBe(
+        true,
+      );
     }
   });
 

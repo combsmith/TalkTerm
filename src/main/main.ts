@@ -6,6 +6,7 @@ import { IPC_CHANNELS } from '../shared/types/domain/ipc-channels';
 import type { AuthMode } from '../shared/types/ports/agent-backend';
 import { AgentMessageRouter } from './agent/agent-message-router';
 import { ClaudeSdkBackend } from './agent/claude-sdk-backend';
+import { findSessionsBoundToWorkspace } from './agent/workspace-sessions';
 import { AgentIPCHandler } from './ipc/agent-ipc-handler';
 import { SessionIPCHandler } from './ipc/session-ipc-handler';
 import { SettingsIPCHandler } from './ipc/settings-ipc-handler';
@@ -312,8 +313,12 @@ function bootstrap(): void {
     (wsPath, assessment) => {
       if (!assessment.settingSources.includes('project')) {
         agentBackend.invalidateWorkspaceTrust(wsPath);
-        for (const session of sessionRepo.findByWorkspace(path.resolve(wsPath))) {
-          writeSessionTrustContext(session.id, null);
+        for (const sessionId of findSessionsBoundToWorkspace(
+          sessionRepo,
+          Object.keys(readSessionTrustContexts()),
+          wsPath,
+        )) {
+          writeSessionTrustContext(sessionId, null);
         }
       }
     },

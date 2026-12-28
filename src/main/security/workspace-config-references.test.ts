@@ -3004,6 +3004,30 @@ describe('extractPulledInReferences', () => {
     );
     expect(explicitScript.map((r) => r.rawToken)).toContain('./scripts/worker.py');
     expect(explicitScript.some((r) => r.reason === 'dynamic-command')).toBe(false);
+
+    // Interpreter option values (e.g. `-W ignore`) are not script operands.
+    for (const cmd of [
+      "printf 'import worker' | python3 -W ignore > log",
+      "printf 'import worker' | python3 -X dev",
+    ]) {
+      expect(
+        collectShellCommandRefs(cmd, WORKSPACE, HOME).some(
+          (r) => r.unverifiable === true && r.reason === 'dynamic-command',
+        ),
+        cmd,
+      ).toBe(true);
+    }
+    const withScript = collectShellCommandRefs(
+      "printf 'x' | python3 -W ignore ./scripts/worker.py",
+      WORKSPACE,
+      HOME,
+    );
+    expect(withScript.some((r) => r.reason === 'dynamic-command')).toBe(false);
+    expect(
+      collectShellCommandRefs("printf 'x' | python3 -u ./scripts/worker.py", WORKSPACE, HOME).some(
+        (r) => r.reason === 'dynamic-command',
+      ),
+    ).toBe(false);
   });
 
   it('treats $$ and other special parameters as literal before { and splits only on POSIX blanks', () => {

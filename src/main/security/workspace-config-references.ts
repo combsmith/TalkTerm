@@ -802,15 +802,24 @@ function extractParameterDefaultValues(expandableText: string): string[] {
   return defaults;
 }
 
-function hasNonRedirectInterpreterOperand(tokens: readonly ShellWord[], startIdx: number): boolean {
+function hasNonRedirectInterpreterOperand(
+  tokens: readonly ShellWord[],
+  startIdx: number,
+  binaryBase: string,
+): boolean {
+  let prev = '';
   for (let j = startIdx; j < tokens.length; j += 1) {
     const next = tokens[j];
     if (next === undefined || next.isCommandPosition) {
       break;
     }
-    if (!next.isRedirectTarget && !next.text.startsWith('-')) {
+    if (next.isRedirectTarget) {
+      continue;
+    }
+    if (!next.text.startsWith('-') && !isPotentialFlagValue(binaryBase, prev)) {
       return true;
     }
+    prev = next.text;
   }
   return false;
 }
@@ -993,7 +1002,7 @@ function collectCommandReferencesInternal(
       if (
         pipePending &&
         isPipeSinkInterpreter(baseLowerNoExt) &&
-        !hasNonRedirectInterpreterOperand(tokens, i + 1)
+        !hasNonRedirectInterpreterOperand(tokens, i + 1, baseLowerNoExt)
       ) {
         pushUnverifiable(out, seen, primaryBaseDir, candidate, 'dynamic-command');
       }

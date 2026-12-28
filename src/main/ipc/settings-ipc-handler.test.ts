@@ -284,6 +284,34 @@ describe('SettingsIPCHandler', () => {
     await expect(openDialog?.({})).resolves.toEqual([]);
   });
 
+  it('does not report a trust change when Trust is refused', () => {
+    const refused: WorkspaceTrustAssessment = {
+      workspacePath: '/tmp/ws',
+      requiresPrompt: true,
+      decision: 'ignore',
+      settingSources: [],
+      snapshotSha256: 'snap-new',
+      findings: [],
+    };
+    const onTrustChanged = vi.fn();
+    const handler = new SettingsIPCHandler(
+      createMockKeyManager(),
+      new InMemoryConfigStore(),
+      undefined,
+      undefined,
+      undefined,
+      { assess: vi.fn(), recordDecision: vi.fn().mockReturnValue(refused) },
+      onTrustChanged,
+    );
+    handler.register(ipcMain);
+    const setTrust = handlers.get(IPC_CHANNELS.WORKSPACE_SET_TRUST);
+
+    expect(setTrust?.({}, '/tmp/ws', 'trust', undefined, 'snap-old')).toEqual(refused);
+    expect(onTrustChanged).not.toHaveBeenCalled();
+    setTrust?.({}, '/tmp/ws', 'ignore');
+    expect(onTrustChanged).toHaveBeenCalledWith('/tmp/ws', refused);
+  });
+
   it('registers workspace trust channels and validates inputs', () => {
     const assessment: WorkspaceTrustAssessment = {
       workspacePath: '/tmp/ws',
@@ -295,7 +323,11 @@ describe('SettingsIPCHandler', () => {
     };
     const trustScanner = {
       assess: vi.fn().mockReturnValue(assessment),
-      recordDecision: vi.fn().mockReturnValue({ ...assessment, requiresPrompt: false }),
+      recordDecision: vi.fn((_path: string, decision: 'trust' | 'ignore') => ({
+        ...assessment,
+        requiresPrompt: false,
+        decision,
+      })),
     };
 
     const onTrustChanged = vi.fn();
@@ -320,10 +352,12 @@ describe('SettingsIPCHandler', () => {
     expect(setTrust?.({}, '/tmp/ws', 'trust', undefined, 'snap-123')).toEqual({
       ...assessment,
       requiresPrompt: false,
+      decision: 'trust',
     });
     expect(onTrustChanged).toHaveBeenCalledWith('/tmp/ws', {
       ...assessment,
       requiresPrompt: false,
+      decision: 'trust',
     });
     expect(trustScanner.recordDecision).toHaveBeenCalledWith(
       '/tmp/ws',
@@ -334,6 +368,7 @@ describe('SettingsIPCHandler', () => {
     expect(setTrust?.({}, '/tmp/ws', 'trust', 'session-99', 'snap-123')).toEqual({
       ...assessment,
       requiresPrompt: false,
+      decision: 'trust',
     });
     expect(trustScanner.recordDecision).toHaveBeenCalledWith(
       '/tmp/ws',

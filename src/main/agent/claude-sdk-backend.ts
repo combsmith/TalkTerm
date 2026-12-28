@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import {
@@ -19,6 +18,7 @@ import type {
 } from '../../shared/types/ports/agent-backend';
 import type { AuditRepository } from '../../shared/types/ports/audit-repository';
 import { isReadWithinWorkspace, READ_ONLY_TOOLS, readContextFile } from './workspace-files';
+import { tryRealpath } from './workspace-sessions';
 
 /**
  * Subset of the SDK module we actually use.
@@ -127,14 +127,6 @@ interface PendingQuestion {
 
 const AUDIT_BLOCKED_MESSAGE = 'Audit logging failed; action blocked for safety.';
 const CREDENTIAL_EXPIRY_WARNING_MS = 72 * 60 * 60 * 1000;
-
-function tryRealpath(targetPath: string): string {
-  try {
-    return fs.realpathSync(targetPath);
-  } catch {
-    return path.resolve(targetPath);
-  }
-}
 
 function isSameOrWithin(parentDir: string, candidateDir: string): boolean {
   const rel = path.relative(tryRealpath(parentDir), tryRealpath(candidateDir));
@@ -533,12 +525,15 @@ export class ClaudeSdkBackend implements AgentBackend {
     });
   }
 
-  /** Clear cached/persisted SDK session state and abort pending/active work for a workspace. */
+  /**
+   * Clear cached/persisted SDK session state and abort pending/active work for a workspace.
+   * Nested workspaces hold their own trust decision, so only an exact match is affected.
+   */
   invalidateWorkspaceTrust(workspacePath: string): void {
     const target = tryRealpath(workspacePath);
     const revokedSessions = new Set<string>();
     for (const [sessionId, boundWorkspace] of this.sessionWorkspaces.entries()) {
-      if (boundWorkspace === target || isSameOrWithin(target, boundWorkspace)) {
+      if (boundWorkspace === target) {
         revokedSessions.add(sessionId);
         this.sdkSessionIds.delete(sessionId);
         this.sdkSessionFingerprints.delete(sessionId);
