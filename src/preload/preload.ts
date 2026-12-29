@@ -55,12 +55,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke(IPC_CHANNELS.SETTINGS_GET_AUTH_MODE) as Promise<
       'api-key' | 'claude-subscription'
     >,
+  getSetting: (key: string): Promise<unknown> =>
+    ipcRenderer.invoke(IPC_CHANNELS.SETTINGS_GET, key) as Promise<unknown>,
+  setSetting: (key: string, value: unknown): Promise<void> =>
+    ipcRenderer.invoke(IPC_CHANNELS.SETTINGS_SET, key, value) as Promise<void>,
 
   // Profile
   getProfile: (): Promise<unknown> =>
     ipcRenderer.invoke(IPC_CHANNELS.PROFILE_GET) as Promise<unknown>,
-  setProfile: (name: string): Promise<void> =>
-    ipcRenderer.invoke(IPC_CHANNELS.PROFILE_SET, name) as Promise<void>,
+  setProfile: (name: string, role?: string): Promise<void> =>
+    role !== undefined
+      ? (ipcRenderer.invoke(IPC_CHANNELS.PROFILE_SET, name, role) as Promise<void>)
+      : (ipcRenderer.invoke(IPC_CHANNELS.PROFILE_SET, name) as Promise<void>),
 
   // Avatar
   getAvatarRoster: (): Promise<unknown> =>

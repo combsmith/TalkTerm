@@ -160,8 +160,12 @@ test.describe('FR1/FR5: Avatar Selection', () => {
     await expect(page.getByText(/friendly AI project partner/i)).toBeVisible();
   });
 
-  test('can select a persona and advance to session greeting', async ({ page }) => {
+  test('can select a persona and advance through guided tutorial to session greeting', async ({
+    page,
+  }) => {
     await page.getByRole('button', { name: /select mary/i }).click();
+    await expect(page.getByRole('button', { name: /skip tutorial/i })).toBeVisible();
+    await page.getByRole('button', { name: /skip tutorial/i }).click();
     await expect(page.getByRole('heading', { level: 1, name: /hey/i })).toBeVisible();
   });
 });
@@ -227,6 +231,7 @@ test.describe('FR33: Session Greeting', () => {
       page.getByRole('heading', { level: 1, name: /choose your team member/i }),
     ).toBeVisible();
     await page.getByRole('button', { name: /select mary/i }).click();
+    await page.getByRole('button', { name: /skip tutorial/i }).click();
   });
 
   test('greeting shows the user name', async ({ page }) => {
@@ -269,9 +274,83 @@ test.describe('Full Setup Flow Journey', () => {
     ).toBeVisible();
     await page.getByRole('button', { name: /select mary/i }).click();
 
+    // Step 4b: Guided Tutorial auto-launches -> Skip exits to Greeting
+    await expect(page.getByRole('button', { name: /skip tutorial/i })).toBeVisible();
+    await page.getByRole('button', { name: /skip tutorial/i }).click();
+
     // Step 5: Greeting
     await expect(page.getByRole('heading', { level: 1, name: /hey endtoenduser/i })).toBeVisible();
     await expect(page.getByText(/what are you working on today/i)).toBeVisible();
+  });
+
+  test('completes optional role selection and all 5 guided tutorial steps to persisted artifact in ConversationView', async ({
+    page,
+  }) => {
+    await page.goto('/');
+
+    // Setup: API key -> Profile with optional role -> Workspace skip -> Avatar
+    await page.getByRole('button', { name: /anthropic api key/i }).click();
+    await page.getByPlaceholder('sk-ant-api03-...').fill('sk-ant-api03-valid-key-here');
+    await page.getByRole('button', { name: /validate api key/i }).click();
+    await expect(
+      page.getByRole('heading', { level: 1, name: /what should i call you/i }),
+    ).toBeVisible({ timeout: 5000 });
+
+    await page.getByPlaceholder('Your name').fill('Maya');
+    await page
+      .getByRole('combobox', { name: /your role \(optional\)/i })
+      .selectOption('business-analyst');
+    await page.getByRole('button', { name: /continue/i }).click();
+
+    await expect(page.getByRole('heading', { level: 1, name: /connect a project/i })).toBeVisible();
+    await page.getByRole('button', { name: /skip/i }).click();
+
+    await expect(
+      page.getByRole('heading', { level: 1, name: /choose your team member/i }),
+    ).toBeVisible();
+    await page.getByRole('button', { name: /select mary/i }).click();
+
+    // Tutorial Step 1: Intro (Continue)
+    await expect(page.getByText(/step 1 of 5/i)).toBeVisible();
+    await page.getByRole('button', { name: /continue/i }).click();
+
+    // Tutorial Step 2: Voice fallback -> text input
+    await expect(page.getByText(/step 2 of 5/i)).toBeVisible();
+    await page.getByRole('button', { name: /no mic\? type instead/i }).click();
+    await expect(page.getByText(/type your reply below instead of speaking/i)).toBeVisible();
+    const tutorialInput = page.getByPlaceholder(/speak to Mary/i);
+    await tutorialInput.fill('Q3 revenue drivers');
+    await tutorialInput.press('Enter');
+
+    // Tutorial Step 3: Role-specific ActionCard selection
+    await expect(page.getByText(/step 3 of 5/i)).toBeVisible();
+    await page.getByRole('option', { name: /Executive Summary/i }).click();
+
+    // Tutorial Step 4: Brainstorm generating persisted 3-item starter artifact
+    await expect(page.getByText(/step 4 of 5/i)).toBeVisible();
+    await tutorialInput.fill('Margin trends');
+    await tutorialInput.press('Enter');
+
+    // Tutorial Step 5: Wrap-up (Continue)
+    await expect(page.getByText(/step 5 of 5/i)).toBeVisible();
+    await page.getByRole('button', { name: /continue/i }).click();
+
+    // Auto-advances through SessionGreeting into real ConversationView
+    await expect(page.getByRole('heading', { level: 1, name: /hey maya/i })).toBeVisible();
+    await expect(page.getByRole('button', { name: /action history/i })).toBeVisible({
+      timeout: 6000,
+    });
+
+    // Persisted 3-item artifact appears inside OutputPanel (clustered-cards)
+    await expect(page.getByText('Ideas')).toBeVisible();
+    await page.getByRole('button', { name: /Stakeholder Briefing Checklist/i }).click();
+    await expect(page.getByText('Margin trends')).toBeVisible();
+    await expect(
+      page.getByText('Flag the top two risks affecting next-quarter forecast'),
+    ).toBeVisible();
+    await expect(
+      page.getByText('Assign one owner and due date to each recommendation'),
+    ).toBeVisible();
   });
 });
 

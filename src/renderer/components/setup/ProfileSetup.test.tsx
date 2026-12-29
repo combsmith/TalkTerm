@@ -56,4 +56,26 @@ describe('ProfileSetup', () => {
     await user.keyboard('{Enter}');
     expect(onComplete).not.toHaveBeenCalled();
   });
+
+  it('renders an optional role selector defaulting to Skip for now', () => {
+    render(<ProfileSetup onComplete={vi.fn()} />);
+    const roleSelect = screen.getByRole('combobox', { name: /your role \(optional\)/i });
+    expect(roleSelect).toHaveValue('');
+    expect(screen.getByRole('option', { name: /skip for now/i })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: /business analyst/i })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: /software engineer/i })).toBeInTheDocument();
+  });
+
+  it('passes selected role as second argument only when explicitly chosen', async () => {
+    const onComplete = vi.fn();
+    const user = userEvent.setup();
+    render(<ProfileSetup onComplete={onComplete} />);
+    await user.type(screen.getByPlaceholderText(/your name/i), 'Jordan');
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: /your role \(optional\)/i }),
+      'product-manager',
+    );
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+    expect(onComplete).toHaveBeenCalledWith('Jordan', 'product-manager');
+  });
 });

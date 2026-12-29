@@ -9,9 +9,12 @@ let adminCheckCallback: ((result: AdminCheckResult) => void) | null = null;
 const mockRetryAdminCheck = vi.fn();
 const mockQuitApp = vi.fn();
 
+let mockSettings = new Map<string, unknown>();
+
 beforeEach(() => {
   vi.clearAllMocks();
   adminCheckCallback = null;
+  mockSettings = new Map<string, unknown>();
 
   Object.defineProperty(window, 'electronAPI', {
     value: {
@@ -28,6 +31,11 @@ beforeEach(() => {
       getKeyState: vi.fn().mockResolvedValue('valid'),
       setAuthMode: vi.fn().mockResolvedValue(undefined),
       getAuthMode: vi.fn().mockResolvedValue('api-key'),
+      getSetting: vi.fn((key: string) => Promise.resolve(mockSettings.get(key))),
+      setSetting: vi.fn((key: string, value: unknown) => {
+        mockSettings.set(key, value);
+        return Promise.resolve();
+      }),
       getProfile: vi.fn().mockResolvedValue(null),
       setProfile: vi.fn().mockResolvedValue(undefined),
       selectAvatar: vi.fn().mockResolvedValue(undefined),
@@ -79,7 +87,19 @@ beforeEach(() => {
     configurable: true,
   });
 
-  // Mock speechSynthesis
+  // Mock speechSynthesis and SpeechSynthesisUtterance
+  vi.stubGlobal(
+    'SpeechSynthesisUtterance',
+    class {
+      text = '';
+      voice: unknown = null;
+      onend: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(text: string) {
+        this.text = text;
+      }
+    },
+  );
   Object.defineProperty(window, 'speechSynthesis', {
     value: {
       getVoices: vi.fn().mockReturnValue([]),
@@ -246,6 +266,10 @@ describe('App', () => {
     );
     await user.click(selectMaryBtn);
 
+    // 4b. First-launch tutorial auto-launches -> Skip tutorial exits to greeting
+    await user.click(await screen.findByRole('button', { name: /skip tutorial/i }));
+    expect(window.electronAPI.setSetting).toHaveBeenCalledWith('tutorialSeen', true);
+
     // 5. Greeting phase -> resume incomplete session
     await user.click(await screen.findByText('/projects/test'));
 
@@ -272,6 +296,9 @@ describe('App', () => {
 
     // Avatar selection
     await user.click(screen.getByRole('button', { name: /select mary/i }));
+
+    // Skip guided tutorial to reach greeting
+    await user.click(await screen.findByRole('button', { name: /skip tutorial/i }));
 
     // Auto-advances from greeting (no incomplete sessions) and shows error when startSession rejects
     const retryBtn = await screen.findByRole(
@@ -439,10 +466,522 @@ describe('App', () => {
     );
     await user.click(selectJohnBtn);
 
+    // Skip guided tutorial to reach greeting -> conversation
+    await user.click(await screen.findByRole('button', { name: /skip tutorial/i }));
+
     expect(
       await screen.findByPlaceholderText(/speak to John/i, {}, { timeout: 3000 }),
     ).toBeInTheDocument();
     expect(screen.getByText(/I'm John, your BMAD Product Manager/i)).toBeInTheDocument();
     expect(window.electronAPI.selectAvatar).toHaveBeenCalledWith('john');
+  });
+
+  it('completes first-launch tutorial with role variant, persists artifact, and shows it in ConversationView', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    passAdminCheck();
+
+    await user.click(screen.getByText(/Claude Pro \/ Max Subscription/));
+    await user.type(screen.getByPlaceholderText(/your name/i), 'Maya');
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: /your role \(optional\)/i }),
+      'business-analyst',
+    );
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+    expect(window.electronAPI.setProfile).toHaveBeenCalledWith('Maya', 'business-analyst');
+
+    await user.click(screen.getByRole('button', { name: /skip/i }));
+    await user.click(screen.getByRole('button', { name: /select mary/i }));
+
+    // Tutorial auto-launches with business-analyst content
+    expect(await screen.findByText(/step 1 of 5/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+
+    // Step 2: voice fallback to text
+    await user.click(screen.getByRole('button', { name: /no mic\? type instead/i }));
+    await user.type(screen.getByPlaceholderText(/speak to Mary/i), 'Q3 revenue drivers{Enter}');
+
+    // Step 3: ActionCard
+    expect(await screen.findByText(/step 3 of 5/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('option', { name: /Executive Summary/i }));
+
+    // Step 4: Brainstorm creating 3-item artifact
+    expect(await screen.findByText(/step 4 of 5/i)).toBeInTheDocument();
+    await user.type(screen.getByPlaceholderText(/speak to Mary/i), 'Margin trends{Enter}');
+
+    // Step 5: Complete tutorial
+    expect(await screen.findByText(/step 5 of 5/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+
+    await waitFor(() => {
+      expect(window.electronAPI.setSetting).toHaveBeenCalledWith('tutorialSeen', true);
+      expect(window.electronAPI.setSetting).toHaveBeenCalledWith(
+        'tutorialArtifact',
+        expect.objectContaining({
+          title: 'Stakeholder Briefing Checklist',
+        }),
+      );
+    });
+
+    // Greeting -> ConversationView displays persisted artifact in OutputPanel
+    expect(
+      await screen.findByPlaceholderText(/speak to Mary/i, {}, { timeout: 3500 }),
+    ).toBeInTheDocument();
+    expect(await screen.findByText('Ideas')).toBeInTheDocument();
+    await user.click(
+      await screen.findByRole('button', { name: /Stakeholder Briefing Checklist/i }),
+    );
+    expect(screen.getByText('Margin trends')).toBeInTheDocument();
+  });
+
+  it('skips tutorial when tutorialAutoLaunchEnabled is false and allows replay without clearing tutorialSeen', async () => {
+    mockSettings.set('tutorialAutoLaunchEnabled', false);
+    const user = userEvent.setup();
+    render(<App />);
+    passAdminCheck();
+
+    await user.click(screen.getByText(/Claude Pro \/ Max Subscription/));
+    await user.type(screen.getByPlaceholderText(/your name/i), 'Pat');
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+    await user.click(screen.getByRole('button', { name: /skip/i }));
+    await user.click(screen.getByRole('button', { name: /select mary/i }));
+
+    // Bypasses tutorial directly to greeting
+    expect(await screen.findByText(/Hey Pat!/i)).toBeInTheDocument();
+    expect(screen.queryByText(/step 1 of 5/i)).not.toBeInTheDocument();
+
+    // Replay tutorial from greeting without clearing tutorialSeen
+    mockSettings.set('tutorialSeen', true);
+    await user.click(screen.getByRole('button', { name: /replay tutorial/i }));
+    expect(await screen.findByText(/step 1 of 5/i)).toBeInTheDocument();
+    expect(window.electronAPI.setSetting).not.toHaveBeenCalledWith('tutorialSeen', false);
+
+    // Skipping returns to greeting
+    await user.click(screen.getByRole('button', { name: /skip tutorial/i }));
+    expect(await screen.findByText(/Hey Pat!/i)).toBeInTheDocument();
+  });
+
+  it('opens onboarding metrics and replays tutorial from ConversationView for returning users', async () => {
+    const user = userEvent.setup();
+    mockSettings.set('tutorialSeen', true);
+    mockSettings.set('firstLaunchAt', '2026-12-20T00:00:00.000Z');
+    mockSettings.set('tutorialArtifact', {
+      title: 'Saved Plan',
+      items: ['One', 'Two', 'Three'],
+      createdAt: '2026-12-20T00:01:00.000Z',
+    });
+    mockSettings.set('tutorialTelemetryEvents', [
+      {
+        eventName: 'tutorial_started',
+        userId: 'ReturningBob',
+        timestamp: '2026-12-20T00:00:05.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+      },
+      { invalid: true },
+    ]);
+    vi.mocked(window.electronAPI.assessLaunchState).mockResolvedValue({
+      apiKeyValid: true,
+      profileComplete: true,
+      avatarSelected: true,
+      workspaceSelected: true,
+      workspacePath: '/saved/workspace',
+    });
+    vi.mocked(window.electronAPI.getProfile).mockResolvedValue({
+      name: 'ReturningBob',
+      avatarPersonaId: 'mary',
+      role: 'designer',
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    });
+    vi.mocked(window.electronAPI.getIncompleteSessions).mockResolvedValue([
+      { id: 'prev-1', workspacePath: '/saved/workspace', updatedAt: '2026-12-20T00:00:00Z' },
+    ]);
+
+    render(<App />);
+    passAdminCheck();
+
+    await user.click(await screen.findByRole('button', { name: /start new session/i }));
+    expect(await screen.findByPlaceholderText(/speak to Mary/i)).toBeInTheDocument();
+
+    // Emits first_real_workflow_started non-blockingly when starting normal session
+    await waitFor(() => {
+      const persisted = mockSettings.get('tutorialTelemetryEvents') as Array<{ eventName: string }>;
+      expect(persisted.some((e) => e.eventName === 'first_real_workflow_started')).toBe(true);
+    });
+
+    // Saved artifact appears in OutputPanel
+    expect(screen.getByText('Saved Plan')).toBeInTheDocument();
+
+    // Open onboarding metrics modal
+    await user.click(screen.getByRole('button', { name: /onboarding metrics/i }));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /^close$/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Replay from ConversationView uses saved role (designer) and returns to conversation on skip
+    await user.click(screen.getByRole('button', { name: /replay tutorial/i }));
+    expect(await screen.findByText(/step 1 of 5/i)).toBeInTheDocument();
+    expect(window.electronAPI.setSetting).not.toHaveBeenCalledWith('tutorialSeen', false);
+    await user.click(screen.getByRole('button', { name: /skip tutorial/i }));
+    expect(await screen.findByPlaceholderText(/speak to Mary/i)).toBeInTheDocument();
+  });
+
+  it('guards missing getSetting and setSetting cleanly on older preload mocks', async () => {
+    delete (window.electronAPI as { getSetting?: unknown }).getSetting;
+    delete (window.electronAPI as { setSetting?: unknown }).setSetting;
+    vi.mocked(window.electronAPI.assessLaunchState).mockResolvedValue({
+      apiKeyValid: true,
+      profileComplete: true,
+      avatarSelected: true,
+      workspaceSelected: true,
+      workspacePath: '/saved/workspace',
+    });
+    vi.mocked(window.electronAPI.getProfile).mockResolvedValue({
+      name: 'Grace',
+      avatarPersonaId: 'mary',
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    });
+
+    render(<App />);
+    passAdminCheck();
+    expect(await screen.findByText(/Hey Grace/i)).toBeInTheDocument();
+  });
+
+  // Finding #1 — Runtime validation of persisted telemetry events
+  it('validates persisted telemetry eventName, cohort, and stepIndex at runtime', async () => {
+    const user = userEvent.setup();
+    mockSettings.set('tutorialSeen', true);
+    mockSettings.set('tutorialTelemetryEvents', [
+      {
+        eventName: 'tutorial_started',
+        userId: 'ValidUser',
+        timestamp: '2026-12-20T00:00:01.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+      },
+      {
+        eventName: 'not_a_real_event',
+        userId: 'BadEvent',
+        timestamp: '2026-12-20T00:00:02.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+      },
+      {
+        eventName: 'toString',
+        userId: 'ProtoKey',
+        timestamp: '2026-12-20T00:00:03.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+      },
+      {
+        eventName: 'tutorial_started',
+        userId: 'BadCohort',
+        timestamp: '2026-12-20T00:00:04.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'unexpected-cohort',
+      },
+      {
+        eventName: 'step_completed',
+        userId: 'ValidUser',
+        timestamp: '2026-12-20T00:00:05.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+        stepIndex: 2,
+      },
+      {
+        eventName: 'step_completed',
+        userId: 'BadStepNeg',
+        timestamp: '2026-12-20T00:00:06.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+        stepIndex: -1,
+      },
+      {
+        eventName: 'step_completed',
+        userId: 'BadStepFloat',
+        timestamp: '2026-12-20T00:00:07.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+        stepIndex: 1.5,
+      },
+      {
+        eventName: 'step_completed',
+        userId: 'BadStepType',
+        timestamp: '2026-12-20T00:00:08.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+        stepIndex: '2',
+      },
+    ]);
+    vi.mocked(window.electronAPI.assessLaunchState).mockResolvedValue({
+      apiKeyValid: true,
+      profileComplete: true,
+      avatarSelected: true,
+      workspaceSelected: true,
+      workspacePath: '/saved/workspace',
+    });
+    vi.mocked(window.electronAPI.getProfile).mockResolvedValue({
+      name: 'ValidUser',
+      avatarPersonaId: 'mary',
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    });
+    vi.mocked(window.electronAPI.getIncompleteSessions).mockResolvedValue([
+      { id: 'prev-1', workspacePath: '/saved/workspace', updatedAt: '2026-12-20T00:00:00Z' },
+    ]);
+
+    render(<App />);
+    passAdminCheck();
+    await user.click(await screen.findByRole('button', { name: /start new session/i }));
+
+    await waitFor(() => {
+      const persisted = mockSettings.get('tutorialTelemetryEvents') as Array<{
+        eventName: string;
+        userId: string;
+        stepIndex?: number;
+      }>;
+      expect(persisted).toHaveLength(3);
+      expect(persisted.map((e) => `${e.eventName}:${e.userId}`)).toEqual([
+        'tutorial_started:ValidUser',
+        'step_completed:ValidUser',
+        'first_real_workflow_started:ValidUser',
+      ]);
+      expect(persisted[1]?.stepIndex).toBe(2);
+    });
+  });
+
+  // Finding #2 — Session IPC race guard when replaying tutorial during in-flight start/resume
+  it('ignores in-flight startSession completion when user clicks Replay tutorial', async () => {
+    const user = userEvent.setup();
+    let resolveStart: ((id: string) => void) | null = null;
+    vi.mocked(window.electronAPI.startSession).mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+    mockSettings.set('tutorialSeen', true);
+    vi.mocked(window.electronAPI.assessLaunchState).mockResolvedValue({
+      apiKeyValid: true,
+      profileComplete: true,
+      avatarSelected: true,
+      workspaceSelected: true,
+      workspacePath: '/saved/workspace',
+    });
+    vi.mocked(window.electronAPI.getProfile).mockResolvedValue({
+      name: 'RaceUser',
+      avatarPersonaId: 'mary',
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    });
+    vi.mocked(window.electronAPI.getIncompleteSessions).mockResolvedValue([
+      { id: 'prev-1', workspacePath: '/saved/workspace', updatedAt: '2026-12-20T00:00:00Z' },
+    ]);
+
+    render(<App />);
+    passAdminCheck();
+
+    await user.click(await screen.findByRole('button', { name: /start new session/i }));
+    await user.click(screen.getByRole('button', { name: /replay tutorial/i }));
+    expect(await screen.findByText(/step 1 of 5/i)).toBeInTheDocument();
+
+    // Resolve the stale startSession IPC while user is in tutorial
+    await act(async () => {
+      resolveStart?.('stale-session-id');
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText(/step 1 of 5/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /action history/i })).not.toBeInTheDocument();
+    expect(mockSettings.get('tutorialTelemetryEvents')).toBeUndefined();
+  });
+
+  it('ignores in-flight resumeSession completion when user clicks Replay tutorial', async () => {
+    const user = userEvent.setup();
+    let resolveResume: (() => void) | null = null;
+    vi.mocked(window.electronAPI.resumeSession).mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveResume = resolve;
+        }),
+    );
+    mockSettings.set('tutorialSeen', true);
+    vi.mocked(window.electronAPI.assessLaunchState).mockResolvedValue({
+      apiKeyValid: true,
+      profileComplete: true,
+      avatarSelected: true,
+      workspaceSelected: true,
+      workspacePath: '/saved/workspace',
+    });
+    vi.mocked(window.electronAPI.getProfile).mockResolvedValue({
+      name: 'ResumeRaceUser',
+      avatarPersonaId: 'mary',
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    });
+    vi.mocked(window.electronAPI.getIncompleteSessions).mockResolvedValue([
+      { id: 'prev-1', workspacePath: '/saved/workspace', updatedAt: '2026-12-20T00:00:00Z' },
+    ]);
+
+    render(<App />);
+    passAdminCheck();
+
+    await user.click(await screen.findByText('/saved/workspace'));
+    await user.click(screen.getByRole('button', { name: /replay tutorial/i }));
+    expect(await screen.findByText(/step 1 of 5/i)).toBeInTheDocument();
+
+    await act(async () => {
+      resolveResume?.();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText(/step 1 of 5/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /action history/i })).not.toBeInTheDocument();
+    expect(mockSettings.get('tutorialTelemetryEvents')).toBeUndefined();
+  });
+
+  // Finding #6 — Suppress telemetry and tutorialSeen mutation on manual replay, keep cohort stable, dedupe, and cap at 500
+  it('suppresses telemetry and does not mutate tutorialSeen or cohort during manual replay', async () => {
+    mockSettings.set('tutorialAutoLaunchEnabled', false);
+    const user = userEvent.setup();
+    render(<App />);
+    passAdminCheck();
+
+    await user.click(screen.getByText(/Claude Pro \/ Max Subscription/));
+    await user.type(screen.getByPlaceholderText(/your name/i), 'OptOutUser');
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+    await user.click(screen.getByRole('button', { name: /skip/i }));
+    await user.click(screen.getByRole('button', { name: /select mary/i }));
+
+    // Bypasses tutorial straight to greeting
+    expect(await screen.findByText(/Hey OptOutUser!/i)).toBeInTheDocument();
+
+    // Manually replay and complete all 5 steps
+    await user.click(screen.getByRole('button', { name: /replay tutorial/i }));
+    expect(await screen.findByText(/step 1 of 5/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+    await user.click(screen.getByRole('button', { name: /no mic\? type instead/i }));
+    await user.type(screen.getByPlaceholderText(/speak to Mary/i), 'Draft notes{Enter}');
+    await user.click(await screen.findByRole('option', { name: /Quick Summary/i }));
+    await user.type(screen.getByPlaceholderText(/speak to Mary/i), 'Focus item{Enter}');
+    await user.click(await screen.findByRole('button', { name: /continue/i }));
+
+    // Returned to greeting; tutorialSeen was never written and no tutorial funnel telemetry was emitted
+    expect(await screen.findByText(/Hey OptOutUser!/i)).toBeInTheDocument();
+    expect(window.electronAPI.setSetting).not.toHaveBeenCalledWith('tutorialSeen', true);
+    expect(window.electronAPI.setSetting).not.toHaveBeenCalledWith('tutorialSeen', false);
+    // Only the baseline user's arrival is recorded, once, even though the greeting was shown twice.
+    expect(mockSettings.get('tutorialTelemetryEvents')).toEqual([
+      expect.objectContaining({
+        eventName: 'greeting_reached',
+        userId: 'OptOutUser',
+        cohort: 'pre-onboarding-baseline',
+      }),
+    ]);
+
+    // When greeting auto-advances to real conversation, cohort is pre-onboarding-baseline (onboarding did not auto-run)
+    await waitFor(
+      () => {
+        const persisted = mockSettings.get('tutorialTelemetryEvents') as
+          | Array<{ eventName: string; cohort: string }>
+          | undefined;
+        expect(persisted).toBeDefined();
+        expect(persisted).toHaveLength(2);
+        expect(persisted?.[1]?.eventName).toBe('first_real_workflow_started');
+        expect(persisted?.[1]?.cohort).toBe('pre-onboarding-baseline');
+      },
+      { timeout: 3500 },
+    );
+  });
+
+  it('deduplicates first_real_workflow_started per user and caps persisted telemetry at 500 events', async () => {
+    const user = userEvent.setup();
+    mockSettings.set('tutorialSeen', true);
+    const existingEvents = Array.from({ length: 500 }, (_, i) => ({
+      eventName: 'tutorial_started' as const,
+      userId: i === 0 ? 'OldestUser' : `User${String(i)}`,
+      timestamp: '2026-12-20T00:00:00.000Z',
+      firstLaunchAt: '2026-12-20T00:00:00.000Z',
+      cohort: 'guided-onboarding' as const,
+    }));
+    existingEvents[499] = {
+      eventName: 'tutorial_started',
+      userId: 'AlreadyStartedUser',
+      timestamp: '2026-12-20T00:00:00.000Z',
+      firstLaunchAt: '2026-12-20T00:00:00.000Z',
+      cohort: 'guided-onboarding',
+    };
+    mockSettings.set('tutorialTelemetryEvents', [
+      ...existingEvents.slice(0, 499),
+      {
+        eventName: 'first_real_workflow_started',
+        userId: 'AlreadyStartedUser',
+        timestamp: '2026-12-20T00:00:05.000Z',
+        firstLaunchAt: '2026-12-20T00:00:00.000Z',
+        cohort: 'guided-onboarding',
+      },
+    ]);
+    vi.mocked(window.electronAPI.assessLaunchState).mockResolvedValue({
+      apiKeyValid: true,
+      profileComplete: true,
+      avatarSelected: true,
+      workspaceSelected: true,
+      workspacePath: '/saved/workspace',
+    });
+    vi.mocked(window.electronAPI.getProfile).mockResolvedValue({
+      name: 'AlreadyStartedUser',
+      avatarPersonaId: 'mary',
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    });
+    vi.mocked(window.electronAPI.getIncompleteSessions).mockResolvedValue([
+      { id: 'prev-1', workspacePath: '/saved/workspace', updatedAt: '2026-12-20T00:00:00Z' },
+    ]);
+
+    const { unmount } = render(<App />);
+    passAdminCheck();
+    await user.click(await screen.findByRole('button', { name: /start new session/i }));
+    expect(await screen.findByPlaceholderText(/speak to Mary/i)).toBeInTheDocument();
+
+    // Wait a tick for non-blocking telemetry sink
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const afterDedupe = mockSettings.get('tutorialTelemetryEvents') as Array<{
+      eventName: string;
+      userId: string;
+    }>;
+    expect(
+      afterDedupe.filter(
+        (e) => e.eventName === 'first_real_workflow_started' && e.userId === 'AlreadyStartedUser',
+      ),
+    ).toHaveLength(1);
+    unmount();
+
+    // Now test a brand-new user exceeding the 500-event cap
+    vi.mocked(window.electronAPI.getProfile).mockResolvedValue({
+      name: 'CapUser',
+      avatarPersonaId: 'mary',
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    });
+    render(<App />);
+    passAdminCheck();
+    await user.click(await screen.findByRole('button', { name: /start new session/i }));
+
+    await waitFor(() => {
+      const persisted = mockSettings.get('tutorialTelemetryEvents') as Array<{
+        eventName: string;
+        userId: string;
+      }>;
+      expect(persisted).toHaveLength(500);
+      expect(persisted.some((e) => e.userId === 'OldestUser')).toBe(false);
+      expect(persisted.at(-1)).toMatchObject({
+        eventName: 'first_real_workflow_started',
+        userId: 'CapUser',
+      });
+    });
   });
 });

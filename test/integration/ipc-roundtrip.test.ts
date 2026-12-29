@@ -110,10 +110,13 @@ describe('IPC roundtrip integration', () => {
       expect(result).toBe('valid');
     });
 
-    it('settings:get and settings:set round-trip a value', async () => {
-      await invoke(IPC_CHANNELS.SETTINGS_SET, 'theme', 'dark');
-      const result = await invoke(IPC_CHANNELS.SETTINGS_GET, 'theme');
-      expect(result).toBe('dark');
+    it('settings:get and settings:set round-trip an allowed tutorial setting and reject disallowed keys', async () => {
+      await invoke(IPC_CHANNELS.SETTINGS_SET, 'tutorialSeen', true);
+      const result = await invoke(IPC_CHANNELS.SETTINGS_GET, 'tutorialSeen');
+      expect(result).toBe(true);
+      await expect(invoke(IPC_CHANNELS.SETTINGS_SET, 'theme', 'dark')).rejects.toThrow(
+        'Settings key is not allowed',
+      );
     });
 
     it('profile:set then profile:get round-trips profile', async () => {
