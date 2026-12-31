@@ -42,8 +42,8 @@
 #   • a `SonarCloud coverage` job runs the tests (npm run test:coverage) with no
 #     secrets and hands coverage/lcov.info to the SonarCloud job as an artifact;
 #     the SonarCloud job fails if that job did not succeed
-#   • concurrency is scoped per commit SHA (Fleet Monitor #445) and never
-#     cancels a merge_group run
+#   • concurrency is scoped per ref and commit SHA (Fleet Monitor #445), so it
+#     never cancels a merge_group run
 #   • timeout-minutes: 20, and a 30 s backoff before the retry (Fleet Monitor #447)
 # ─────────────────────────────────────────────────────────────────────────────
 name: SonarCloud Analysis
@@ -65,11 +65,13 @@ permissions: {}
 # with cancel-in-progress cancels an in-progress run for an earlier commit the
 # moment a newer commit lands on the same ref, so quick-succession pushes leave
 # earlier commits cancelled. Including github.sha gives each commit a distinct
-# slot, so no commit is cancelled by a later one. A merge_group run is never
-# cancelled: a cancelled required check ejects the queue entry.
+# slot, so no commit is cancelled by a later one. Each merge group has its own
+# gh-readonly-queue/* ref, so no group shares a slot with another run and a
+# merge_group run is never cancelled (a cancelled required check would eject
+# the queue entry).
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}
-  cancel-in-progress: ${{ github.event_name != 'merge_group' }}
+  cancel-in-progress: true
 
 jobs:
   # Runs the repository's tests with NO secrets, so SONAR_TOKEN never shares a
