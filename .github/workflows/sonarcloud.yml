@@ -122,8 +122,10 @@ jobs:
       contents: read
       pull-requests: read
     steps:
+      # always(): on a cancelled run a step without a status function is
+      # skipped, and a job whose steps were all skipped can pass.
       - name: Require a successful coverage job
-        if: needs.coverage.result != 'success'
+        if: ${{ always() && needs.coverage.result != 'success' }}
         env:
           COVERAGE_RESULT: ${{ needs.coverage.result }}
         run: |
@@ -247,4 +249,13 @@ jobs:
           msg="${msg}finish. See the SonarCloud Scan step log and the 'SonarCloud "
           msg="${msg}Code Analysis' check for details."
           echo "::error title=SonarCloud quality gate::${msg}"
+          exit 1
+      # Backstop for a run cancelled after coverage succeeded: if the token gate
+      # did not run and pass, no analysis decision was made, so the required
+      # check must not pass. A deliberate no-op (no token) ends with the gate's
+      # outcome success, so this step does not fire for it.
+      - name: Require the token gate to have run
+        if: ${{ always() && steps.token.outcome != 'success' }}
+        run: |
+          echo "::error title=SonarCloud not run::The SonarCloud token gate did not run successfully, so no analysis decision was made."
           exit 1
