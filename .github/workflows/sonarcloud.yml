@@ -105,14 +105,17 @@ jobs:
           name: sonar-coverage
           path: coverage/lcov.info
           if-no-files-found: error
-          retention-days: 1
+          # Long enough for a late "Re-run failed jobs" of the SonarCloud job.
+          retention-days: 7
 
   sonarcloud:
     name: SonarCloud
     needs: coverage
-    # Run even when the coverage job fails, so the required check reports a
-    # failure instead of being skipped (a skipped required check passes).
-    if: ${{ !cancelled() }}
+    # Run whatever the coverage job's result, even on a cancelled run, so the
+    # required check reports a failure instead of being skipped (a job skipped
+    # by its if: counts as passing). The first step fails unless coverage
+    # succeeded.
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
