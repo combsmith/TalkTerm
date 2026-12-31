@@ -93,7 +93,10 @@
     "minimatch@>=7.0.0 <11.0.10": "^11.0.10",
     "glob@<=14.0.5": "^14.0.8",
     "semver@>=6.0.0 <6.3.2": "^6.3.2",
-    "semver@>=7.0.0 <7.8.6": "^7.8.6"
+    "semver@>=7.0.0 <7.8.6": "^7.8.6",
+    "@electron/asar": {
+      "glob": "^15.0.14"
+    }
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.83",
