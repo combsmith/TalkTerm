@@ -52,9 +52,14 @@ export class AgentMessageRouter {
     this.backend.cancelCurrentAction();
   }
 
-  /** Forward a confirm-request decision straight to the backend (bypasses the turn queue). */
-  respondToConfirmation(approved: boolean): void {
-    this.backend.respondToConfirmation(approved);
+  /** Forward a request-bound confirm-request decision straight to the backend (bypasses the turn queue). */
+  respondToConfirmation(approved: boolean, requestId: string): void {
+    this.backend.respondToConfirmation(approved, requestId);
+  }
+
+  /** Forward request-bound AskUserQuestion answers straight to the backend (bypasses the turn queue). */
+  respondToQuestions(answers: Record<string, string>, requestId: string): void {
+    this.backend.respondToQuestions?.(answers, requestId);
   }
 
   resumeSession(sessionId: string): Promise<void> {

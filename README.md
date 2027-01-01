@@ -14,12 +14,12 @@ TalkTerm follows Clean Architecture with strict process boundaries:
   - `agent/` — Agent backend abstraction, `ClaudeSdkBackend` anti-corruption layer, message router
   - `storage/` — SQLite persistence (`better-sqlite3` with `node:sqlite` fallback) and JSON config
     store (`electron-store`)
-  - `security/` — Admin privilege check and `safeStorage` API key manager
+  - `security/` — Admin privilege check, `safeStorage` API key manager, and workspace trust scanner
   - `speech/` — Native streaming STT via `sherpa-onnx-node`
   - `ipc/` — Segregated IPC handlers (`agent:*`, `session:*`, `settings:*`, `audio:*`, etc.)
 - **`src/preload/preload.ts`** — Narrow `contextBridge` exposing `window.electronAPI`.
 - **`src/renderer/`** — React + Tailwind CSS UI featuring:
-  - Avatar canvas placeholder (Rive integration tracked separately)
+  - Animated avatar canvas (`@rive-app/react-canvas` with local WASM runtime and animated SVG fallback)
   - Web Speech API TTS and IPC-backed STT with barge-in support
   - Three-zone layout (`ActionPanel`, center avatar stage, `OutputPanel` display modes)
   - Structured question card stacks and confirm-plan approval overlays

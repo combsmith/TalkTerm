@@ -1,14 +1,18 @@
 import type { AgentEvent } from './agent-event';
+import type { AuditEntry } from './audit-entry';
 import type { AvatarPersona } from './avatar-persona';
 import type { LaunchState } from './launch-state';
 import type { UserProfile } from './user-profile';
+import type { WorkspaceTrustAssessment, WorkspaceTrustDecision } from './workspace-trust';
 
 export interface ElectronAPI {
   // Agent
   sendAgentMessage: (sessionId: string, message: string) => Promise<void>;
   cancelAgent: () => void;
-  /** Approve or decline the pending tool-permission confirm-request */
-  respondToConfirmation: (approved: boolean) => void;
+  /** Approve or decline the on-screen tool-permission confirm-request bound to `requestId` */
+  respondToConfirmation: (approved: boolean, requestId: string) => void;
+  answerAgentQuestions: (answers: Record<string, string>, requestId: string) => void;
+  getSessionAuditHistory: (sessionId: string) => Promise<AuditEntry[]>;
   onAgentEvent: (callback: (event: AgentEvent) => void) => () => void;
 
   // Session
@@ -34,6 +38,15 @@ export interface ElectronAPI {
   browseWorkspace: () => Promise<string | null>;
   setWorkspace: (path: string) => Promise<void>;
   getWorkspace?: () => Promise<string | null>;
+  openFileUploadDialog: () => Promise<string[]>;
+  getPathForFile?: (file: File) => string;
+  assessWorkspaceTrust: (workspacePath: string) => Promise<WorkspaceTrustAssessment>;
+  setWorkspaceTrust: (
+    workspacePath: string,
+    decision: WorkspaceTrustDecision,
+    sessionId?: string,
+    expectedSnapshotSha256?: string,
+  ) => Promise<WorkspaceTrustAssessment>;
 
   // Launch
   assessLaunchState: () => Promise<LaunchState>;

@@ -4,7 +4,7 @@ interface Window {
   webkitSpeechRecognition?: typeof SpeechRecognition;
 }
 
-// Electron extends the standard File interface with a filesystem path
+// Electron 32+ removed File.path; keep optional for legacy test mocks (use webUtils.getPathForFile)
 interface File {
-  readonly path: string;
+  readonly path?: string;
 }

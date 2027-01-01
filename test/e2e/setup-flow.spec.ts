@@ -149,8 +149,10 @@ test.describe('FR1/FR5: Avatar Selection', () => {
   });
 
   test('displays all personas from the MVP roster', async ({ page }) => {
-    // MVP_PERSONAS has 1 persona: Mary
+    // MVP_PERSONAS has 3 personas: Mary, John, and Winston
     await expect(page.getByText('Mary')).toBeVisible();
+    await expect(page.getByText('John')).toBeVisible();
+    await expect(page.getByText('Winston')).toBeVisible();
   });
 
   test('each persona shows a unique name and description', async ({ page }) => {

@@ -6,12 +6,14 @@ import { IPC_CHANNELS } from '../shared/types/domain/ipc-channels';
 import type { AuthMode } from '../shared/types/ports/agent-backend';
 import { AgentMessageRouter } from './agent/agent-message-router';
 import { ClaudeSdkBackend } from './agent/claude-sdk-backend';
+import { findSessionsBoundToWorkspace } from './agent/workspace-sessions';
 import { AgentIPCHandler } from './ipc/agent-ipc-handler';
 import { SessionIPCHandler } from './ipc/session-ipc-handler';
 import { SettingsIPCHandler } from './ipc/settings-ipc-handler';
 import { SpeechIPCHandler } from './ipc/speech-ipc-handler';
 import { checkAdminPrivileges, type AdminCheckResult } from './security/admin-check';
 import { SafeStorageKeyManager } from './security/safe-storage-key-manager';
+import { WorkspaceTrustScanner } from './security/workspace-trust-scanner';
 import { SherpaOnnxStt } from './speech/sherpa-onnx-stt';
 import { initializeDatabase, type Database } from './storage/database-initializer';
 import { ElectronConfigStore } from './storage/electron-config-store';
@@ -177,6 +179,7 @@ function bootstrap(): void {
   const auditRepo = new SqliteAuditRepository(db);
   const memoryStore = new MemoryIndexStore(db);
   const configStore = new ElectronConfigStore(path.join(userDataDir, 'config.json'));
+  const trustScanner = new WorkspaceTrustScanner(configStore, auditRepo);
 
   // 3. Security — use Electron's safeStorage for API key encryption, persisted in configStore
   const keyManager = new SafeStorageKeyManager(
@@ -189,6 +192,29 @@ function bootstrap(): void {
   );
 
   // 4. Agent backend
+  const readSessionTrustContexts = (): Record<string, string> => {
+    const raw = configStore.get('sdkSessionTrustContexts');
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      return {};
+    }
+    const map: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v === 'string') {
+        map[k] = v;
+      }
+    }
+    return map;
+  };
+  const writeSessionTrustContext = (sessionId: string, fingerprint: string | null): void => {
+    const contexts = readSessionTrustContexts();
+    if (fingerprint === null) {
+      const next = Object.fromEntries(Object.entries(contexts).filter(([k]) => k !== sessionId));
+      sessionRepo.updateSdkSessionId(sessionId, null);
+      configStore.set('sdkSessionTrustContexts', next);
+      return;
+    }
+    configStore.set('sdkSessionTrustContexts', { ...contexts, [sessionId]: fingerprint });
+  };
   const agentBackend = new ClaudeSdkBackend(
     auditRepo,
     () => {
@@ -219,13 +245,38 @@ function bootstrap(): void {
     },
     // Bundled BMAD assets: shipped via forge `extraResource` when packaged; the checkout root in dev
     (): readonly string[] => [app.isPackaged ? process.resourcesPath : app.getAppPath()],
+    (workspacePath?: string): readonly ('user' | 'project' | 'local')[] =>
+      workspacePath !== undefined && workspacePath !== ''
+        ? trustScanner.assess(workspacePath).settingSources
+        : [],
+    (): string => {
+      const profile = configStore.get('userProfile') as
+        | { avatarPersonaId?: string | null }
+        | undefined;
+      return profile?.avatarPersonaId !== undefined &&
+        profile.avatarPersonaId !== null &&
+        profile.avatarPersonaId !== ''
+        ? profile.avatarPersonaId
+        : 'mary';
+    },
+    undefined,
+    writeSessionTrustContext,
+    (sessionId: string): string | null => {
+      const contexts = readSessionTrustContexts();
+      return Object.hasOwn(contexts, sessionId) ? (contexts[sessionId] ?? null) : null;
+    },
   );
   const agentRouter = new AgentMessageRouter(agentBackend);
 
   // 5. IPC handlers — register with ipcMain
   // eslint-disable-next-line @typescript-eslint/no-require-imports -- dynamic require for ipcMain in composition root
   const { ipcMain } = require('electron') as typeof import('electron');
-  const agentHandler = new AgentIPCHandler(agentRouter, getActiveWebContents, sessionRepo);
+  const agentHandler = new AgentIPCHandler(
+    agentRouter,
+    getActiveWebContents,
+    sessionRepo,
+    auditRepo,
+  );
   const settingsHandler = new SettingsIPCHandler(
     keyManager,
     configStore,
@@ -249,6 +300,26 @@ function bootstrap(): void {
       } catch {
         // Network unreachable during setup — accept valid prefix so offline setup isn't blocked
         return { valid: true };
+      }
+    },
+    async () => {
+      const result = await dialog.showOpenDialog({
+        properties: ['openFile', 'multiSelections'],
+        filters: [{ name: 'Documents', extensions: ['pdf', 'txt', 'md', 'docx', 'csv', 'json'] }],
+      });
+      return result.canceled ? [] : result.filePaths;
+    },
+    trustScanner,
+    (wsPath, assessment) => {
+      if (!assessment.settingSources.includes('project')) {
+        agentBackend.invalidateWorkspaceTrust(wsPath);
+        for (const sessionId of findSessionsBoundToWorkspace(
+          sessionRepo,
+          Object.keys(readSessionTrustContexts()),
+          wsPath,
+        )) {
+          writeSessionTrustContext(sessionId, null);
+        }
       }
     },
   );

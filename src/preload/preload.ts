@@ -1,5 +1,10 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
+import type { AuditEntry } from '../shared/types/domain/audit-entry';
 import { IPC_CHANNELS } from '../shared/types/domain/ipc-channels';
+import type {
+  WorkspaceTrustAssessment,
+  WorkspaceTrustDecision,
+} from '../shared/types/domain/workspace-trust';
 
 contextBridge.exposeInMainWorld('electronAPI', {
   // Agent
@@ -8,9 +13,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   cancelAgent: (): void => {
     ipcRenderer.send(IPC_CHANNELS.AGENT_CANCEL);
   },
-  respondToConfirmation: (approved: boolean): void => {
-    ipcRenderer.send(IPC_CHANNELS.AGENT_CONFIRM, approved);
+  respondToConfirmation: (approved: boolean, requestId: string): void => {
+    ipcRenderer.send(IPC_CHANNELS.AGENT_CONFIRM, approved, requestId);
   },
+  answerAgentQuestions: (answers: Record<string, string>, requestId: string): void => {
+    ipcRenderer.send(IPC_CHANNELS.AGENT_ANSWER_QUESTIONS, answers, requestId);
+  },
+  getSessionAuditHistory: (sessionId: string): Promise<AuditEntry[]> =>
+    ipcRenderer.invoke(IPC_CHANNELS.AUDIT_GET_SESSION_HISTORY, sessionId) as Promise<AuditEntry[]>,
   onAgentEvent: (callback: (event: unknown) => void): (() => void) => {
     const handler = (_ipcEvent: unknown, data: unknown): void => {
       callback(data);
@@ -65,6 +75,27 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_SET, path) as Promise<void>,
   getWorkspace: (): Promise<string | null> =>
     ipcRenderer.invoke(IPC_CHANNELS.SETTINGS_GET, 'workspacePath') as Promise<string | null>,
+  openFileUploadDialog: (): Promise<string[]> =>
+    ipcRenderer.invoke(IPC_CHANNELS.FILE_UPLOAD_DIALOG) as Promise<string[]>,
+  getPathForFile: (file: File): string => webUtils.getPathForFile(file),
+  assessWorkspaceTrust: (workspacePath: string): Promise<WorkspaceTrustAssessment> =>
+    ipcRenderer.invoke(
+      IPC_CHANNELS.WORKSPACE_ASSESS_TRUST,
+      workspacePath,
+    ) as Promise<WorkspaceTrustAssessment>,
+  setWorkspaceTrust: (
+    workspacePath: string,
+    decision: WorkspaceTrustDecision,
+    sessionId?: string,
+    expectedSnapshotSha256?: string,
+  ): Promise<WorkspaceTrustAssessment> =>
+    ipcRenderer.invoke(
+      IPC_CHANNELS.WORKSPACE_SET_TRUST,
+      workspacePath,
+      decision,
+      sessionId,
+      expectedSnapshotSha256,
+    ) as Promise<WorkspaceTrustAssessment>,
 
   // Launch
   assessLaunchState: (): Promise<unknown> =>

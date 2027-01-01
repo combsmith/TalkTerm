@@ -105,4 +105,11 @@ describe('FakeAgentBackend', () => {
     expect(received).toHaveLength(1);
     expect(backend.cancelled).toBe(true);
   });
+
+  it('records question answers via respondToQuestions', () => {
+    const backend = new FakeAgentBackend();
+    const answers = { 'What stack?': 'React' };
+    backend.respondToQuestions(answers, 'q-fake-1');
+    expect(backend.questionAnswers).toEqual([{ 'What stack?': 'React' }]);
+  });
 });
